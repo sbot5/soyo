@@ -1,0 +1,240 @@
+package infra
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type requests[T any] struct {
+	next    atomic.Int64
+	waiting sync.Map
+	closed  chan struct{}
+}
+
+func (r *requests[T]) answer(id int64, msg T) {
+	if ch, ok := r.waiting.LoadAndDelete(id); ok {
+		ch.(chan T) <- msg
+	}
+}
+
+func (r *requests[T]) call(ctx context.Context, send func(int64) error) (T, error) {
+	var zero T
+	id := r.next.Add(1)
+	ch := make(chan T, 1)
+	r.waiting.Store(id, ch)
+	defer r.waiting.Delete(id)
+	if err := send(id); err != nil {
+		return zero, err
+	}
+	select {
+	case result := <-ch:
+		return result, nil
+	case <-r.closed:
+		return zero, io.EOF
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+}
+
+type Block struct {
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+	MIME string `json:"mimeType,omitempty"`
+	Data []byte `json:"data,omitempty"`
+}
+
+type packet struct {
+	ID     json.RawMessage
+	Method string
+	Error  *struct{ Message string }
+	Result *struct {
+		SessionID string
+		Usage     struct{ InputTokens, CachedReadTokens int }
+	}
+	Params struct {
+		SessionID string
+		Update    struct {
+			SessionUpdate string
+			Content       json.RawMessage
+		}
+		Options []struct{ Kind, OptionID string }
+	}
+}
+
+type ACP struct {
+	requests[packet]
+	owner        bool
+	agent, tools string
+	writer       *json.Encoder
+	writing      sync.Mutex
+	opening      sync.Mutex
+	replies      sync.Map
+}
+
+type object map[string]any
+
+func Start(owner bool, persona []byte) (*ACP, error) {
+	a := &ACP{owner: owner, agent: "soyo-guest", tools: "[search_web]\ncommandExecutionPolicy: \"off\""}
+	args := []string{"acp", "--disable-telemetry", "--include-default-customizations=false"}
+	if owner {
+		a.agent, a.tools = "soyo-owner", "[read_file, write_file, edit_file, run_command, search_web]"
+	} else {
+		args = append(args, "--sandbox")
+	}
+	if err := a.profile(persona); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command("agy", append(args, "--agent", a.agent)...)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err = cmd.Start(); err != nil {
+		return nil, err
+	}
+	a.writer = json.NewEncoder(in)
+	go func() {
+		// 模型进程没了就整个退出，由 launchd 拉起来，会话按 id 接上。
+		log.Fatal("模型进程断了：", a.read(json.NewDecoder(out)))
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, err = a.request(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": object{}})
+	return a, err
+}
+
+// 工具权限和人格都在这个文件里，正文就是系统提示。
+func (a *ACP) profile(persona []byte) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(home, ".gemini/config/agents", a.agent)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	head := fmt.Sprintf("---\nname: %s\ndescription: soyo\nmainAgent: true\nsubagent: false\ntools: %s\n---\n", a.agent, a.tools)
+	return os.WriteFile(filepath.Join(dir, "agent.md"), append([]byte(head), persona...), 0600)
+}
+
+func (a *ACP) write(msg object) error {
+	a.writing.Lock()
+	defer a.writing.Unlock()
+	msg["jsonrpc"] = "2.0"
+	return a.writer.Encode(msg)
+}
+
+func (a *ACP) read(d *json.Decoder) error {
+	for {
+		var p packet
+		if err := d.Decode(&p); err != nil {
+			return err
+		}
+		b, active := a.replies.Load(p.Params.SessionID)
+		switch p.Method {
+		case "":
+			id, err := strconv.ParseInt(string(p.ID), 10, 64)
+			if err != nil {
+				return err
+			}
+			a.answer(id, p)
+		case "session/update":
+			if active && p.Params.Update.SessionUpdate == "agent_message_chunk" {
+				var chunk Block
+				if err := json.Unmarshal(p.Params.Update.Content, &chunk); err != nil {
+					return err
+				}
+				b.(*strings.Builder).WriteString(chunk.Text)
+			}
+		case "session/request_permission":
+			kind := "reject_once"
+			if active && a.owner {
+				kind = "allow_once"
+			}
+			outcome := object{"outcome": "cancelled"}
+			for _, opt := range p.Params.Options {
+				if opt.Kind == kind {
+					outcome = object{"outcome": "selected", "optionId": opt.OptionID}
+				}
+			}
+			if err := a.write(object{"id": p.ID, "result": object{"outcome": outcome}}); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (a *ACP) request(ctx context.Context, method string, params object) (packet, error) {
+	p, err := a.call(ctx, func(id int64) error { return a.write(object{"id": id, "method": method, "params": params}) })
+	if err != nil {
+		return p, err
+	}
+	if p.Error != nil {
+		return p, fmt.Errorf("%s: %s", method, p.Error.Message)
+	}
+	if p.Result == nil {
+		return p, fmt.Errorf("%s: 缺少结果", method)
+	}
+	return p, nil
+}
+
+func (a *ACP) New(ctx context.Context, dir, model string, persona []byte) (string, error) {
+	// AGY 新开会话时重读人格文件，所以改人格不用重启，但写文件和开会话不能被别的聊天插进来。
+	a.opening.Lock()
+	defer a.opening.Unlock()
+	if err := a.profile(persona); err != nil {
+		return "", err
+	}
+	p, err := a.request(ctx, "session/new", object{"cwd": dir, "mcpServers": []string{}})
+	if err != nil {
+		return "", err
+	}
+	return p.Result.SessionID, a.model(ctx, p.Result.SessionID, model)
+}
+
+func (a *ACP) Resume(ctx context.Context, id, dir, model string) error {
+	if _, err := a.request(ctx, "session/resume", object{"sessionId": id, "cwd": dir, "mcpServers": []string{}}); err != nil {
+		return err
+	}
+	return a.model(ctx, id, model)
+}
+
+func (a *ACP) model(ctx context.Context, id, model string) error {
+	_, err := a.request(ctx, "session/set_model", object{"sessionId": id, "modelId": model})
+	return err
+}
+
+// Prompt 返回她说的话，和这一轮喂进去多少 token。
+func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block) (string, int, error) {
+	var b strings.Builder
+	a.replies.Store(id, &b)
+	defer a.replies.Delete(id)
+	p, err := a.request(ctx, "session/prompt", object{"sessionId": id, "prompt": blocks})
+	if ctx.Err() != nil {
+		if e := a.write(object{"method": "session/cancel", "params": object{"sessionId": id}}); e != nil {
+			return "", 0, e
+		}
+		return "", 0, ctx.Err()
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	// AGY 把命中缓存的部分单独报，加起来才是会话真正的长度。
+	u := p.Result.Usage
+	return strings.TrimSpace(b.String()), u.InputTokens + u.CachedReadTokens, nil
+}
