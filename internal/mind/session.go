@@ -102,7 +102,7 @@ func (c *Chat) warm() error {
 	c.Sessions.mu.Lock()
 	c.state = c.Sessions.Chats[c.Group]
 	c.Sessions.mu.Unlock()
-	if c.idle() {
+	if c.idle() || c.state.Read.IsZero() { // 没用过的会话，那边不会留着
 		c.state = Session{}
 	}
 	return c.prepare(ctx)

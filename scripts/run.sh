@@ -4,12 +4,13 @@
 # A new build has to be ready within 90 seconds and stay up for 10 minutes, or the old one comes back.
 cd ${SOYO_HOME:-$HOME/soyo}/bin || exit 1
 export SOYO_RUN=1
+exec 3<&0 # when stdin is a terminal, zsh hands a background job /dev/null instead
 trap 'kill $pid 2>/dev/null; exit' INT TERM
 while true; do
   new=
   if [[ -e next ]]; then mv -f soyo last && mv next soyo && new=1; fi
   rm -f ready
-  ./soyo "$@" <&0 2> >(tee run.log | tee -a ../soyo.log >&2) &
+  ./soyo "$@" <&3 3<&- 2> >(tee run.log | tee -a ../soyo.log >&2) &
   pid=$! began=$SECONDS
   if [[ -n $new ]]; then
     while [[ ! -e ready ]] && kill -0 $pid 2>/dev/null; do
