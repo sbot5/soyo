@@ -138,6 +138,10 @@ collect:
 				if err = c.QQ.Send(ctx, c.Group, c.Owner, answer, infra.Text(answer)); err != nil {
 					return err
 				}
+				// 换了模型就先把会话备好，下一句不用等
+				if err = c.prepare(ctx); err != nil {
+					return err
+				}
 				continue
 			}
 			called := c.Group == 0 || m.User < 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
