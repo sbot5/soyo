@@ -1,6 +1,6 @@
 {
   "name": "cs",
-  "description": "CS2 八图道具教学和职业比赛样本。问怎么丢就填地图、kind、to，有图直接发站位或瞄点和投法。远古 B 门快烟填远古遗迹、烟、B门，可指定警家出生位。只填地图看图解目录、开局站位、路线和下包分布。职业样本的点位按键只是估算。",
+  "description": "CS2 八图道具教学和职业比赛样本。问怎么丢就填地图、kind、to，保留快慢和指定的出手点。工具直接发站位教学图和预瞄图，回复时说清身位、准心怎么移和按键时机。远古 B 门快烟可指定警家出生位，默认演示3号位。只填地图看图解目录、开局站位、路线和下包分布。职业样本按键是估算，不能当教程。",
   "input": {
     "type": "object",
     "properties": {
@@ -8,7 +8,7 @@
       "side": {"type": "string", "enum": ["T", "CT"], "description": "只查一方"},
       "kind": {"type": "string", "enum": ["烟", "闪", "雷", "火"]},
       "from": {"type": "string", "minLength": 1, "description": "出手点，如匪家、Banana"},
-      "to": {"type": "string", "minLength": 1, "description": "落点名，不带道具名，如中窗、B门、棺材、X箱、银行"},
+      "to": {"type": "string", "minLength": 1, "description": "落点名，如中窗、棺材、X箱。指定快慢时写全，如 VIP慢烟、VIP快烟、B门快烟"},
       "spawn": {"type": "integer", "minimum": 1, "description": "出生位编号，仅在群友指定时填，如警家3号位填3"}
     },
     "required": ["map"],

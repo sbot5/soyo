@@ -2,32 +2,34 @@
 
 ## Lineups
 
-[The index](lineups.json) lists 70 throws on eight maps. The first name in
-each slash-separated field is the display name. The rest are search aliases.
-Use `map`, `to` and `kind` to request a throw. Add `spawn` for a specific
-spawn number. With no number, Ancient B doors uses CT spawn 3 as its example.
-A map query lists the available targets alongside the pro overview.
+[The index](lineups.json) covers 72 throws on eight maps. Use `map`, `to`
+and `kind`, with `from` for a particular origin and `spawn` for a numbered
+start. The first name in each slash-separated field is the display name.
+The rest are search aliases. Keep the speed qualifier in `to`. Fast smokes
+use numbered starts and slow ones use a fixed landmark. A missing spawn
+never selects another number. Mirage window defaults to the trash can.
+Ancient B doors defaults to CT spawn 3.
 
-The [CS2Util](https://www.cs2util.com/zh) tutorial for each entry is at
-`https://www.cs2util.com/zh/<guide>`. The `aim` and optional `stand` paths
-are relative to `https://assets.cs2util.com/`. For Ancient CT spawns, the
-doors and elbow guides share the same starting coordinates and position
-images. Each throw has its own aim image.
+Run `uv run tools/cs/prepare.py` on the Mac before the first lookup and
+after editing the index. It needs ffmpeg, curl and the macOS STHeiti font.
+It downloads missing sources from [CS2Util](https://www.cs2util.com/zh),
+caches JPEGs and builds the instructions into the first image. The second
+image preserves the full pre-aim view. QQ receives the images directly.
+The text returned to the model includes the same instructions and guide
+URL. Lookups run offline with Python 3.9+. Keep all media in the ignored
+`assets/` directory.
 
-Keep third-party images local. Store each image in `assets/` under its
-original relative path with the extension changed to `.jpg`. Convert at
-the original resolution to preserve the crosshair. For example, from this
-directory with a local copy of the original image:
-
-```sh
-path=ancient/smoke/b-site/doors-smoke-from-ct-spawn-c-lineup
-mkdir -p "assets/$(dirname "$path")"
-ffmpeg -i "$path.webp" -frames:v 1 -q:v 2 -pix_fmt yuvj444p "assets/$path.jpg"
-```
-
-The position image, when available, goes to the chat first, followed by
-the aim image. The tool reports the action and the tutorial URL. A missing
-spawn never selects a different spawn's images.
+Each `guide` is relative to `https://www.cs2util.com/zh/`. The `stand`,
+`aim` and optional `detail` sources are relative to
+`https://assets.cs2util.com/`. A `#t=` fragment selects a video frame in
+seconds. The optional `inset` key selects the lower-left replay view in
+a 1080p clip. Verify each frame against the demonstration before changing
+`position`, `target` or `action`. Ancient doors and elbow share the same
+CT spawn coordinates and position images. For doors the second close-up
+shows the last view before jump. Timings are approximate intervals from W
+to jump on the key overlay. Ancient T window spawns 2 and 5 require a
+mouse adjustment before moving. The Cache truck flash follows the jump
+visible in the clip despite the guide's static throw tag.
 
 ## Pro samples
 
