@@ -67,7 +67,7 @@ The owner can send these in any chat. The program answers them itself, so they w
 | `/claude`, `/codex`, or any other name from `models` | Switches this chat. She keeps her memory and the last 30 messages. Add `all` to switch every chat |
 | `/back` | Goes back to the build that ran before her last upgrade |
 
-When a model runs out of quota or its process dies, only that reply or job is lost. The owner is told why, and the next message starts the process again. Quota notices and error messages from a vendor are never sent to a chat.
+When a model runs out of quota or its process dies, only that reply or job is lost. The owner is told why in direct messages, and the next message starts the process again. What the vendor itself says about quota or errors is never posted in a group.
 
 ## How she changes her own core
 
