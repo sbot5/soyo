@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -53,22 +52,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	owner, err := start(home, true)
-	if err != nil {
-		return err
-	}
-	var guest *infra.ACP
-	if len(cfg.Groups) > 0 {
-		if guest, err = start(home, false); err != nil {
-			return err
-		}
-	}
-	back := owner
-	if strings.HasPrefix(cfg.Worker, "gpt-") {
-		if back, err = infra.Codex(filepath.Join(home, "acp/node_modules/.bin/codex-acp")); err != nil {
-			return err
-		}
-	}
 	var qq *infra.QQ
 	if !talk {
 		if qq, err = infra.Connect(cfg.URL, cfg.Token); err != nil {
@@ -78,6 +61,7 @@ func run() error {
 	in := map[int64]*infra.Inbox{}
 	var wg sync.WaitGroup
 	ids := append([]int64{0}, cfg.Groups...)
+	agents := &infra.Agents{Home: home}
 	mcp, err := capabilities.Listen(ids)
 	if err != nil {
 		return err
@@ -85,9 +69,9 @@ func run() error {
 	for _, id := range ids {
 		ch := &infra.Inbox{Ready: make(chan struct{}, 1)}
 		in[id] = ch
-		c := mind.Chat{Config: cfg, Notes: memory.Notes{Home: home, Group: id}, MCP: mcp[id], QQ: qq, ACP: guest, Dir: guests, Sessions: sessions}
+		c := mind.Chat{Config: cfg, Notes: memory.Notes{Home: home, Group: id}, MCP: mcp[id], QQ: qq, Agents: agents, Dir: guests, Sessions: sessions}
 		if id == 0 {
-			c.ACP, c.Back, c.Dir = owner, back, work
+			c.Dir = work
 		}
 		wg.Go(func() { c.Run(ch, history[id]) })
 	}
@@ -111,10 +95,10 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	if err = json.Unmarshal(data, &cfg); err != nil {
 		return cfg, err
 	}
-	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Model)
+	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Models[cfg.Model])
 	cfg.Worker = cmp.Or(cfg.Worker, cfg.Heavy)
-	if cfg.Owner <= 0 || cfg.Model == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
-		return cfg, errors.New("config.json 里的 owner、model、names 或 groups 不对")
+	if cfg.Owner <= 0 || cfg.Models[cfg.Model] == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
+		return cfg, errors.New("config.json 里的 owner、models、model、names 或 groups 不对")
 	}
 	for _, dir := range cfg.Tools {
 		if _, err := os.Stat(dir); err != nil {
@@ -127,14 +111,6 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 		return cfg, errors.New("config.json 缺 url 或 token")
 	}
 	return cfg, nil
-}
-
-func start(home string, owner bool) (*infra.ACP, error) {
-	persona, err := mind.Persona(home, owner)
-	if err != nil {
-		return nil, err
-	}
-	return infra.Start(owner, persona)
 }
 
 // 在终端里以主人身份跟她私聊，不经过 QQ。

@@ -61,15 +61,13 @@ type packet struct {
 		Message string
 		Data    json.RawMessage
 	}
-	Result *struct {
-		SessionID string
-		Usage     struct{ InputTokens, CachedReadTokens int }
-	}
+	Result *struct{ SessionID string }
 	Params struct {
 		SessionID string
 		Update    struct {
 			SessionUpdate, Title string
 			Content              json.RawMessage
+			Used                 int
 		}
 		ToolCall struct{ Name string }
 		Options  []struct{ Kind, OptionID string }
@@ -78,6 +76,7 @@ type packet struct {
 
 type reply struct {
 	text        strings.Builder
+	used        int // 会话现在有多长
 	doing, said func(string)
 }
 
@@ -88,10 +87,16 @@ func (r *reply) flush() {
 	r.text.Reset()
 }
 
+// 一个会话能动什么。
+const (
+	Guest = "guest" // 上网查，用她自己的工具，碰不到这台机器
+	Owner = "owner" // 跑命令、改文件，都不再问
+)
+
+// ACP 是一家模型的一个进程，一家一种权限一个。
 type ACP struct {
 	requests[packet]
-	owner        bool
-	agent, tools string // AGY 的档案，别家没有
+	vendor, role string
 	writer       *json.Encoder
 	writing      sync.Mutex
 	opening      sync.Mutex
@@ -100,29 +105,72 @@ type ACP struct {
 
 type object map[string]any
 
-// Start 起 AGY，聊天用它。
-func Start(owner bool, persona []byte) (*ACP, error) {
-	a := &ACP{owner: owner, agent: "soyo-guest", tools: "[search_web]\ncommandExecutionPolicy: \"off\""}
-	args := []string{"acp", "--disable-telemetry", "--include-default-customizations=false"}
-	if owner {
-		a.agent, a.tools = "soyo-owner", "[read_file, write_file, edit_file, run_command, search_web]"
-	} else {
-		args = append(args, "--sandbox")
-	}
-	if err := a.profile(persona); err != nil {
-		return nil, err
-	}
-	return a, a.start("agy", append(args, "--agent", a.agent)...)
+// Agents 管这些进程：第一次用到才起，断了下次用到再起。
+type Agents struct {
+	Home  string
+	seats sync.Map
 }
 
-// Codex 起 Codex 的转接程序，替主人干活用它。沙箱和出沙箱前的审查都用它自己的默认。
-func Codex(path string) (*ACP, error) {
-	a := &ACP{owner: true}
-	return a, a.start(path)
+type seat struct {
+	sync.Mutex
+	acp *ACP
 }
 
-func (a *ACP) start(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+func (g *Agents) Get(model, role string) (*ACP, error) {
+	a := &ACP{vendor: vendor(model), role: role}
+	v, _ := g.seats.LoadOrStore(a.vendor+role, &seat{})
+	s := v.(*seat)
+	s.Lock()
+	defer s.Unlock()
+	if s.acp != nil {
+		select {
+		case <-s.acp.closed:
+		default:
+			return s.acp, nil
+		}
+	}
+	a.closed = make(chan struct{})
+	err := a.start(g.Home)
+	if err == nil {
+		s.acp = a
+	}
+	return a, err
+}
+
+func vendor(model string) string {
+	switch {
+	case strings.HasPrefix(model, "claude-"):
+		return "claude"
+	case strings.HasPrefix(model, "gpt-"):
+		return "codex"
+	}
+	return "agy"
+}
+
+func (a *ACP) start(home string) error {
+	bin := filepath.Join(home, "acp/node_modules/.bin")
+	var cmd *exec.Cmd
+	switch a.vendor {
+	case "claude":
+		cmd = exec.Command(filepath.Join(bin, "claude-agent-acp"))
+	case "codex":
+		dir := filepath.Join(home, "codex")
+		config, err := a.codex(dir)
+		if err != nil {
+			return err
+		}
+		cmd = exec.Command(filepath.Join(bin, "codex-acp"))
+		cmd.Env = append(os.Environ(), "CODEX_HOME="+dir, "CODEX_CONFIG="+string(config))
+	default:
+		if err := a.profile(nil); err != nil {
+			return err
+		}
+		args := []string{"acp", "--disable-telemetry", "--include-default-customizations=false"}
+		if a.role == Guest {
+			args = append(args, "--sandbox")
+		}
+		cmd = exec.Command("agy", append(args, "--agent", "soyo-"+a.role)...)
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -136,26 +184,80 @@ func (a *ACP) start(name string, args ...string) error {
 	}
 	a.writer = json.NewEncoder(in)
 	go func() {
-		// 模型进程没了就整个退出，由 launchd 拉起来，会话按 id 接上。
-		log.Fatal("模型进程断了：", a.read(json.NewDecoder(out)))
+		log.Printf("%s 的进程断了：%v", a.vendor, a.read(json.NewDecoder(out)))
+		close(a.closed)
+		cmd.Process.Kill()
+		cmd.Wait()
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	_, err = a.request(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": object{}})
+	if _, err = a.request(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": object{}}); err != nil {
+		cmd.Process.Kill()
+	}
 	return err
 }
 
-// 工具权限和人格都在这个文件里，正文就是系统提示。
+// codex 给 Codex 单独一个家，只借本人的登录，不带进本人的钩子、MCP 和全局说明。
+func (a *ACP) codex(dir string) ([]byte, error) {
+	user, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"auth.json", "auth.lock"} {
+		if err = os.Symlink(filepath.Join(user, ".codex", name), filepath.Join(dir, name)); err != nil && !os.IsExist(err) {
+			return nil, err
+		}
+	}
+	config := object{
+		"web_search":                     "live",
+		"project_doc_fallback_filenames": []string{"CLAUDE.md"},
+		"mcp_servers":                    object{"soyo": object{"default_tools_approval_mode": "approve"}},
+	}
+	if a.role == Guest {
+		// 底子换成一句话，不然它总当自己在写代码。能碰到本机的开关全关，越界一律不问直接拒。
+		base := filepath.Join(dir, "guest.md")
+		if err = os.WriteFile(base, []byte("你在 QQ 群里聊天，照给你的人格来。\n"), 0600); err != nil {
+			return nil, err
+		}
+		off := object{}
+		for name := range strings.FieldsSeq("shell_tool unified_exec apps plugins browser_use computer_use multi_agent hooks image_generation view_image goals sleep_tool model_catalog_lookup") {
+			off[name] = false
+		}
+		config["model_instructions_file"], config["features"] = base, off
+		config["sandbox_mode"], config["approval_policy"] = "read-only", "never"
+	}
+	return json.Marshal(config)
+}
+
+// claude 是给 Claude 的工具名单。不加载本人的设置，也不带 claude.ai 账号上连着的服务。
+func (a *ACP) claude() object {
+	tools := []string{"WebSearch"}
+	if a.role == Owner {
+		tools = append(tools, "WebFetch", "Bash", "Read", "Write", "Edit")
+	}
+	return object{"claudeCode": object{"options": object{
+		"settingSources": []string{}, "strictMcpConfig": true, "tools": tools, "allowedTools": append(tools, "mcp__soyo"),
+	}}}
+}
+
+// profile 写 AGY 的档案。工具权限和人格都在这个文件里，正文就是系统提示。
 func (a *ACP) profile(persona []byte) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(home, ".gemini/config/agents", a.agent)
+	dir := filepath.Join(home, ".gemini/config/agents/soyo-"+a.role)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	head := fmt.Sprintf("---\nname: %s\ndescription: soyo\nmainAgent: true\nsubagent: false\ntools: %s\n---\n", a.agent, a.tools)
+	tools := "[search_web]\ncommandExecutionPolicy: \"off\""
+	if a.role == Owner {
+		tools = "[read_file, write_file, edit_file, run_command, search_web]"
+	}
+	head := fmt.Sprintf("---\nname: soyo-%s\ndescription: soyo\nmainAgent: true\nsubagent: false\ntools: %s\n---\n", a.role, tools)
 	return os.WriteFile(filepath.Join(dir, "agent.md"), append([]byte(head), persona...), 0600)
 }
 
@@ -192,15 +294,17 @@ func (a *ACP) read(d *json.Decoder) error {
 					return err
 				}
 				r.text.WriteString(chunk.Text)
+			// 动手和报用量的时候，前面那句话刚好说完整。
 			case "tool_call":
+				r.flush()
 				r.doing(u.Title)
 			case "usage_update":
-				// 每想完一步报一次用量，这时她那句话刚好说完整。
+				r.used = u.Used
 				r.flush()
 			}
 		case "session/request_permission":
 			kind := "reject_once"
-			if active && (a.owner || p.Params.ToolCall.Name == "call_mcp_tool") {
+			if active && (a.role == Owner || p.Params.ToolCall.Name == "call_mcp_tool") {
 				kind = "allow_once"
 			}
 			outcome := object{"outcome": "cancelled"}
@@ -237,38 +341,57 @@ func servers(url string) []object {
 	return []object{{"type": "http", "name": "soyo", "url": url, "headers": []string{}}}
 }
 
-func (a *ACP) New(ctx context.Context, dir, model, url string, persona []byte) (string, error) {
+// Open 新开一个会话，给了 id 就接着原来那个。
+func (a *ACP) Open(ctx context.Context, id, dir, model, url string, persona []byte) (string, error) {
 	params := object{"cwd": dir, "mcpServers": servers(url)}
-	if a.agent == "" {
-		params["systemPrompt"] = object{"mode": "append", "content": []Block{{Type: "text", Text: string(persona)}}}
-	} else {
-		// AGY 新开会话时重读人格文件，所以改人格不用重启，但写文件和开会话不能被别的聊天插进来。
+	text := []Block{{Type: "text", Text: string(persona)}}
+	switch a.vendor {
+	case "claude":
+		params["systemPrompt"] = object{"mode": "override", "content": text}
+		params["_meta"] = a.claude()
+	case "codex":
+		params["systemPrompt"] = object{"mode": "append", "content": text}
+	default:
+		// AGY 开会话时重读档案，所以改人格不用重启，但写档案和开会话不能被别的聊天插进来。
 		a.opening.Lock()
 		defer a.opening.Unlock()
 		if err := a.profile(persona); err != nil {
 			return "", err
 		}
 	}
-	p, err := a.request(ctx, "session/new", params)
+	method := "session/new"
+	if id != "" {
+		method, params["sessionId"] = "session/resume", id
+	}
+	p, err := a.request(ctx, method, params)
 	if err != nil {
 		return "", err
 	}
-	return p.Result.SessionID, a.model(ctx, p.Result.SessionID, model)
+	if id == "" {
+		id = p.Result.SessionID
+	}
+	return id, a.model(ctx, id, model)
 }
 
-func (a *ACP) Resume(ctx context.Context, id, dir, model, url string) error {
-	if _, err := a.request(ctx, "session/resume", object{"sessionId": id, "cwd": dir, "mcpServers": servers(url)}); err != nil {
+// model 选模型。强度写在方括号里，例如 claude-opus-5-6[high]，只有 Claude 要拆开选。
+func (a *ACP) model(ctx context.Context, id, model string) error {
+	if a.vendor != "claude" {
+		_, err := a.request(ctx, "session/set_model", object{"sessionId": id, "modelId": model})
 		return err
 	}
-	return a.model(ctx, id, model)
+	name, effort, _ := strings.Cut(strings.TrimSuffix(model, "]"), "[")
+	for _, option := range [][2]string{{"model", name}, {"effort", effort}} {
+		if option[1] == "" {
+			continue
+		}
+		if _, err := a.request(ctx, "session/set_config_option", object{"sessionId": id, "configId": option[0], "value": option[1]}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (a *ACP) model(ctx context.Context, id, model string) error {
-	_, err := a.request(ctx, "session/set_model", object{"sessionId": id, "modelId": model})
-	return err
-}
-
-// Prompt 返回这一轮喂进去多少 token。每动一次手叫一声 doing，每说完一句叫一声 said。
+// Prompt 返回会话现在有多长。每动一次手叫一声 doing，每说完一句叫一声 said。
 func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said func(string)) (int, error) {
 	r := &reply{doing: doing, said: said}
 	a.replies.Store(id, r)
@@ -279,11 +402,11 @@ func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said
 		}
 	})
 	defer stop()
-	// 叫停以后要等 AGY 认了，同一个会话才能接着用，所以比 ctx 多等几秒。
+	// 叫停以后要等那边认了，同一个会话才能接着用，所以比 ctx 多等几秒。
 	deadline, _ := ctx.Deadline()
 	wait, finish := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(5*time.Second))
 	defer finish()
-	p, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
+	_, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
@@ -291,7 +414,5 @@ func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said
 		return 0, err
 	}
 	r.flush()
-	// AGY 把命中缓存的部分单独报，加起来才是会话真正的长度。
-	u := p.Result.Usage
-	return u.InputTokens + u.CachedReadTokens, nil
+	return r.used, nil
 }

@@ -1,6 +1,7 @@
 package mind
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sbot5/soyo/internal/capabilities"
+	"github.com/sbot5/soyo/internal/infra"
 )
 
 type Session struct {
@@ -23,13 +25,14 @@ type Session struct {
 }
 
 type Sessions struct {
-	mu    sync.Mutex
-	file  string
-	saved map[int64]Session
+	mu     sync.Mutex
+	file   string
+	Chats  map[int64]Session
+	Models map[int64]string // 本人给哪个聊天换过模型，没换过的照 config.json
 }
 
 func Load(home string) (*Sessions, error) {
-	s := &Sessions{file: filepath.Join(home, "sessions.json"), saved: map[int64]Session{}}
+	s := &Sessions{file: filepath.Join(home, "sessions.json"), Chats: map[int64]Session{}, Models: map[int64]string{}}
 	data, err := os.ReadFile(s.file)
 	if os.IsNotExist(err) {
 		return s, nil
@@ -37,14 +40,15 @@ func Load(home string) (*Sessions, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s, json.Unmarshal(data, &s.saved)
+	return s, json.Unmarshal(data, s)
 }
 
-func (s *Sessions) Save(group int64, state Session) error {
+// Edit 改完就落盘。
+func (s *Sessions) Edit(change func()) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.saved[group] = state
-	data, err := json.Marshal(s.saved)
+	change()
+	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
@@ -54,15 +58,35 @@ func (s *Sessions) Save(group int64, state Session) error {
 	return os.Rename(s.file+".tmp", s.file)
 }
 
-// Persona 是人格加上她在私聊还是在群里。
-func Persona(home string, owner bool) ([]byte, error) {
+// save 换上新的会话状态，并记到盘上。
+func (c *Chat) save(state Session) error {
+	c.state = state
+	return c.Sessions.Edit(func() { c.Sessions.Chats[c.Group] = state })
+}
+
+// using 是这个聊天现在用哪家。
+func (c *Chat) using() string {
+	c.Sessions.mu.Lock()
+	defer c.Sessions.mu.Unlock()
+	return cmp.Or(c.Sessions.Models[c.Group], c.Model)
+}
+
+func (c *Chat) role() string {
+	if c.Group == 0 {
+		return infra.Owner
+	}
+	return infra.Guest
+}
+
+// persona 是人格加上她在私聊还是在群里。
+func (c *Chat) persona() ([]byte, error) {
 	place := "group.md"
-	if owner {
+	if c.Group == 0 {
 		place = "owner.md"
 	}
 	var all []byte
 	for _, name := range []string{"soul.md", place} {
-		part, err := os.ReadFile(filepath.Join(home, "mind", name))
+		part, err := os.ReadFile(filepath.Join(c.Home, "mind", name))
 		if err != nil {
 			return nil, err
 		}
@@ -76,16 +100,16 @@ func (c *Chat) warm() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	c.Sessions.mu.Lock()
-	c.state = c.Sessions.saved[c.Group]
+	c.state = c.Sessions.Chats[c.Group]
 	c.Sessions.mu.Unlock()
 	if c.idle() {
 		c.state = Session{}
 	}
-	return c.prepare(ctx, true)
+	return c.prepare(ctx)
 }
 
-// 平时一直续同一个会话。没有会话、人格或工具变了、聊得太长、接不上，就新开一个，带上最近的原文。
-func (c *Chat) prepare(ctx context.Context, resume bool) error {
+// 平时一直续同一个会话。没有会话、人格、工具或模型变了、聊得太长、接不上，就新开一个，带上最近的原文。
+func (c *Chat) prepare(ctx context.Context) error {
 	tools, err := capabilities.Discover(c.Tools, c.Group == 0)
 	if err != nil {
 		return err
@@ -95,7 +119,7 @@ func (c *Chat) prepare(ctx context.Context, resume bool) error {
 		alive = context.Background() // 转到后台的活，过了这一轮还要用工具
 	}
 	c.MCP.Publish(alive, tools)
-	persona, err := Persona(c.Home, c.Group == 0)
+	persona, err := c.persona()
 	if err != nil {
 		return err
 	}
@@ -120,26 +144,32 @@ func (c *Chat) prepare(ctx context.Context, resume bool) error {
 		persona = append(persona, manners...)
 	}
 	persona = withTools(persona, tools)
-	hash := fmt.Sprintf("%x", sha256.Sum256(persona))
+	model := c.Models[c.using()]
+	acp, err := c.Agents.Get(model, c.role())
+	if err != nil {
+		return err
+	}
+	fresh := acp != c.acp // 进程是新起的，原来的会话要先接回来
+	c.acp = acp
+	hash := fmt.Sprintf("%x", sha256.Sum256(append(persona, model...)))
 	if c.state.ID != "" && c.state.Hash == hash && c.state.Input <= 60000 {
-		if !resume {
+		if !fresh {
 			return nil
 		}
-		if err := c.ACP.Resume(ctx, c.state.ID, c.Dir, c.Model, c.MCP.URL); err == nil {
+		if _, err := acp.Open(ctx, c.state.ID, c.Dir, model, c.MCP.URL, persona); err == nil {
 			return nil
 		} else {
 			log.Printf("聊天 %d 接不上原来的会话: %v", c.Group, err)
 		}
 	}
-	id, err := c.ACP.New(ctx, c.Dir, c.Model, c.MCP.URL, persona)
+	id, err := acp.Open(ctx, "", c.Dir, model, c.MCP.URL, persona)
 	if err != nil {
 		return err
 	}
-	c.state = Session{ID: id, Hash: hash}
-	return c.Sessions.Save(c.Group, c.state)
+	return c.save(Session{ID: id, Hash: hash})
 }
 
-const manners = `想 @ 谁就写 @名字，名字照聊天里的写。
+const manners = `你能真的 @ 到人：写 @名字，名字照聊天里的写。有人让你喊谁，就 @ 他。
 不值得开口的，给叫你的那条贴个表情就行，写 [[贴:赞]]，可以只贴不说话。可选：赞、爱心、笑哭、捂脸、doge、吃瓜、问号脸、鼓掌、比心、泪奔、无奈、坏笑、抱抱、头秃、暗中观察、我酸了、牛啊、汪汪、喵喵、加油、庆祝、OK、生气、崇拜
 `
 

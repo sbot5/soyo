@@ -40,9 +40,11 @@ func (c Chat) dream() error {
 	if err != nil {
 		return err
 	}
+	if c.acp, err = c.Agents.Get(c.Heavy, c.role()); err != nil {
+		return err
+	}
 	c.state = Session{}
-	c.state.ID, err = c.ACP.New(ctx, c.Dir, c.Heavy, c.MCP.URL, persona)
-	if err != nil {
+	if c.state.ID, err = c.acp.Open(ctx, "", c.Dir, c.Heavy, c.MCP.URL, persona); err != nil {
 		return err
 	}
 	text, _ := c.unread()

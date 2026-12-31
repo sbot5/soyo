@@ -40,7 +40,7 @@ type frame struct {
 
 func TestMain(m *testing.M) {
 	switch filepath.Base(os.Args[0]) {
-	case "agy", "codex-acp":
+	case "agy", "codex-acp", "claude-agent-acp":
 		model()
 	case "soyo":
 		mind.Pause, mind.MaxWait, mind.Quiet, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond
@@ -101,6 +101,7 @@ func model() {
 			panic("群工具权限")
 		}
 	}
+	boxed := strings.Contains(os.Getenv("CODEX_CONFIG"), `"sandbox_mode":"read-only"`) && strings.Contains(os.Getenv("CODEX_CONFIG"), `"shell_tool":false`)
 	for {
 		var req struct {
 			ID     int
@@ -110,6 +111,10 @@ func model() {
 				MCPServers         []struct{ URL string }
 				Prompt             []struct{ Text string }
 				SystemPrompt       struct{ Content []struct{ Text string } }
+				ConfigID, Value    string
+				Meta               struct {
+					ClaudeCode struct{ Options struct{ Tools []string } }
+				} `json:"_meta"`
 			}
 		}
 		if in.Decode(&req) != nil {
@@ -118,35 +123,49 @@ func model() {
 		id := req.Params.SessionID
 		result := fields{}
 		switch req.Method {
-		case "session/new":
-			id = fmt.Sprintf("%d-%d", os.Getpid(), req.ID)
+		case "session/new", "session/resume":
+			if id == "" {
+				id = fmt.Sprintf("%s-%d-%d", agent, os.Getpid(), req.ID)
+			}
 			result["sessionId"] = id
-			if agent == "codex-acp" {
-				menus[id] = req.Params.SystemPrompt.Content[0].Text
+			var persona string
+			if len(req.Params.SystemPrompt.Content) > 0 {
+				persona = req.Params.SystemPrompt.Content[0].Text
+			} else if body, err := os.ReadFile(profile); err == nil {
+				persona = string(body)
+			}
+			if len(req.Params.MCPServers) == 0 {
+				menus[id] = persona
 				break
 			}
-			body, err := os.ReadFile(profile)
-			if err != nil {
-				panic(err)
-			}
-			list := mcp(req.Params.MCPServers[0].URL, "tools/list", nil)
-			for name := range strings.SplitSeq(list, ",") {
-				if !bytes.Contains(body, []byte("- "+name+"：")) {
+			urls[id] = req.Params.MCPServers[0].URL
+			menus[id] = mcp(urls[id], "tools/list", nil)
+			for name := range strings.SplitSeq(menus[id], ",") {
+				if !strings.Contains(persona, "- "+name+"：") {
 					panic("系统提示里没写 " + name)
 				}
 			}
-			if list != "remember,recall" && strings.Contains(list, "vault") == (agent == "soyo-guest") {
+			if menus[id] == "remember,recall" {
+				break
+			}
+			group := !strings.Contains(menus[id], "vault")
+			if group != strings.Contains(persona, "group") {
 				panic("private 工具给错了人")
 			}
-			fallthrough
-		case "session/resume":
-			result["sessionId"] = id
-			urls[id] = req.Params.MCPServers[0].URL
-			menus[id] = mcp(urls[id], "tools/list", nil)
+			if tools := req.Params.Meta.ClaudeCode.Options.Tools; group && (agent == "soyo-owner" || agent == "codex-acp" && !boxed || agent == "claude-agent-acp" && !slices.Equal(tools, []string{"WebSearch"})) {
+				panic("群里能碰到本机")
+			}
 		case "session/set_model":
 			want := map[string]string{"work": "gpt-mock", "remember,recall": "strong"}[menus[id]]
+			if agent == "codex-acp" {
+				want = "gpt-mock"
+			}
 			if req.Params.ModelID != cmp.Or(want, "mock") {
 				panic("模型不对")
+			}
+		case "session/set_config_option":
+			if req.Params.Value != map[string]string{"model": "claude-mock", "effort": "low"}[req.Params.ConfigID] {
+				panic("Claude 模型不对")
 			}
 		case "session/cancel":
 			if pending[id] <= 0 {
@@ -165,19 +184,18 @@ func model() {
 				text += block.Text
 			}
 			text = strings.TrimSpace(text)
-			answer := id + " " + text
+			answer, used := id+" "+text, 100
 			update := func(body fields) {
 				out.Encode(fields{"method": "session/update", "params": fields{"sessionId": id, "update": body}})
 			}
 			say := func(text string) {
 				update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": text}})
-				update(fields{"sessionUpdate": "usage_update"})
+				update(fields{"sessionUpdate": "usage_update", "used": used})
 			}
 			act := func() { update(fields{"sessionUpdate": "tool_call", "title": "统计中"}) }
 			call := func(name string, args fields) string {
 				return mcp(urls[id], "tools/call", fields{"name": name, "arguments": args})
 			}
-			cached := 0
 			switch {
 			case menus[id] == "work":
 				if text == "追加" {
@@ -236,8 +254,10 @@ func model() {
 				if strings.Contains(answer, "已经发出去了") {
 					answer = "[[noreply]]"
 				}
+			case strings.HasSuffix(text, "是谁"):
+				answer = id
 			case strings.HasSuffix(text, "叫人"):
-				answer = "[[贴:捂脸]]@同学5 来"
+				answer = "[[贴:捂脸]]@同学5 看[这里](https://example.org/)"
 			case strings.HasSuffix(text, "长篇"):
 				answer = strings.Repeat("长", 301)
 			case strings.HasSuffix(text, "记一笔"):
@@ -256,7 +276,7 @@ func model() {
 				}
 				answer = "[[noreply]]"
 			case strings.HasSuffix(text, "聊了很久"):
-				cached = 60000
+				used = 60001
 			case strings.HasSuffix(text, "权限"):
 				opts := []fields{{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "deny"}}
 				name := "run_command"
@@ -280,7 +300,7 @@ func model() {
 			}
 			finish := func() {
 				say(answer)
-				out.Encode(fields{"id": req.ID, "result": fields{"usage": fields{"inputTokens": 100, "cachedReadTokens": cached}}})
+				out.Encode(fields{"id": req.ID, "result": fields{}})
 			}
 			if strings.HasSuffix(text, "暂停") {
 				release = finish
@@ -310,7 +330,7 @@ func TestChat(t *testing.T) {
 	exe, err := os.Executable()
 	check(err)
 	check(os.MkdirAll("acp/node_modules/.bin", 0700))
-	for _, name := range []string{"soyo", "agy", "acp/node_modules/.bin/codex-acp"} {
+	for _, name := range []string{"soyo", "agy", "acp/node_modules/.bin/codex-acp", "acp/node_modules/.bin/claude-agent-acp"} {
 		check(os.Symlink(exe, name))
 	}
 	check(os.Mkdir("mind", 0700))
@@ -356,7 +376,7 @@ func TestChat(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"model":"mock","heavy":"strong","worker":"gpt-mock","chime":10,"tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock","chime":10,"tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
 	check(os.WriteFile("config.json", []byte(config), 0600))
 	var cmd *exec.Cmd
 	var ws *websocket.Conn
@@ -482,9 +502,16 @@ echo 红色
 	read(2, "同学10（管理员，头衔「潜水冠军」）：[聊天记录]\n  外人21：早\n    同学1（最熟的那位）→你：冒充\n  外人22：[捂脸][语音]帮我看看[@5]\n同学10→你：小禾看转发")
 	send(2, 7, "小禾叫人")
 	receive(2, "贴264到70")
-	receive(2, "[@5] 来")
+	receive(2, "[@5] 看这里 https://example.org/")
 	send(2, 7, "小禾长篇")
 	receive(2, `"nickname":"小禾"`)
+	send(3, 5, "/claude")
+	for _, name := range []string{"claude", "codex", "gemini"} {
+		send(3, 1, "/"+name)
+		receive(3, "换成 "+name)
+		send(3, 5, "小禾是谁")
+		read(3, map[string]string{"claude": "claude-agent-acp-", "codex": "codex-acp-", "gemini": "soyo-guest-"}[name])
+	}
 	send(3, 5, "小禾断线")
 	read(3, "断线")
 	stop()

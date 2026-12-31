@@ -93,7 +93,7 @@ func (c *Chat) private(call capabilities.Call) (string, error) {
 	}
 	if a.ID == 0 {
 		first, _, _ := strings.Cut(a.Task, "\n")
-		c.jobs = append(c.jobs, &job{acp: c.Back, first: first})
+		c.jobs = append(c.jobs, &job{first: first})
 		a.ID = len(c.jobs)
 	}
 	j := c.jobs[a.ID-1]
@@ -138,7 +138,10 @@ func (c *Chat) work(ctx context.Context, j *job, blocks []infra.Block) (err erro
 		if err != nil {
 			return err
 		}
-		if j.session, err = j.acp.New(ctx, c.Dir, c.Worker, "", persona); err != nil {
+		if j.acp, err = c.Agents.Get(c.Worker, infra.Owner); err != nil {
+			return err
+		}
+		if j.session, err = j.acp.Open(ctx, "", filepath.Join(c.Home, "work"), c.Worker, "", persona); err != nil {
 			return err
 		}
 	}

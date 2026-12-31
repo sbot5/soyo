@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,13 +20,15 @@ import (
 )
 
 type Config struct {
-	Chime                int
-	Owner                int64
-	URL, Token           string
-	Model, Heavy, Worker string
-	Groups               []int64
-	Names, Tools         []string
-	Env                  map[string]string
+	Chime         int
+	Owner         int64
+	URL, Token    string
+	Models        map[string]string // 名字到模型，本人发 /名字 就换过去
+	Model         string            // 平时用哪个，写名字
+	Heavy, Worker string
+	Groups        []int64
+	Names, Tools  []string
+	Env           map[string]string
 }
 
 // 一个聊天一个 Chat，在自己的 goroutine 里从头跑到尾，互不等待。
@@ -35,11 +38,12 @@ type Chat struct {
 	Dir      string
 	MCP      *capabilities.MCP
 	QQ       *infra.QQ
-	ACP      *infra.ACP
-	Back     *infra.ACP // 后台的活交给哪家
+	Agents   *infra.Agents
 	Sessions *Sessions
 
 	in       *infra.Inbox
+	acp      *infra.ACP
+	failed   string // 上一轮没跑成的原因
 	jobs     []*job
 	stickers map[string]string
 	image    infra.Block // 她最近看到的一张图，存表情用
@@ -124,6 +128,14 @@ collect:
 		c.meet(ctx, batch)
 		for _, m := range batch {
 			msg := c.QQ.Read(ctx, m, c.people)
+			if answer, err := c.command(m.User, msg.Text); err != nil {
+				return err
+			} else if answer != "" {
+				if err = c.QQ.Send(ctx, c.Group, c.Owner, answer, infra.Text(answer)); err != nil {
+					return err
+				}
+				continue
+			}
 			called := c.Group == 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
 			if err := c.record(memory.Line{User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}); err != nil {
 				return err
@@ -162,7 +174,7 @@ collect:
 			return err
 		}
 	}
-	if err := c.prepare(ctx, false); err != nil {
+	if err := c.prepare(ctx); err != nil {
 		return err
 	}
 	var index string
@@ -191,10 +203,9 @@ collect:
 	c.spoke = false
 	heard, tokens, err := c.prompt(ctx, blocks, owner, c.say)
 	if err == errAway {
-		c.state = Session{}
 		n := len(c.jobs)
 		text := fmt.Sprintf("%d 号活：「%s」还没做完，接着做，做完来报", n, c.jobs[n-1].first)
-		return errors.Join(c.record(memory.Line{User: -1, Name: "后台", Text: text, Called: true}), c.Sessions.Save(c.Group, c.state))
+		return errors.Join(c.record(memory.Line{User: -1, Name: "后台", Text: text, Called: true}), c.save(Session{}))
 	}
 	if err != nil {
 		return err
@@ -205,8 +216,42 @@ collect:
 	if c.spoke {
 		c.partner, c.until = partner, time.Now().Add(time.Minute)
 	}
-	c.state.Read, c.state.Input = time.Now(), tokens
-	return c.Sessions.Save(c.Group, c.state)
+	c.failed = ""
+	return c.save(Session{c.state.ID, c.state.Hash, time.Now(), tokens})
+}
+
+// command 办本人的斜杠命令。不经过模型，哪家的额度用完了都换得动。
+func (c *Chat) command(user int64, text string) (string, error) {
+	name, rest, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(text), "@你 "), " ")
+	name, slash := strings.CutPrefix(name, "/")
+	if user != c.Owner || !slash {
+		return "", nil
+	}
+	if name == "model" {
+		return fmt.Sprintf("（现在是 %s，能换 %s。后面加 all 就全部聊天一起换）", c.using(), c.others()), nil
+	}
+	if c.Models[name] == "" {
+		return "", nil
+	}
+	groups, where := []int64{c.Group}, "这里"
+	if strings.TrimSpace(rest) == "all" {
+		groups, where = append([]int64{0}, c.Groups...), "全部聊天"
+	}
+	return "（" + where + "换成 " + name + " 了）", c.Sessions.Edit(func() {
+		for _, group := range groups {
+			c.Sessions.Models[group] = name
+		}
+	})
+}
+
+func (c *Chat) others() string {
+	var names []string
+	for _, name := range slices.Sorted(maps.Keys(c.Models)) {
+		if name != c.using() {
+			names = append(names, "/"+name)
+		}
+	}
+	return strings.Join(names, " ")
 }
 
 // meet 认一认群里的人。名单留一天，来了生人就重拉，但十分钟里最多拉一次。
@@ -286,6 +331,7 @@ func (c *Chat) tags(user int64, seen bool) string {
 var (
 	sticker = regexp.MustCompile(`\[\[表情[:：]([^\]]+)\]\]`)
 	react   = regexp.MustCompile(`\[\[贴[:：]([^\]]+)\]\]`)
+	link    = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^)\s]+)\)`)
 )
 
 func (c *Chat) say(ctx context.Context, reply string) error {
@@ -302,7 +348,7 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			return err
 		}
 	}
-	reply = react.ReplaceAllString(reply, "")
+	reply = link.ReplaceAllString(react.ReplaceAllString(reply, ""), "$1 $2") // QQ 不认 Markdown
 	if strings.Contains(reply, "[[noreply]]") {
 		return nil
 	}
@@ -390,24 +436,30 @@ func (c *Chat) record(l memory.Line) error {
 	return nil
 }
 
-// 出错的会话不再用，下一轮带着原文重开。
+// 出错的会话不再用，下一轮带着原文重开。群里不吭声，私下告诉本人，同一个毛病只说一次。
 func (c *Chat) fail(err error) {
 	log.Printf("聊天 %d: %v", c.Group, err)
-	c.state = Session{}
-	if e := c.Sessions.Save(c.Group, c.state); e != nil {
+	if e := c.save(Session{}); e != nil {
 		log.Print(e)
 	}
-	if c.Group == 0 {
-		if e := c.send(context.Background(), "（这轮没跑成："+err.Error()+"）"); e != nil {
-			log.Print(e)
-		}
+	if c.Group != 0 && c.failed == err.Error() {
+		return
+	}
+	c.failed = err.Error()
+	where := "这轮"
+	if c.Group != 0 {
+		where = fmt.Sprintf("群 %d 那轮", c.Group)
+	}
+	text := fmt.Sprintf("（%s没跑成：%v。现在用的是 %s，能换 %s）", where, err, c.using(), c.others())
+	if e := c.QQ.Send(context.Background(), 0, c.Owner, text, infra.Text(text)); e != nil {
+		log.Print(e)
 	}
 }
 
 // prompt 跑一轮：她说一句就发一句，要用工具就当场给，直到她说完。
 func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say func(context.Context, string) error) (heard bool, tokens int, err error) {
 	first, _, _ := strings.Cut(c.history[len(c.history)-1].Text, "\n")
-	j := &job{acp: c.ACP, session: c.state.ID, first: first}
+	j := &job{acp: c.acp, session: c.state.ID, first: first}
 	deadline, _ := ctx.Deadline()
 	c.begin(j, time.Until(deadline), blocks)
 	var busy <-chan time.Time
