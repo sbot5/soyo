@@ -169,7 +169,7 @@ collect:
 				return err
 			}
 			hit := called || m.User == c.partner && time.Now().Before(c.until)
-			if hit || partner == 0 {
+			if m.User > 0 {
 				c.self, c.target = m.Self, m.ID
 			}
 			if hit {
@@ -202,8 +202,12 @@ again:
 	}
 	c.void, owner = false, false
 	for _, m := range c.calls {
-		partner, c.self, c.target = m.User, m.Self, m.ID
 		owner = owner || c.Group == 0 || m.User == c.Owner
+		if partner = m.User; partner < 0 {
+			partner = c.Owner // 后台的活是替他干的，接话的多半是他
+			continue
+		}
+		c.self, c.target = m.Self, m.ID
 	}
 	c.quiet = 0
 	if c.Group == 0 && c.QQ != nil {

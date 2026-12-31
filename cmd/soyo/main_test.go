@@ -644,7 +644,7 @@ func TestChat(t *testing.T) {
 		read(2, "1 号活")
 	}
 	read(2, "后台→你：1 号活：排序完成")
-	send(2, 1, "小禾查以前")
+	send(2, 1, "查以前") // 报完了他接话，不用再叫名字
 	if msg := receive(2, "同学6：回溯青石"); strings.Contains(msg, "海蓝") || !strings.Contains(msg, "窗边") {
 		t.Fatal(msg)
 	}

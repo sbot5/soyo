@@ -6,6 +6,7 @@ Being rewritten. You can now chat with her in the terminal, in QQ direct message
 
 - She remembers things, sends stickers and sees the images people post. She can also open merged forwards and listen to voice messages.
 - In a group she knows who the admins are and what titles people wear. She can mention someone, or just leave an emoji on a message. Long answers are folded into one card.
+- When someone recalls a message, she forgets it, and it is erased from the chat log.
 - She looks up memes, watches bilibili and Douyin, reads web pages, and can say a line in her own voice.
 - When a busy group has just gone quiet, she sometimes chimes in on her own.
 - She can talk through Gemini, Claude or Codex, and the owner switches between them with one message.
