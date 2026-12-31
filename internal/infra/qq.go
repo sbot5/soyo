@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,12 +24,22 @@ type QQ struct {
 	conn *websocket.Conn
 }
 
+// Member 是群名单里的一行。消息里的发送者也长这样，只是没有头衔。
+type Member struct {
+	ID                          int64 `json:"user_id"`
+	Nickname, Card, Role, Title string
+}
+
+func (m Member) Name() string {
+	return cmp.Or(m.Card, m.Nickname, strconv.FormatInt(m.ID, 10))
+}
+
 type Message struct {
 	ID      int64 `json:"message_id"`
 	Group   int64 `json:"group_id"`
 	User    int64 `json:"user_id"`
 	Self    int64 `json:"self_id"`
-	Sender  struct{ Nickname, Card string }
+	Sender  Member
 	Message []Segment
 }
 
@@ -87,11 +98,11 @@ func (in *Inbox) Take() []Message {
 
 type event struct {
 	Message
-	Post   string `json:"post_type"`
-	Kind   string `json:"message_type"`
-	Echo   int64
-	Status string
-	Data   Message
+	Post            string `json:"post_type"`
+	Kind            string `json:"message_type"`
+	Echo            int64
+	Status, Wording string
+	Data            json.RawMessage
 }
 
 func Connect(url, token string) (*QQ, error) {
@@ -137,50 +148,93 @@ func (q *QQ) Listen(owner int64, in map[int64]*Inbox) error {
 	}
 }
 
-func (q *QQ) action(ctx context.Context, name string, params object) (Message, error) {
+func (q *QQ) action(ctx context.Context, name string, params object, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	e, err := q.call(ctx, func(id int64) error {
 		return wsjson.Write(ctx, q.conn, object{"action": name, "params": params, "echo": id})
 	})
 	if err != nil {
-		return Message{}, err
+		return err
 	}
 	if e.Status != "ok" {
-		return Message{}, fmt.Errorf("%s: %s", name, e.Status)
+		return fmt.Errorf("%s: %s %s", name, e.Status, e.Wording)
 	}
-	return e.Data, nil
+	return json.Unmarshal(e.Data, out)
+}
+
+// Members 拉一个群的名单。每条消息都查会被腾讯封号，拉到的要留着用。
+func (q *QQ) Members(ctx context.Context, group int64) (map[int64]Member, error) {
+	var list []Member
+	err := q.action(ctx, "get_group_member_list", object{"group_id": group}, &list)
+	people := map[int64]Member{}
+	for _, m := range list {
+		people[m.ID] = m
+	}
+	return people, err
 }
 
 func (q *QQ) Typing(ctx context.Context, owner int64) error {
 	return wsjson.Write(ctx, q.conn, object{"action": "set_input_status", "params": object{"user_id": owner, "event_type": 1}})
 }
 
-func (q *QQ) Send(ctx context.Context, group, owner int64, text, kind string, data []byte) error {
+// Part 是要发出去的一段。
+type Part struct {
+	Type string `json:"type"`
+	Data object `json:"data"`
+}
+
+func Text(text string) Part { return Part{"text", object{"text": text}} }
+
+func At(m Member) Part {
+	return Part{"at", object{"qq": strconv.FormatInt(m.ID, 10), "name": m.Name()}}
+}
+
+// File 的 kind 是 image、record 或 sticker。
+func File(kind string, data []byte) Part {
+	payload := object{"file": "base64://" + base64.StdEncoding.EncodeToString(data)}
+	if kind == "sticker" {
+		kind, payload["sub_type"], payload["summary"] = "image", 1, "[动画表情]"
+	}
+	return Part{kind, payload}
+}
+
+func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ...Part) error {
 	if q == nil {
 		_, err := fmt.Println(text)
 		return err
 	}
-	params := object{"message": text, "auto_escape": true}
-	if kind != "" {
-		payload := object{"file": "base64://" + base64.StdEncoding.EncodeToString(data)}
-		if kind == "sticker" {
-			kind, payload["sub_type"], payload["summary"] = "image", 1, "[动画表情]"
-		}
-		params["message"] = []object{{"type": kind, "data": payload}}
-	}
-	method := "send_private_msg"
 	if group == 0 {
-		params["user_id"] = owner
-	} else {
-		method = "send_group_msg"
-		params["group_id"] = group
+		return q.deliver(ctx, "send_private_msg", object{"user_id": owner, "message": parts})
 	}
-	ack, err := q.action(ctx, method, params)
+	return q.deliver(ctx, "send_group_msg", object{"group_id": group, "message": parts})
+}
+
+// Fold 把几段长话折成一张聊天记录发到群里。
+func (q *QQ) Fold(ctx context.Context, group, self int64, name string, texts []string) error {
+	var nodes []Part
+	for _, text := range texts {
+		nodes = append(nodes, Part{"node", object{"user_id": self, "nickname": name, "content": []Part{Text(text)}}})
+	}
+	return q.deliver(ctx, "send_group_forward_msg", object{"group_id": group, "messages": nodes})
+}
+
+func (q *QQ) deliver(ctx context.Context, method string, params object) error {
+	var ack Message
+	err := q.action(ctx, method, params, &ack)
 	if err == nil && ack.ID == 0 {
 		return fmt.Errorf("发送回执缺少 message_id")
 	}
 	return err
+}
+
+// React 给一条群消息贴表情。
+func (q *QQ) React(ctx context.Context, message int64, face string) error {
+	id, ok := faceID[face]
+	if !ok {
+		return fmt.Errorf("没有表情 %s", face)
+	}
+	return q.action(ctx, "set_msg_emoji_like", object{"message_id": message, "emoji_id": id, "set": true}, &struct{}{})
 }
 
 type Content struct {
@@ -190,23 +244,31 @@ type Content struct {
 	At         bool // @ 了她，或者回复她
 }
 
-var labels = map[string]string{
-	"face": "[表情]", "record": "[语音]", "video": "[视频]", "file": "[文件]", "forward": "[聊天记录]",
-}
+var labels = map[string]string{"video": "[视频]", "file": "[文件]"}
 
-func (m Message) content() (c Content, reply string) {
-	c.Name = cmp.Or(m.Sender.Card, m.Sender.Nickname, strconv.FormatInt(m.User, 10))
+// 一份聊天记录最多念这么多条。
+const foldLimit = 50
+
+// content 把一条消息读成文字和图。转发和语音要再问桥，转发里还能套转发，left 是还能打开几份。
+func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, left *int) (c Content, reply string) {
+	m.Sender.ID = m.User
+	c.Name = m.Sender.Name()
 	for _, s := range m.Message {
 		switch s.Type {
 		case "text":
 			c.Text += s.Data.Text
 		case "at":
-			if s.Data.QQ == strconv.FormatInt(m.Self, 10) {
-				c.At = true
-				c.Text += "@你 "
-			} else {
-				c.Text += "@" + s.Data.QQ + " "
+			name := s.Data.QQ
+			if id, err := strconv.ParseInt(name, 10, 64); err != nil {
+				name = "全体成员"
+			} else if id == m.Self {
+				name, c.At = "你", true
+			} else if p, ok := people[id]; ok {
+				name = p.Name()
 			}
+			c.Text += "@" + name + " "
+		case "face":
+			c.Text += "[" + cmp.Or(faceName[s.Data.ID], "表情") + "]"
 		case "json":
 			c.Text += "[卡片]"
 			var card struct {
@@ -222,6 +284,38 @@ func (m Message) content() (c Content, reply string) {
 		case "image":
 			c.Text += cmp.Or(s.Data.Summary, "[图片]")
 			c.Images = append(c.Images, s.Data.URL)
+		case "record":
+			c.Text += "[语音]"
+			if m.ID == 0 {
+				break
+			}
+			var heard struct{ Text string }
+			if err := q.action(ctx, "fetch_ptt_text", object{"message_id": m.ID}, &heard); err != nil {
+				log.Printf("语音没转成字: %v", err)
+				heard.Text = "（没听清）"
+			}
+			c.Text += heard.Text
+		case "forward":
+			c.Text += "[聊天记录]"
+			if *left == 0 {
+				break
+			}
+			*left--
+			var inside struct{ Messages []Message }
+			if err := q.action(ctx, "get_forward_msg", object{"id": s.Data.ID}, &inside); err != nil {
+				log.Printf("聊天记录没打开: %v", err)
+				c.Text += "（没打开）"
+			}
+			for i, node := range inside.Messages {
+				if i == foldLimit {
+					c.Text += fmt.Sprintf("\n（后面还有 %d 条）", len(inside.Messages)-i)
+					break
+				}
+				node.ID = 0 // 里面的语音桥转不了
+				one, _ := q.content(ctx, node, people, left)
+				c.Text += "\n" + one.Name + "：" + Indent(one.Text)
+				c.Images = append(c.Images, one.Images...)
+			}
 		default:
 			c.Text += cmp.Or(labels[s.Type], "["+s.Type+"]")
 		}
@@ -229,19 +323,24 @@ func (m Message) content() (c Content, reply string) {
 	return c, reply
 }
 
+// Indent 让一段话从第二行起缩进。顶格的一行就一定是真的有人在说话，换行冒充不了。
+func Indent(text string) string { return strings.ReplaceAll(text, "\n", "\n  ") }
+
 // Read 把一条 QQ 消息读成文字和图，连同它引用的那条。
-func (q *QQ) Read(ctx context.Context, m Message) Content {
-	c, reply := m.content()
+func (q *QQ) Read(ctx context.Context, m Message, people map[int64]Member) Content {
+	left := 5
+	c, reply := q.content(ctx, m, people, &left)
 	if reply == "" {
 		return c
 	}
-	quoted, err := q.action(ctx, "get_msg", object{"message_id": json.Number(reply)})
-	if err != nil || quoted.Group != m.Group {
+	var quoted Message
+	if err := q.action(ctx, "get_msg", object{"message_id": json.Number(reply)}, &quoted); err != nil || quoted.Group != m.Group {
 		log.Printf("引用的消息没取到: %v", err)
 		c.Quote = "（引用了一条看不到的消息）"
 		return c
 	}
-	ref, _ := quoted.content()
+	quoted.Self = m.Self
+	ref, _ := q.content(ctx, quoted, people, &left)
 	if quoted.User == m.Self {
 		ref.Name = "你"
 		c.At = true

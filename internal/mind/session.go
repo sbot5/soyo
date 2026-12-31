@@ -116,6 +116,9 @@ func (c *Chat) prepare(ctx context.Context, resume bool) error {
 	if len(names) > 0 {
 		persona = fmt.Appendf(persona, "想发表情就写 [[表情:名字]]，可选：%s\n", strings.Join(names, "、"))
 	}
+	if c.Group != 0 {
+		persona = append(persona, manners...)
+	}
 	persona = withTools(persona, tools)
 	hash := fmt.Sprintf("%x", sha256.Sum256(persona))
 	if c.state.ID != "" && c.state.Hash == hash && c.state.Input <= 60000 {
@@ -135,6 +138,10 @@ func (c *Chat) prepare(ctx context.Context, resume bool) error {
 	c.state = Session{ID: id, Hash: hash}
 	return c.Sessions.Save(c.Group, c.state)
 }
+
+const manners = `想 @ 谁就写 @名字，名字照聊天里的写。
+不值得开口的，给叫你的那条贴个表情就行，写 [[贴:赞]]，可以只贴不说话。可选：赞、爱心、笑哭、捂脸、doge、吃瓜、问号脸、鼓掌、比心、泪奔、无奈、坏笑、抱抱、头秃、暗中观察、我酸了、牛啊、汪汪、喵喵、加油、庆祝、OK、生气、崇拜
+`
 
 // 聊过之后三小时没人说话。刚建好还没用过的会话不算。
 func (c *Chat) idle() bool {

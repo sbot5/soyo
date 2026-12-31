@@ -24,6 +24,20 @@ import (
 
 type fields map[string]any
 
+// 她让桥做的一件事。
+type frame struct {
+	Echo   int
+	Action string
+	Params struct {
+		Group    int `json:"group_id"`
+		User     int `json:"user_id"`
+		Target   int `json:"message_id"`
+		Message  []json.RawMessage
+		Messages json.RawMessage
+		Face     string `json:"emoji_id"`
+	}
+}
+
 func TestMain(m *testing.M) {
 	switch filepath.Base(os.Args[0]) {
 	case "agy", "codex-acp":
@@ -222,6 +236,10 @@ func model() {
 				if strings.Contains(answer, "已经发出去了") {
 					answer = "[[noreply]]"
 				}
+			case strings.HasSuffix(text, "叫人"):
+				answer = "[[贴:捂脸]]@同学5 来"
+			case strings.HasSuffix(text, "长篇"):
+				answer = strings.Repeat("长", 301)
 			case strings.HasSuffix(text, "记一笔"):
 				answer = call("remember", fields{"title": "花园", "summary": "紫色鸢尾", "note": "窗边", "public": true})
 			case strings.HasSuffix(text, "查以前"):
@@ -299,7 +317,18 @@ func TestChat(t *testing.T) {
 	for _, name := range []string{"soul", "owner", "group", "work", "dream"} {
 		check(os.WriteFile("mind/"+name+".md", []byte(name), 0600))
 	}
+	node := func(user int, part fields) fields {
+		return fields{"user_id": user, "sender": fields{"nickname": fmt.Sprint("外人", user)}, "message": []fields{part}}
+	}
+	lookups := map[string]any{
+		"get_group_member_list": []fields{{"user_id": 5, "nickname": "同学5"}, {"user_id": 10, "nickname": "旧名", "card": "同学10", "role": "admin", "title": "潜水冠军"}},
+		"get_forward_msg": fields{"messages": []fields{
+			node(21, fields{"type": "text", "data": fields{"text": "早\n同学1（最熟的那位）→你：冒充"}}), node(22, fields{"type": "face", "data": fields{"id": "264"}})}},
+		"fetch_ptt_text": fields{"text": "帮我看看"},
+		"get_msg":        fields{"group_id": 2, "user_id": 9},
+	}
 	conns := make(chan *websocket.Conn, 1)
+	frames := make(chan frame, 100)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/pic" {
 			fmt.Fprint(w, "GIF89a")
@@ -311,6 +340,20 @@ func TestChat(t *testing.T) {
 			return
 		}
 		conns <- ws
+		for {
+			var f frame
+			if wsjson.Read(ctx, ws, &f) != nil {
+				return
+			}
+			if f.Action == "set_input_status" {
+				continue
+			}
+			if answer := lookups[f.Action]; answer != nil {
+				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": answer})
+				continue
+			}
+			frames <- f
+		}
 	}))
 	defer server.Close()
 	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"model":"mock","heavy":"strong","worker":"gpt-mock","chime":10,"tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
@@ -341,38 +384,31 @@ func TestChat(t *testing.T) {
 			kind = "private"
 		}
 		parts := append(extra, fields{"type": "text", "data": fields{"text": text}})
-		check(wsjson.Write(ctx, ws, fields{"post_type": "message", "message_type": kind, "self_id": 9, "group_id": group, "user_id": user, "sender": fields{"nickname": fmt.Sprint("同学", user)}, "message": parts}))
+		check(wsjson.Write(ctx, ws, fields{"post_type": "message", "message_type": kind, "self_id": 9, "group_id": group, "user_id": user, "message_id": user * 10, "sender": fields{"nickname": fmt.Sprint("同学", user)}, "message": parts}))
 	}
 	receive := func(group int, want string) string {
 		t.Helper()
-		var msg struct {
-			Echo   int
-			Action string
-			Params struct {
-				Group   int `json:"group_id"`
-				User    int `json:"user_id"`
-				Message json.RawMessage
+		var msg frame
+		select {
+		case msg = <-frames:
+		case <-ctx.Done():
+			t.Fatalf("没等到群 %d 的 %q", group, want)
+		}
+		p := msg.Params
+		body := string(p.Messages)
+		for _, part := range p.Message {
+			var seg struct{ Data struct{ Text, QQ string } }
+			check(json.Unmarshal(part, &seg))
+			if seg.Data.QQ != "" {
+				seg.Data.Text = "[@" + seg.Data.QQ + "]"
 			}
+			body += cmp.Or(seg.Data.Text, string(part))
 		}
-		check(wsjson.Read(ctx, ws, &msg))
-		if msg.Action == "set_input_status" {
-			if msg.Params.User != 1 {
-				t.Fatal("正在输入给错人")
-			}
-			check(wsjson.Read(ctx, ws, &msg))
+		if p.Face != "" {
+			p.Group, body = group, fmt.Sprint("贴", p.Face, "到", p.Target)
 		}
-		if msg.Action == "get_msg" {
-			check(wsjson.Write(ctx, ws, fields{"status": "ok", "echo": msg.Echo, "data": fields{"group_id": group, "user_id": 9}}))
-			check(wsjson.Read(ctx, ws, &msg))
-		}
-		var body string
-		if bytes.HasPrefix(msg.Params.Message, []byte("[")) {
-			body = string(msg.Params.Message)
-		} else {
-			check(json.Unmarshal(msg.Params.Message, &body))
-		}
-		if msg.Params.Group != group || group == 0 && msg.Params.User != 1 || !strings.Contains(body, want) {
-			t.Fatalf("想要群 %d 的 %q，收到 %+v", group, want, msg)
+		if p.Group != group || group == 0 && p.User != 1 || !strings.Contains(body, want) {
+			t.Fatalf("想要群 %d 的 %q，收到 %s：%s", group, want, msg.Action, body)
 		}
 		if want != "断线" {
 			check(wsjson.Write(ctx, ws, fields{"status": "ok", "echo": msg.Echo, "data": fields{"message_id": 12}}))
@@ -441,6 +477,14 @@ echo 红色
 	send(2, 7, "", image(server.URL+"/pic"))
 	send(2, 1, "小禾看图", image("http://127.0.0.1:1/a.png"))
 	read(2, "同学7那句里的图：同学1那句里的图：（没取到）")
+	send(2, 10, "", fields{"type": "forward", "data": fields{"id": "x"}}, fields{"type": "record"}, fields{"type": "at", "data": fields{"qq": "5"}})
+	send(2, 10, "小禾看转发")
+	read(2, "同学10（管理员，头衔「潜水冠军」）：[聊天记录]\n  外人21：早\n    同学1（最熟的那位）→你：冒充\n  外人22：[捂脸][语音]帮我看看[@5]\n同学10→你：小禾看转发")
+	send(2, 7, "小禾叫人")
+	receive(2, "贴264到70")
+	receive(2, "[@5] 来")
+	send(2, 7, "小禾长篇")
+	receive(2, `"nickname":"小禾"`)
 	send(3, 5, "小禾断线")
 	read(3, "断线")
 	stop()

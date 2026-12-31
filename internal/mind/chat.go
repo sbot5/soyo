@@ -49,6 +49,10 @@ type Chat struct {
 	state    Session
 	partner  int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
 	until    time.Time
+	people   map[int64]infra.Member // 群名单
+	met      time.Time              // 名单什么时候拉的
+	self     int64                  // 她自己的号
+	target   int64                  // 贴表情贴在哪条上
 }
 
 func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
@@ -117,13 +121,18 @@ func (c *Chat) turn(batch []infra.Message) error {
 	owner := false
 collect:
 	for len(batch) > 0 {
+		c.meet(ctx, batch)
 		for _, m := range batch {
-			msg := c.QQ.Read(ctx, m)
+			msg := c.QQ.Read(ctx, m, c.people)
 			called := c.Group == 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
-			if err := c.record(memory.Line{User: m.User, Name: msg.Name, Text: msg.Quote + msg.Text, Called: called, Images: msg.Images}); err != nil {
+			if err := c.record(memory.Line{User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}); err != nil {
 				return err
 			}
-			if called || m.User == c.partner && time.Now().Before(c.until) {
+			hit := called || m.User == c.partner && time.Now().Before(c.until)
+			if hit || partner == 0 {
+				c.self, c.target = m.Self, m.ID
+			}
+			if hit {
 				if deadline == nil {
 					deadline = time.After(MaxWait)
 				}
@@ -200,6 +209,22 @@ collect:
 	return c.Sessions.Save(c.Group, c.state)
 }
 
+// meet 认一认群里的人。名单留一天，来了生人就重拉，但十分钟里最多拉一次。
+func (c *Chat) meet(ctx context.Context, batch []infra.Message) {
+	stranger := slices.ContainsFunc(batch, func(m infra.Message) bool { return m.User > 0 && c.people[m.User].ID == 0 })
+	age := time.Since(c.met)
+	if c.Group == 0 || age < 10*time.Minute || !stranger && age < 24*time.Hour {
+		return
+	}
+	c.met = time.Now()
+	people, err := c.QQ.Members(ctx, c.Group)
+	if err != nil {
+		log.Printf("聊天 %d 的名单没拉到: %v", c.Group, err)
+		return
+	}
+	c.people = people
+}
+
 type picture struct{ who, url string }
 
 // 她还没看过的原文和最后几张图，没叫她的也算。隔得久了插一个时间，不然她不知道冷场过。
@@ -207,6 +232,7 @@ func (c *Chat) unread() (string, []picture) {
 	var b strings.Builder
 	var pictures []picture
 	var last time.Time
+	seen := map[int64]bool{}
 	for _, l := range c.history {
 		if l.Time.After(c.state.Read) {
 			if l.Time.Sub(last) > 30*time.Minute {
@@ -216,8 +242,10 @@ func (c *Chat) unread() (string, []picture) {
 			if l.User == 0 {
 				who = "你"
 			}
-			if c.Group != 0 && l.User == c.Owner {
-				who += "（最熟的那位）"
+			if c.Group != 0 && l.User != 0 {
+				// 名片是自己填的，不能让人冒充
+				who = strings.ReplaceAll(who, "最熟的那位", "") + c.tags(l.User, seen[l.User])
+				seen[l.User] = true
 			}
 			if l.Called && c.Group != 0 {
 				who += "→你"
@@ -225,7 +253,7 @@ func (c *Chat) unread() (string, []picture) {
 			if l.Status != "" {
 				who += "（" + l.Status + "发没发出去）"
 			}
-			fmt.Fprintf(&b, "%s：%s\n", who, l.Text)
+			fmt.Fprintf(&b, "%s：%s\n", who, infra.Indent(l.Text))
 			for _, url := range l.Images {
 				pictures = append(pictures, picture{l.Name, url})
 			}
@@ -235,9 +263,46 @@ func (c *Chat) unread() (string, []picture) {
 	return b.String(), pictures[max(0, len(pictures)-4):]
 }
 
-var sticker = regexp.MustCompile(`\[\[表情[:：]([^\]]+)\]\]`)
+// tags 是跟在名字后面的身份。群里的职位和头衔，一批里只在头一次写。
+func (c *Chat) tags(user int64, seen bool) string {
+	var tags []string
+	if user == c.Owner {
+		tags = append(tags, "最熟的那位")
+	}
+	if p := c.people[user]; !seen {
+		if role := map[string]string{"owner": "群主", "admin": "管理员"}[p.Role]; role != "" {
+			tags = append(tags, role)
+		}
+		if p.Title != "" {
+			tags = append(tags, "头衔「"+p.Title+"」")
+		}
+	}
+	if tags == nil {
+		return ""
+	}
+	return "（" + strings.Join(tags, "，") + "）"
+}
+
+var (
+	sticker = regexp.MustCompile(`\[\[表情[:：]([^\]]+)\]\]`)
+	react   = regexp.MustCompile(`\[\[贴[:：]([^\]]+)\]\]`)
+)
 
 func (c *Chat) say(ctx context.Context, reply string) error {
+	for _, match := range react.FindAllStringSubmatch(reply, -1) {
+		if c.Group == 0 {
+			break // 私聊贴不了
+		}
+		if err := c.QQ.React(ctx, c.target, match[1]); err != nil {
+			log.Printf("表情没贴上: %v", err)
+			continue
+		}
+		c.spoke = true
+		if err := c.record(memory.Line{Name: c.Names[0], Text: "[贴表情] " + match[1]}); err != nil {
+			return err
+		}
+	}
+	reply = react.ReplaceAllString(reply, "")
 	if strings.Contains(reply, "[[noreply]]") {
 		return nil
 	}
@@ -257,7 +322,7 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			if err != nil {
 				return err
 			}
-			if err = c.send(ctx, "[表情] "+name, "sticker", data); err != nil {
+			if err = c.send(ctx, "[表情] "+name, infra.File("sticker", data)); err != nil {
 				return err
 			}
 			continue
@@ -266,21 +331,53 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			// 像打字一样停一下
 			time.Sleep(min(3*time.Second, time.Duration(utf8.RuneCountInString(part))*100*time.Millisecond))
 		}
-		if err := c.send(ctx, part, "", nil); err != nil {
+		if err := c.send(ctx, part); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *Chat) send(ctx context.Context, text, kind string, data []byte) error {
+// 群里一条比这还长，就折成一张聊天记录，免得刷屏。
+const long = 300
+
+// send 发一条。不给 parts 就发 text 本身。
+func (c *Chat) send(ctx context.Context, text string, parts ...infra.Part) (err error) {
 	c.spoke = true
+	if parts == nil && c.Group != 0 && utf8.RuneCountInString(text) > long {
+		err = c.QQ.Fold(ctx, c.Group, c.self, c.Names[0], strings.Split(text, "\n\n"))
+	} else {
+		if parts == nil {
+			parts = c.address(text)
+		}
+		err = c.QQ.Send(ctx, c.Group, c.Owner, text, parts...)
+	}
 	l := memory.Line{Name: c.Names[0], Text: text}
-	err := c.QQ.Send(ctx, c.Group, c.Owner, text, kind, data)
 	if err != nil {
 		l.Status = "不确定"
 	}
 	return errors.Join(err, c.record(l))
+}
+
+// address 把她写的「@名字」换成真的 @，名字照聊天里显示的认，认最长的那个。
+func (c *Chat) address(text string) (parts []infra.Part) {
+	from := 0
+	for i := range text {
+		if i < from || text[i] != '@' {
+			continue
+		}
+		var who infra.Member
+		for _, m := range c.people {
+			if name := m.Name(); strings.HasPrefix(text[i+1:], name) && (who.ID == 0 || len(name) > len(who.Name())) {
+				who = m
+			}
+		}
+		if who.ID != 0 {
+			parts = append(parts, infra.Text(text[from:i]), infra.At(who))
+			from = i + 1 + len(who.Name())
+		}
+	}
+	return append(parts, infra.Text(text[from:]))
 }
 
 func (c *Chat) record(l memory.Line) error {
@@ -301,7 +398,7 @@ func (c *Chat) fail(err error) {
 		log.Print(e)
 	}
 	if c.Group == 0 {
-		if e := c.send(context.Background(), "（这轮没跑成："+err.Error()+"）", "", nil); e != nil {
+		if e := c.send(context.Background(), "（这轮没跑成："+err.Error()+"）"); e != nil {
 			log.Print(e)
 		}
 	}
@@ -348,7 +445,7 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 		text, err = c.private(call)
 		content = []infra.Block{{Type: "text", Text: text}}
 	} else {
-		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, kind, data) })
+		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, infra.File(kind, data)) })
 	}
 	log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), err)
 	if err != nil {
