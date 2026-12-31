@@ -47,6 +47,15 @@ func TestMain(m *testing.M) {
 	case "agy", "codex-acp", "claude-agent-acp":
 		model()
 	case "soyo":
+		next := mind.NextLife
+		first := true
+		mind.NextLife = func(r mind.Routine, now time.Time) (time.Time, error) {
+			if first {
+				first = false
+				return now.Add(500 * time.Millisecond), nil
+			}
+			return next(r, now)
+		}
 		mind.Pause, mind.MaxWait, mind.Quiet, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond
 		mind.Calm, mind.Stable = 300*time.Millisecond, 300*time.Millisecond
 		if _, err := os.Stat("night"); err == nil {
@@ -92,6 +101,8 @@ func mcp(url, method string, params fields) string {
 	}
 	return strings.Join(names, ",")
 }
+
+const lifeMenu = "rooms,share,routine,prepare_core"
 
 func model() {
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
@@ -154,6 +165,13 @@ func model() {
 					panic("系统提示里没写 " + name)
 				}
 			}
+			if menus[id] == lifeMenu {
+				if agent != "codex-acp" || filepath.Base(req.Params.Cwd) != "life" || !strings.Contains(persona, "soul") || strings.Contains(persona, "# 大活") {
+					panic("生活身份错误")
+				}
+				dirs[id] = req.Params.Cwd
+				break
+			}
 			if menus[id] == "remember,recall" {
 				break
 			}
@@ -165,14 +183,18 @@ func model() {
 				panic("群里能碰到本机")
 			}
 		case "session/set_model":
-			want := map[string]string{"work": "gpt-mock", "remember,recall": "strong"}[menus[id]]
+			want := map[string]string{"remember,recall": "strong"}[menus[id]]
 			switch {
+			case menus[id] == lifeMenu:
+				want = "gpt-mock[max]"
 			case agent == "soyo-plan":
 				if !strings.Contains(menus[id], "tools: [read_file, list_dir, grep_search]\ncommandExecutionPolicy: \"off\"") || !slices.Contains(os.Args, "--sandbox") {
 					panic("方案只能读代码")
 				}
 				want = "gemini-4-neon-xhigh"
-			case agent == "codex-acp" && strings.HasPrefix(menus[id], "照给你的方案"):
+			case menus[id] == "work":
+				want = "gpt-mock[medium]"
+			case agent == "codex-acp" && (strings.HasPrefix(menus[id], "照给你的方案") || filepath.Base(dirs[id]) == "repo"):
 				want = "gpt-mock[high]"
 			case agent == "codex-acp":
 				want = "gpt-mock"
@@ -214,21 +236,45 @@ func model() {
 				return mcp(urls[id], "tools/call", fields{"name": name, "arguments": args})
 			}
 			switch {
+			case menus[id] == lifeMenu:
+				share := func(room int, s string) string { return call("share", fields{"room": room, "text": s}) }
+				switch {
+				case strings.HasSuffix(text, "核心自测"):
+					call("prepare_core", fields{"task": "自主改好"})
+					if msg := call("prepare_core", fields{"task": "重复"}); !strings.Contains(msg, "正在准备") {
+						panic("重复规划")
+					}
+				case strings.HasSuffix(text, "上次画了竹叶"):
+					if !strings.Contains(text, "41 分钟") {
+						panic("作息没保存")
+					}
+					share(0, "今天换了个画法")
+				default:
+					groups := call("rooms", fields{})
+					if !strings.Contains(groups, "画室") || strings.Contains(groups, "陌生群") || !strings.Contains(share(9, "越界"), "已开启") || !strings.Contains(share(2, "禁言"), "禁言") {
+						panic("发错地方")
+					}
+					if err := os.WriteFile(filepath.Join(dirs[id], "plans.md"), []byte("上次画了竹叶"), 0600); err != nil {
+						panic(err)
+					}
+					call("routine", fields{"start": "13:00", "end": "20:00", "minutes": 41})
+					share(1, "来看看这几片竹叶")
+				}
+				answer = "这段工作记录不能发"
 			case agent == "soyo-plan":
 				answer = "方案：" + text + "。"
 			case strings.HasPrefix(menus[id], "照给你的方案"):
 				// 好的新版就是眼下这个程序，坏的一连 QQ 就崩
-				code := `package main; import ("os"; "syscall"); func main() { syscall.Exec(os.Getenv("REAL"), append([]string{"soyo"}, os.Args[1:]...), os.Environ()) }`
+				code := `package main; import ("os"; "syscall"); func main() { if len(os.Args)>1 {if os.Getenv("REAL")!="" || os.Getenv("HOME")!=os.Getenv("SOYO_HOME"){panic("混入宿主环境")}; if _,e:=os.Readlink(os.Getenv("SOYO_HOME")+"/config.json");e==nil{panic("试跑看到了正式配置")}; os.Stdout.WriteString("试跑正常");return};syscall.Exec(os.Getenv("REAL"), append([]string{"soyo"}, os.Args[1:]...), os.Environ()) }`
 				if strings.Contains(text, "坏") {
-					code = `package main; import "os"; func main() { if len(os.Args) > 1 { os.Stdout.WriteString("在"); return }; panic("零件掉了") }`
+					code = `package main; import "os"; func main() { if len(os.Args) > 1 { os.Stdout.WriteString("试跑正常"); return }; panic("零件掉了") }`
 				}
 				if err := os.WriteFile(dirs[id]+"/cmd/soyo/main.go", []byte(code), 0600); err != nil {
 					panic(err)
 				}
-				if out, err := exec.Command("git", "-C", dirs[id], "commit", "-qam", "feat: "+text).CombinedOutput(); err != nil {
-					panic(string(out))
-				}
-				answer = "改好了"
+				answer = "改好了\nfeat: update sample core"
+			case filepath.Base(dirs[id]) == "repo" && strings.Contains(menus[id], "tools/README.md"):
+				answer = "已验收 " + strings.Join(strings.Fields(text), " ")
 			case menus[id] == "work":
 				switch text {
 				case "追加":
@@ -274,6 +320,10 @@ func model() {
 				time.Sleep(100 * time.Millisecond)
 				wake()
 				continue
+			case strings.HasSuffix(text, "改工具"):
+				answer = call("work", fields{"tool": "dice", "task": "掷骰子"})
+			case strings.HasSuffix(text, "改成两颗"):
+				answer = call("work", fields{"id": 4, "task": "两颗骰子"})
 			case strings.HasSuffix(text, "开工"):
 				answer = call("work", fields{"task": "统计"})
 			case strings.HasSuffix(text, "改好"), strings.HasSuffix(text, "改坏"):
@@ -407,7 +457,7 @@ func newStage(t *testing.T) *stage {
 	}
 	home := t.TempDir()
 	t.Chdir(home)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	t.Cleanup(cancel)
 	exe, err := os.Executable()
 	check(err)
@@ -423,6 +473,7 @@ func newStage(t *testing.T) *stage {
 		return fields{"user_id": user, "sender": fields{"nickname": fmt.Sprint("外人", user)}, "message": []fields{part}}
 	}
 	lookups := map[string]any{
+		"get_group_list":        []fields{{"group_id": 2, "group_name": "画室"}, {"group_id": 7, "group_name": "陌生群"}},
 		"get_group_member_list": []fields{{"user_id": 5, "nickname": "同学5"}, {"user_id": 10, "nickname": "旧名", "card": "同学10", "role": "admin", "title": "潜水冠军"}},
 		"get_forward_msg": fields{"messages": []fields{
 			node(21, fields{"type": "text", "data": fields{"text": "早\n同学1（最熟的那位）→你：冒充"}}), node(22, fields{"type": "face", "data": fields{"id": "264"}})}},
@@ -465,7 +516,7 @@ func newStage(t *testing.T) *stage {
 		}
 	}))
 	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock","planner":"gemini-4-neon-xhigh","chime":10,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock[medium]","planner":"gemini-4-neon-xhigh","chime":10,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
 	check(os.WriteFile("config.json", []byte(config), 0600))
 	var ws *websocket.Conn
 	var logs bytes.Buffer
@@ -802,6 +853,11 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	ask("做完吧", "做完吧")
 	receive(0, "base64://cmVk")
 	read(0, "后台：3 号活：画好了")
+	check(os.Mkdir("repo", 0700))
+	ask("改工具", "4 号活")
+	read(0, "后台：4 号活：已验收 工具 dice 掷骰子")
+	ask("改成两颗", "4 号活")
+	read(0, "后台：4 号活：已验收 两颗骰子")
 	stop()
 	check(os.WriteFile("night", nil, 0600))
 	start()
@@ -831,7 +887,51 @@ func TestHeartbeat(t *testing.T) {
 	}
 }
 
+func enableLife(t *testing.T, s *stage) {
+	t.Helper()
+	b, err := os.ReadFile("config.json")
+	s.check(err)
+	s.check(os.WriteFile("config.json", bytes.Replace(b, []byte("{"), []byte(`{"life":"gpt-mock[max]",`), 1), 0600))
+}
+
+func TestLife(t *testing.T) {
+	start := time.Date(2026, 12, 31, 11, 59, 0, 0, time.Local)
+	now := start
+	for i := 0; i <= 24; i++ {
+		want := start.Add(time.Minute + time.Duration(i)*30*time.Minute)
+		if i == 24 {
+			want = want.Add(12 * time.Hour)
+		}
+		next, err := mind.NextLife(mind.Routine{Start: "12:00", End: "00:00", Minutes: 30}, now)
+		if err != nil || !next.Equal(want) {
+			t.Fatal(next, err)
+		}
+		now = next
+	}
+	at, err := mind.NextLife(mind.Routine{Start: "23:50", End: "01:00", Minutes: 25}, start.Add(12*time.Hour))
+	if err != nil || at.Format("01-02 15:04") != "01-01 00:15" {
+		t.Fatal(at, err)
+	}
+	s := newStage(t)
+	enableLife(t, s)
+	s.start()
+	s.send(2, 5, "早先的普通发言")
+	s.recall(fields{"post_type": "notice", "notice_type": "group_recall", "group_id": 2, "message_id": 50, "self_id": 9})
+	s.recall(fields{"post_type": "notice", "notice_type": "group_ban", "group_id": 3, "self_id": 9, "user_id": 9, "duration": 60})
+	s.receive(2, "来看看这几片竹叶")
+	s.send(2, 6, "小禾 你刚说的什么")
+	s.read(2, "你：来看看这几片竹叶")
+	s.stop()
+	s.start()
+	s.receive(0, "今天换了个画法")
+	s.ask("你好", "你好")
+	s.stop()
+}
+
 func TestUpgrade(t *testing.T) {
+	if testing.Short() {
+		t.Skip("macOS 的试跑沙箱内不能再启动沙箱")
+	}
 	runner, err := filepath.Abs("../../scripts/run.sh")
 	s := newStage(t)
 	s.check(err)
@@ -843,7 +943,8 @@ func TestUpgrade(t *testing.T) {
 		}
 		return string(out)
 	}
-	shell(`mkdir bin; ln -s "` + s.exe + `" bin/soyo
+	t.Setenv("GOMODCACHE", filepath.Join(os.Getenv("PWD"), "modules"))
+	shell(`mkdir bin cache; ln -s cache modules; ln -s "` + s.exe + `" bin/soyo
 		git init -q -b main repo; cd repo; git config user.name t; git config user.email t@example.org
 		mkdir -p scripts cmd/soyo; echo module m >go.mod; echo package main >cmd/soyo/main.go
 		printf '#!/bin/sh\n' >scripts/check.sh; chmod +x scripts/check.sh
@@ -858,27 +959,64 @@ func TestUpgrade(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+	candidate := func() string {
+		text := s.receive(0, "已通过检查、编译和试跑")
+		id := strings.Fields(text)[1]
+		if len(id) != 12 || !strings.Contains(text, "/deploy "+id) || !strings.Contains(text, "/discard "+id) {
+			t.Fatal(text)
+		}
+		shell("test -x bin/candidate/soyo && test -s bin/candidate/release.json && test ! -e bin/next && test ! -e bin/current/release.json")
+		return id
+	}
 	s.program = runner
 	s.start()
 	s.ask("改好", "1 号活")
 	s.read(0, "1 号活：方案：")
+	shell("mkdir bin/candidate")
+	s.ask("就这么改", "已有候选版")
+	shell("rmdir bin/candidate")
+	s.ask("补话", "1 号活")
+	s.read(0, "1 号活：方案：追加")
 	s.ask("就这么改", "1 号活")
-	s.read(0, "检查和试跑都过了")
+	id := candidate()
+	s.ask("改好", "已有候选版")
+	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
+	s.cmd.Wait()
+	s.start()
+	s.send(2, 1, "/deploy "+id)
+	s.recall(fields{"post_type": "notice", "notice_type": "friend_recall", "user_id": 1, "message_id": 10, "self_id": 9})
+	s.send(0, 10, "/deploy "+id)
+	s.ask("/deploy wrong", "版本号不符")
+	shell("mv bin/candidate/soyo bin/checked && printf different > bin/candidate/soyo")
+	s.ask("/deploy "+id, "候选文件已变化")
+	shell("mv bin/checked bin/candidate/soyo")
+	shell("test ! -e bin/next && test -f bin/candidate/release.json")
+	s.ask("/deploy "+id, "已确认")
 	s.connect()
 	s.read(0, "新版换上了")
-	pushed("feat: 方案")
+	pushed("feat: update sample core")
 	s.send(0, 1, "/back")
 	s.receive(0, "退回上一版")
 	s.connect()
 	pushed("Revert")
 	s.ask("还在吗", "后台：对方让你退回上一版")
+	shell("git -C repo worktree add -q -b interrupted ../upgrade; echo keep >upgrade/note")
 	s.ask("改坏", "1 号活")
-	s.read(0, "检查和试跑都过了")
+	s.ask("/deploy "+candidate(), "已确认")
 	s.connect()
 	s.read(0, "零件掉了")
+	shell("grep -q keep upgrade/note")
 	if log := shell("git -C repo log -1 --format=%s"); !strings.Contains(log, "Revert") {
 		t.Fatal("坏的合进去了", log)
 	}
+	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
+	s.cmd.Wait()
+	enableLife(t, s)
+	s.check(os.Mkdir("life", 0700))
+	s.check(os.WriteFile("life/plans.md", []byte("核心自测"), 0600))
+	s.start()
+	s.ask("/discard "+candidate(), "已放弃")
+	shell("test ! -e bin/next && test ! -e bin/candidate")
 	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
 	s.cmd.Wait()
 }

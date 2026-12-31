@@ -35,13 +35,14 @@ func (m Member) Name() string {
 }
 
 type Message struct {
-	Request *Request `json:"-"`
-	ID      int64    `json:"message_id"`
-	Group   int64    `json:"group_id"`
-	User    int64    `json:"user_id"`
-	Self    int64    `json:"self_id"`
-	Sender  Member
-	Message []Segment
+	Outgoing string   `json:"-"` // 她主动说的话，只能从进程内排进来
+	Request  *Request `json:"-"`
+	ID       int64    `json:"message_id"`
+	Group    int64    `json:"group_id"`
+	User     int64    `json:"user_id"`
+	Self     int64    `json:"self_id"`
+	Sender   Member
+	Message  []Segment
 }
 
 type Segment struct {
@@ -127,22 +128,22 @@ func (in *Inbox) Text(user int64, name, text string) {
 	in.Push(m)
 }
 
-func (in *Inbox) Push(m Message) {
+func (in *Inbox) Push(m Message) bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.closed || time.Now().Before(in.muted) {
-		return
+		return false
 	}
 	if in.talking != 0 && in.talking != m.User && slices.ContainsFunc(m.Message, func(s Segment) bool {
 		return s.Type == "at" && s.Data.QQ == strconv.FormatInt(m.Self, 10)
 	}) {
-		in.Extra.Push(m)
-		return
+		return in.Extra.Push(m)
 	}
 	in.queue = append(in.queue, m)
 	if len(in.queue) == 1 {
 		in.Ready <- struct{}{}
 	}
+	return true
 }
 
 // 读桥时就叫停正忙的那一轮，不能等模型或工具回来才处理禁言。
@@ -284,6 +285,24 @@ func (q *QQ) action(ctx context.Context, name string, params object, out any) er
 		return fmt.Errorf("%s: %s %s", name, e.Status, e.Wording)
 	}
 	return json.Unmarshal(e.Data, out)
+}
+
+// GroupNames 只给她看已开启聊天的群名，编号和配置顺序一致。
+func (q *QQ) GroupNames(ctx context.Context, groups []int64) (string, error) {
+	var list []struct {
+		ID   int64  `json:"group_id"`
+		Name string `json:"group_name"`
+	}
+	if err := q.action(ctx, "get_group_list", object{}, &list); err != nil {
+		return "", err
+	}
+	var result strings.Builder
+	for _, g := range list {
+		if i := slices.Index(groups, g.ID); i >= 0 {
+			fmt.Fprintf(&result, "%d %q\n", i+1, g.Name)
+		}
+	}
+	return result.String(), nil
 }
 
 // Members 拉一个群的名单。每条消息都查会被腾讯封号，拉到的要留着用。

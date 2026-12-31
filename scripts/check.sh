@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/bin/zsh -f
 # 防止仓库再次长歪。规矩见 CLAUDE.md。
 set -eu
 cd "${0:A:h}/.."
@@ -25,6 +25,7 @@ words=${SOYO_PRIVATE_WORDS:-$HOME/.config/soyo/private-words}
 
 if (( code + test )); then
   [[ -z "$(gofmt -l .)" ]] || fail "gofmt"
-  go vet ./... && go test -race ./...
+  go vet ./...
+  go test -race ./...
 fi
 print "check: 代码 $code 行，测试 $test 行"

@@ -27,6 +27,7 @@ type Config struct {
 	Models        map[string]string // 名字到模型，本人发 /名字 就换过去
 	Model         string            // 平时用哪个，写名字
 	Heavy, Worker string
+	Life          string // 独立生活使用的 Codex 模型
 	Planner       string // 改自己的核心代码时，出方案的那个
 	Groups, Bots  []int64
 	Names, Tools  []string
@@ -35,6 +36,7 @@ type Config struct {
 
 // 一个聊天一个 Chat，在自己的 goroutine 里从头跑到尾，互不等待。
 type Chat struct {
+	Private *infra.Inbox // 核心候选版只告诉本人
 	Primary *infra.Inbox // 只有分流的群聊有这一项
 	Config
 	memory.Notes
@@ -175,6 +177,12 @@ collect:
 		c.meet(ctx, batch)
 		ambient := 0
 		for _, m := range batch {
+			if m.Outgoing != "" {
+				if err := c.deliver(ctx, m.Outgoing, infra.Text(m.Outgoing)); err != nil {
+					return err
+				}
+				continue
+			}
 			if handled, err := c.review(ctx, m); err != nil {
 				return err
 			} else if handled {
@@ -318,7 +326,7 @@ again:
 	return c.save(Session{c.state.ID, c.state.Hash, time.Now(), tokens})
 }
 
-// 加群审核只走本人私聊。附言不送模型，桥的 flag 不出进程。
+// 加群审核和核心上线只走本人私聊。附言不送模型，桥的 flag 不出进程。
 func (c *Chat) review(ctx context.Context, m infra.Message) (bool, error) {
 	if c.Group != 0 || c.QQ == nil {
 		return false, nil
@@ -340,6 +348,13 @@ func (c *Chat) review(ctx context.Context, m infra.Message) (bool, error) {
 			return false, nil
 		}
 		cmd := strings.Fields(m.Message[0].Data.Text)
+		if len(cmd) == 2 && (cmd[0] == "/deploy" || cmd[0] == "/discard") {
+			answer, err := c.decide(ctx, cmd[1], cmd[0] == "/deploy")
+			if err != nil {
+				return true, err
+			}
+			return true, c.deliver(ctx, answer, infra.Text(answer))
+		}
 		if len(cmd) != 2 || (cmd[0] != "/approve" && cmd[0] != "/reject") {
 			return false, nil
 		}
@@ -531,13 +546,18 @@ const long = 300
 
 // send 发一条。不给 parts 就发 text 本身。
 func (c *Chat) send(ctx context.Context, text string, parts ...infra.Part) (err error) {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	if c.forget() {
 		return errors.New("有话被撤回，没发")
 	}
 	c.spoke = true
+	return c.deliver(ctx, text, parts...)
+}
+
+// 主动分享和上线回执独立于聊天回复，保留禁言取消和发送记录。
+func (c *Chat) deliver(ctx context.Context, text string, parts ...infra.Part) (err error) {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if parts == nil && c.Group != 0 && utf8.RuneCountInString(text) > long {
 		err = c.QQ.Fold(ctx, c.Group, c.self, c.Names[0], strings.Split(text, "\n\n"))
 	} else {

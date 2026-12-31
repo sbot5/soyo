@@ -92,7 +92,9 @@ func (r *reply) flush() {
 const (
 	Guest = "guest" // 上网查，用她自己的工具，碰不到这台机器
 	Owner = "owner" // 跑命令、改文件，都不再问，也用她自己的工具
+	Life  = "life"  // 她自己的生活和项目，独立于聊天与后台工单
 	Work  = "work"  // 跟 Owner 一样放开，但没有她的工具，后台干活用
+	Core  = "core"  // 只写这次核心改动的工作区
 	Plan  = "plan"  // 只读眼前这份代码，给 Neon 出方案
 )
 
@@ -160,6 +162,9 @@ func (a *ACP) start(home string) error {
 		cmd = exec.Command(filepath.Join(bin, "claude-agent-acp"))
 	case "codex":
 		dir := filepath.Join(home, "codex")
+		if a.role == Life || a.role == Core {
+			dir = filepath.Join(home, "codex-"+a.role)
+		}
 		config, err := a.codex(dir)
 		if err != nil {
 			return err
@@ -204,6 +209,45 @@ func (a *ACP) start(home string) error {
 	return err
 }
 
+func coreProfile(dir string) error {
+	// 候选代码由受限试跑进程执行，开发模型只交付工作树的文件。
+	profile := fmt.Sprintf(`default_permissions = "soyo-core"
+approval_policy = "never"
+[permissions.soyo-core.filesystem]
+":minimal" = "read"
+"/opt/homebrew" = "read"
+%q = "deny"
+[permissions.soyo-core.filesystem.":workspace_roots"]
+"." = "write"
+".git" = "deny"
+`, filepath.Dir(dir))
+	return os.WriteFile(filepath.Join(dir, "config.toml"), []byte(profile), 0600)
+}
+
+// 生活保留终端和网络，启动文件和宿主 Git 配置不可改。
+func lifeProfile(dir string) error {
+	home := filepath.Dir(dir)
+	profile := fmt.Sprintf(`default_permissions = "soyo-life"
+approval_policy = "never"
+[permissions.soyo-life.filesystem]
+":root" = "read"
+":tmpdir" = "write"
+":slash_tmp" = "write"
+"~/.codex" = "deny"
+"~/.ssh" = "deny"
+"~/.gemini" = "deny"
+"~/.claude" = "deny"
+"~/.config/gh" = "read"
+"~/Library/Keychains" = "deny"
+%q = "deny"
+%q = "write"
+%q = "read"
+[permissions.soyo-life.network]
+enabled = true
+`, home, filepath.Join(home, "life"), filepath.Join(home, "repo"))
+	return os.WriteFile(filepath.Join(dir, "config.toml"), []byte(profile), 0600)
+}
+
 // codex 给 Codex 单独一个家，只借本人的登录，不带进本人的钩子、MCP 和全局说明。
 func (a *ACP) codex(dir string) ([]byte, error) {
 	user, err := os.UserHomeDir()
@@ -215,6 +259,15 @@ func (a *ACP) codex(dir string) ([]byte, error) {
 	}
 	for _, name := range []string{"auth.json", "auth.lock"} {
 		if err = os.Symlink(filepath.Join(user, ".codex", name), filepath.Join(dir, name)); err != nil && !os.IsExist(err) {
+			return nil, err
+		}
+	}
+	if a.role == Core {
+		if err := coreProfile(dir); err != nil {
+			return nil, err
+		}
+	} else if a.role == Life {
+		if err := lifeProfile(dir); err != nil {
 			return nil, err
 		}
 	}
@@ -232,7 +285,7 @@ func (a *ACP) codex(dir string) ([]byte, error) {
 		config["model_instructions_file"], config["features"] = base, off
 		config["sandbox_mode"], config["approval_policy"] = "read-only", "never"
 	}
-	if a.role != Work {
+	if a.role != Work && a.role != Core {
 		// 不然每次用她自己的工具都要先审一遍，群里干脆用不了。没有工具服务的会话带上这条会起不来。
 		config["mcp_servers"] = object{"soyo": object{"default_tools_approval_mode": "approve"}}
 	}

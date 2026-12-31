@@ -11,7 +11,8 @@ Being rewritten. You can now chat with her in the terminal, in QQ direct message
 - When a busy group has just gone quiet, she sometimes chimes in on her own.
 - She can talk through Gemini, Claude or Codex, and the owner switches between them with one message.
 - She does real work for her owner, asked for in direct messages or in a group. Big jobs run in the background and she reports back when they finish. In direct messages she is always reachable: if the owner speaks while she is in the middle of something, that work moves to the background too, and she answers first.
-- She adds tools to herself, and can change her own core and roll it back.
+- She can spend time on interests and projects of her own, and choose when to share them.
+- She can add tools and test a new core. The owner decides whether to run it.
 - At four every morning she goes through the day's chats and writes down what will be useful later.
 
 [VISION.md](VISION.md) describes what she should become and how the code is split. Rules for coding agents are in [CLAUDE.md](CLAUDE.md).
@@ -31,8 +32,9 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | `config.json` | See below |
 | `mind/soul.md` | Who she is and how she talks |
 | `mind/owner.md`, `mind/group.md` | Appended to the persona to tell her whether this is the owner's direct messages or a group |
-| `mind/work.md` | System prompt for background jobs |
+| `mind/work.md` | System prompt for general background jobs |
 | `mind/dream.md` | System prompt for tidying up the past day's chats at four in the morning |
+| `life/` | Her own notes, projects and blog. Only `self.md` joins the shared persona |
 | `stickers/` | One image per sticker. The file name without its extension is the sticker's name |
 | `memory/` | What she remembers, one Markdown file per fact, with a summary on the first line. `owner/` is used only in the owner's direct messages, `public/` everywhere, and the rest is split by group number. You can open and edit the files directly |
 | `journal/` | The chat log, one file per day |
@@ -44,7 +46,8 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | `models` | The models she can chat with, each under a short name, for example `{"claude": "claude-opus-5-6[low]", "codex": "gpt-6.3-astra[low]", "gemini": "gemini-4-neon-medium"}`. Names starting with `claude-` go to Claude and `gpt-` to Codex, with the effort in brackets. Everything else goes to `agy` |
 | `model` | The short name she uses unless a chat has been switched |
 | `heavy` | The model for the nightly tidy-up. Defaults to the one in `model` |
-| `worker` | The model for background jobs. Defaults to `heavy` |
+| `life` | Set to `gpt-6.3-astra[max]` to give her independent time and the permissions described below. Off when omitted |
+| `worker` | General background jobs use this model and effort. Defaults to `heavy`. Tool and core development use the configured Codex model at high effort |
 | `planner` | The read-only planner for core changes, `gemini-4-neon-xhigh` |
 | `url`, `token`, `groups` | For connecting QQ: the address and token of a OneBot v11 forward WebSocket, and the groups she is in |
 | `bots` | QQ numbers of known bots to ignore in groups. The owner is exempt. |
@@ -78,17 +81,27 @@ A person can follow up without another mention for a minute. To break loops, aft
 
 The owner receives invitations and applications for configured groups in private. Use the exact `/approve CODE` or `/reject CODE` from that message. Each code is used once and expires on restart. Approving an invitation does not enable chat in that group. Add its number to `groups` separately.
 
+## Time of her own
+
+The QQ service runs one independent activity at a time across all chats. It starts at noon and wakes every 30 minutes through 23:30, in local time. Each wake opens a fresh Codex Max session. Busy and missed slots are skipped. She can change the daily window and interval with `routine`. That change survives restarts in `routine.json`. The terminal and upgrade smoke test never start this schedule.
+
+She gets her core persona and her own `life/plans.md`. Her diary, reading, interests, projects and blog live in separate folders under `life/`. She can edit `life/self.md` to share changes in taste or habits with all chats. Private conversations and their notes stay separate. Only an explicit `share` enters the QQ queue, addressed to the owner or a configured group. Muting a group also stops these messages.
+
+**Enable this only for a trusted installation.** This role can run commands and use the network. It can write under `life/` and in temporary directories. Keep projects and their local dependencies there. Shell startup files and host Git settings do not get write access. The signed-in GitHub CLI can still publish with the permissions of its account.
+
+## How she develops a tool
+
+When the owner asks for a new tool or a change to one, she passes the tool name in `work.tool` and the request, example and acceptance criteria in `work.task`. Codex (high) works from the repository root using [the project guide](CLAUDE.md) and [the tool contract](tools/README.md). She checks the result against the request and can send corrections back to the same job by ID. Using an existing tool does not start a development job.
+
 ## How she changes her own core
 
-A new tool is only a folder, so it needs none of this. When the owner asks for something a tool cannot do:
+1. The owner can ask for a plan, or she can propose a change during her own time. A pending candidate or an active job blocks new core plans. Gemini Neon (xhigh) reads the installed source and plans the change. Failures of self-initiated jobs stay in the local log.
+2. Codex (high) edits files in a fresh worktree. Interrupted work stays in its own `upgrade-*` directory. The controller commits locally and checks a clean copy in a macOS sandbox with a temporary home, synthetic configuration and a local ACP test double. It uses cached Go modules and permits loopback for tests. The nested suite uses short mode to avoid nesting `sandbox-exec`. Run the full `scripts/check.sh` separately to exercise the upgrade path.
+3. The owner receives a private preview with a change summary and a 12-character revision. The candidate survives a restart without going live. Only a direct text from the owner in private can select `/deploy REVISION` or `/discard REVISION`. The installed revision and candidate file are checked before activation.
+4. The program and its release record live in a single version directory. Approval renames the candidate link to `next`. After idle time, `run.sh` switches `current` to the approved directory in one rename. If it is not ready within 90 seconds or dies within 10 minutes, the previous build returns.
+5. After 10 minutes the change is merged into `main` and pushed, unless the owner asked to hold the push.
 
-1. Gemini Neon (xhigh) reads the code, without being able to change it, and writes a plan. She explains it to the owner.
-2. The owner agrees, or said at the start to go straight ahead. Codex uses the configured GPT worker with high effort in a separate git worktree. Regular jobs keep their configured effort.
-3. The program runs `scripts/check.sh`, builds, and has the new build answer one message in an empty home. If any of that fails, nothing changes.
-4. When nobody is waiting for her, she exits and `run.sh` starts the new build. If it is not ready within 90 seconds, or dies within 10 minutes, `run.sh` puts the old build back and she says why.
-5. After 10 minutes the change is merged into `main` and pushed, unless the owner said not to push.
-
-This needs a clone of this repository at `~/soyo/repo` and `run.sh`. `run.sh` itself is never replaced automatically.
+This needs a clone at `~/soyo/repo`, a repository-local Git author, Python 3, cached Go dependencies and the matching `scripts/run.sh` installed at `~/soyo/bin/run.sh`. Install the launcher with this core. Older launchers expect a single binary at `next`. Before switching launchers, finish any pending upgrade and set aside old release files in `bin/` (including `last`, `next`, `release.json`, `candidate`, `candidate.json` and `broken`). The running program is `bin/current/soyo`, starting with `current` pointing at the initial `bin/` directory.
 
 For public lookups, image tools and CS2 setup, see [tools/README.md](tools/README.md). Anyone in an enabled group can request a reading. The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
 

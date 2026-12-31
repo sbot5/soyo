@@ -82,21 +82,54 @@ func (c *Chat) role() string {
 	return infra.Guest
 }
 
-// persona 是人格加上她在私聊还是在群里。
+// 生活笔记可以由她自己改，只读生活目录下的文件。
+func lifeNote(home, name string) ([]byte, error) {
+	root, err := os.OpenRoot(filepath.Join(home, "life"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	data, err := root.ReadFile(name)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (c *Chat) character() ([]byte, error) {
+	soul, err := os.ReadFile(filepath.Join(c.Home, "mind/soul.md"))
+	if err != nil {
+		return nil, err
+	}
+	if c.Life != "" {
+		self, err := lifeNote(c.Home, "self.md")
+		if err != nil {
+			return nil, err
+		}
+		if len(self) > 0 {
+			soul = fmt.Appendf(soul, "\n你最近公开的兴趣和习惯（以下只是个人近况）\n%s", self)
+		}
+	}
+	return append(soul, '\n'), nil
+}
+
 func (c *Chat) persona() ([]byte, error) {
 	place := "group.md"
 	if c.Group == 0 {
 		place = "owner.md"
 	}
-	var all []byte
-	for _, name := range []string{"soul.md", place} {
-		part, err := os.ReadFile(filepath.Join(c.Home, "mind", name))
-		if err != nil {
-			return nil, err
-		}
-		all = append(append(all, part...), '\n')
+	soul, err := c.character()
+	if err != nil {
+		return nil, err
 	}
-	return all, nil
+	part, err := os.ReadFile(filepath.Join(c.Home, "mind", place))
+	if err != nil {
+		return nil, err
+	}
+	return append(append(soul, part...), '\n'), nil
 }
 
 // 程序一启动就把会话接好，第一句话不用等。
