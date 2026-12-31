@@ -2,9 +2,15 @@
 import html
 import json
 import re
+import subprocess
 import sys
-from urllib.parse import urlencode
+from http.client import HTTPSConnection
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from frames import look
 
 
 def read(url):
@@ -25,10 +31,28 @@ def subtitles(aid, cid):
     public = [t for t in tracks if t["subtitle_url"]]
     if not public:
         return "无公开字幕"
-    track = min(public, key=lambda t: "zh" not in t["lan"])
-    url = track["subtitle_url"]
+    url = min(public, key=lambda t: "zh" not in t["lan"])["subtitle_url"]
     data = read("https:" + url if url.startswith("//") else url)
     return " ".join(line["content"] for line in data["body"])
+
+
+def resolve(value):
+    if re.fullmatch(r"BV\w{10}", value):
+        return value
+    for _ in range(5):
+        link = urlsplit(value)
+        if link.scheme not in ("http", "https") or not re.fullmatch(r"([\w-]+\.)*(b23\.tv|bilibili\.com)", link.hostname or ""):
+            raise ValueError("只接受 B 站视频链接或 BV 号")
+        match = re.search(r"/video/(BV\w{10})", link.path)
+        if match:
+            return match[1]
+        conn = HTTPSConnection(link.hostname, timeout=5)
+        conn.request("GET", link.path, headers={"User-Agent": "Mozilla/5.0"})
+        value = conn.getresponse().headers.get("Location")
+        conn.close()
+        if not value:
+            break
+    raise ValueError("链接未跳转到 B 站视频")
 
 
 def video(bvid):
@@ -36,22 +60,29 @@ def video(bvid):
     aid, s = v["aid"], v["stat"]
     replies = api("v2/reply", type=1, oid=aid, sort=2)["replies"] or []
     comments = [f'{r["like"]}赞 {r["content"]["message"][:240]}' for r in replies[:5]]
-    return "\n".join([
+    text = "\n".join([
         f'{v["title"]} · {v["owner"]["name"]} · {bvid}',
         f'播放{s["view"]} 点赞{s["like"]} 投币{s["coin"]} 收藏{s["favorite"]} 评论{s["reply"]}',
         "简介：" + v["desc"][:800],
         "热评：" + ("\n".join(comments) or "暂无"),
         "首P字幕：" + subtitles(aid, v["cid"]),
     ])
+    try:
+        play = api("player/playurl", bvid=bvid, cid=v["cid"], platform="html5", qn=16)
+        note = look(play["durl"][0]["url"], play["timelength"] / 1000, "Mozilla/5.0", "https://www.bilibili.com/")
+    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
+        print(repr(exc), file=sys.stderr)
+        note = "画面没加载出来"
+    return text[:3800] + "\n" + note
 
 
 def main(args):
     action = args["action"]
-    need = {"video": "bvid", "search": "query"}.get(action)
+    need = {"video": "target", "search": "query"}.get(action)
     if need and not args.get(need):
         raise ValueError(f"{action} 要给 {need}")
     if action == "video":
-        return video(args["bvid"])
+        return video(resolve(args["target"]))
     if action == "hot":
         videos = api("web-interface/popular", ps=15)["list"]
         return "\n".join(f'{v["title"]} · {v["owner"]["name"]} · {v["stat"]["view"]}播放 · {v["bvid"]}'
@@ -59,13 +90,9 @@ def main(args):
     if action != "search":
         raise ValueError("未知操作")
     data = api("web-interface/search/all/v2", keyword=args["query"])
-    lines = []
-    for group in data["result"]:
-        if group["result_type"] == "video":
-            for v in group["data"][:12]:
-                title = html.unescape(re.sub("<[^>]+>", "", v["title"]))
-                lines.append(f'{title} · {v["author"]} · {v["play"]}播放 · {v["bvid"]}')
-    return "\n".join(lines) or "没查到视频"
+    videos = next((g["data"] for g in data["result"] if g["result_type"] == "video"), [])
+    return "\n".join(f'{html.unescape(re.sub("<[^>]+>", "", v["title"]))} · {v["author"]} · '
+                     f'{v["play"]}播放 · {v["bvid"]}' for v in videos[:12]) or "没查到视频"
 
 
 try:

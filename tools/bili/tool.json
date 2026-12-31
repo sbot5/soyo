@@ -1,6 +1,6 @@
 {
   "name": "bili",
-  "description": "看 B 站热门、按关键词搜视频，或按 BV 号看视频简介、数据、公开字幕和热评。",
+  "description": "看 B 站热门、按关键词搜视频，或按 BV 号或链接看视频九张画面、简介、数据、公开字幕和热评。",
   "input": {
     "type": "object",
     "properties": {
@@ -11,17 +11,17 @@
           "search",
           "video"
         ],
-        "description": "hot 看热门，search 按 query 搜，video 按 bvid 看一个视频"
+        "description": "hot 看热门，search 按 query 搜，video 按 target 看一个视频"
       },
       "query": {
         "type": "string",
         "minLength": 1,
         "description": "搜索关键词，search 时必填"
       },
-      "bvid": {
+      "target": {
         "type": "string",
         "minLength": 1,
-        "description": "视频 BV 号，video 时必填"
+        "description": "BV 号、B 站视频网址或 b23.tv 短链接，video 时必填"
       }
     },
     "required": [

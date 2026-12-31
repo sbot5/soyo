@@ -70,7 +70,7 @@ def main(args):
     )
     if result.returncode:
         raise ValueError(result.stderr.strip().splitlines()[-1] if result.stderr else "配音进程异常退出")
-    return "已生成月之森口音语音"
+    return "用月之森口音念了：" + args["text"]
 
 
 try:
