@@ -670,6 +670,9 @@ func TestChat(t *testing.T) {
 	if msg := receive(2, "留下"); strings.Contains(msg, "撤掉") {
 		t.Fatal(msg)
 	}
+	if left, _ := exec.Command("grep", "-rh", "撤掉", "journal").Output(); len(left) > 0 {
+		t.Fatal("撤回的还在记录里 ", string(left))
+	}
 	for range 15 {
 		send(2, 6, "蓝莓糖")
 	}
@@ -750,6 +753,7 @@ func TestUpgrade(t *testing.T) {
 	s.receive(0, "退回上一版")
 	s.connect()
 	pushed("Revert")
+	s.ask("还在吗", "后台：对方让你退回上一版")
 	s.ask("改坏", "1 号活")
 	s.read(0, "检查和试跑都过了")
 	s.connect()

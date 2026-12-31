@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sbot5/soyo/internal/infra"
+	"github.com/sbot5/soyo/internal/memory"
 )
 
 // 她改自己的核心代码：Claude 只读代码出方案，本人点头，Codex 在另一份工作区里照着改，
@@ -206,11 +207,14 @@ func (c *Chat) back() string {
 	if err != nil {
 		return "（没有能退的上一版）"
 	}
-	err = os.Remove(filepath.Join(bin, "release.json"))
+	// 这句不经过模型，记一笔她才知道自己退了
+	err = errors.Join(os.Remove(filepath.Join(bin, "release.json")), c.record(memory.Line{User: -1, Name: "后台", Text: "对方让你退回上一版，上次改核心的那处已经撤掉了"}))
 	if r.Merged {
-		if _, err = c.git(context.Background(), "revert", "--no-edit", r.From+".."+r.To); err == nil && !r.Hold {
-			_, err = c.git(context.Background(), "push")
+		_, e := c.git(context.Background(), "revert", "--no-edit", r.From+".."+r.To)
+		if e == nil && !r.Hold {
+			_, e = c.git(context.Background(), "push")
 		}
+		err = errors.Join(err, e)
 	}
 	time.AfterFunc(time.Second, func() { os.Exit(0) })
 	if err != nil {
