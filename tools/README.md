@@ -44,3 +44,5 @@ She decides whether to use a tool from `description` alone, so say clearly what 
 | `SOYO_SEE` | A temporary folder. Images put here are shown only to her. Each can be at most 10,000 bytes, but there can be several |
 
 Variables under `env` in `config.json` are passed in as well. Keep local paths and secrets there, never in the tool.
+
+Tools have no test files. Run it once by hand and look at what comes out.
