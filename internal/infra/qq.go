@@ -38,14 +38,32 @@ type Segment struct {
 
 // 群聊等模型时，读桥的 goroutine 还要给别的聊天分发消息和发送回执。
 type Inbox struct {
-	Ready chan struct{}
-	mu    sync.Mutex
-	queue []Message
+	Ready  chan struct{}
+	mu     sync.Mutex
+	queue  []Message
+	closed bool
+}
+
+func (in *Inbox) Close() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.closed = true
+	close(in.Ready)
+}
+
+func (in *Inbox) Text(user int64, name, text string) {
+	m := Message{User: user, Message: []Segment{{Type: "text"}}}
+	m.Sender.Nickname = name
+	m.Message[0].Data.Text = text
+	in.Push(m)
 }
 
 func (in *Inbox) Push(m Message) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	if in.closed {
+		return
+	}
 	in.queue = append(in.queue, m)
 	if len(in.queue) == 1 {
 		in.Ready <- struct{}{}
@@ -127,6 +145,10 @@ func (q *QQ) action(ctx context.Context, name string, params object) (Message, e
 	return e.Data, nil
 }
 
+func (q *QQ) Typing(ctx context.Context, owner int64) error {
+	return wsjson.Write(ctx, q.conn, object{"action": "set_input_status", "params": object{"user_id": owner, "event_type": 1}})
+}
+
 func (q *QQ) Send(ctx context.Context, group, owner int64, text, kind string, data []byte) error {
 	if q == nil {
 		_, err := fmt.Println(text)
@@ -134,7 +156,11 @@ func (q *QQ) Send(ctx context.Context, group, owner int64, text, kind string, da
 	}
 	params := object{"message": text, "auto_escape": true}
 	if kind != "" {
-		params["message"] = []object{{"type": kind, "data": object{"file": "base64://" + base64.StdEncoding.EncodeToString(data)}}}
+		payload := object{"file": "base64://" + base64.StdEncoding.EncodeToString(data)}
+		if kind == "sticker" {
+			kind, payload["sub_type"], payload["summary"] = "image", 1, "[动画表情]"
+		}
+		params["message"] = []object{{"type": kind, "data": payload}}
 	}
 	method := "send_private_msg"
 	if group == 0 {
@@ -219,6 +245,8 @@ func (q *QQ) Read(ctx context.Context, m Message) Content {
 }
 
 func Image(ctx context.Context, url string) (Block, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return Block{}, err

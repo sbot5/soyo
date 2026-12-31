@@ -25,6 +25,10 @@ func (n Notes) scope() string {
 	return strconv.FormatInt(n.Group, 10)
 }
 
+func ValidName(s string) bool {
+	return filepath.IsLocal(s) && filepath.Base(s) == s && !strings.ContainsAny(s, "\r\n")
+}
+
 func (n Notes) Remember(args []byte) error {
 	var a struct {
 		Title, Summary, Note string
@@ -33,7 +37,7 @@ func (n Notes) Remember(args []byte) error {
 	if err := json.Unmarshal(args, &a); err != nil {
 		return err
 	}
-	if !filepath.IsLocal(a.Title) || filepath.Base(a.Title) != a.Title || strings.ContainsAny(a.Title+a.Summary, "\r\n") || a.Summary == "" {
+	if !ValidName(a.Title) || strings.ContainsAny(a.Summary, "\r\n") || a.Summary == "" {
 		return fmt.Errorf("标题不能带路径，概括只写一行")
 	}
 	scope := n.scope()

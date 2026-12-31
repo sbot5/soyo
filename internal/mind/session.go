@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"mime"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -93,15 +95,24 @@ func (c *Chat) prepare(ctx context.Context, resume bool) error {
 	if err != nil {
 		return err
 	}
-	// AGY 不让群聊的模型看工具参数，写进系统提示才不用猜。
-	persona = append(persona, "\n# 你的工具\n\n参数照这里写：\n"...)
-	for _, t := range tools {
-		input, err := json.Marshal(t.Input)
-		if err != nil {
-			return err
-		}
-		persona = fmt.Appendf(persona, "- %s：%s%s\n", t.Name, t.Description, input)
+	files, err := os.ReadDir(filepath.Join(c.Home, "stickers"))
+	if err != nil {
+		return err
 	}
+	var names []string
+	c.stickers = map[string]string{}
+	for _, f := range files {
+		ext := filepath.Ext(f.Name())
+		if !f.IsDir() && strings.HasPrefix(mime.TypeByExtension(ext), "image/") {
+			name := strings.TrimSuffix(f.Name(), ext)
+			names = append(names, name)
+			c.stickers[name] = filepath.Join(c.Home, "stickers", f.Name())
+		}
+	}
+	if len(names) > 0 {
+		persona = fmt.Appendf(persona, "想发表情就写 [[表情:名字]]，可选：%s\n", strings.Join(names, "、"))
+	}
+	persona = withTools(persona, tools)
 	hash := fmt.Sprintf("%x", sha256.Sum256(persona))
 	if c.state.ID != "" && c.state.Hash == hash && c.state.Input <= 60000 {
 		if !resume {
@@ -125,4 +136,13 @@ func (c *Chat) prepare(ctx context.Context, resume bool) error {
 func (c *Chat) idle() bool {
 	n := len(c.history)
 	return n > 0 && !c.state.Read.IsZero() && time.Since(c.history[n-1].Time) > 3*time.Hour
+}
+
+func withTools(persona []byte, tools []capabilities.Tool) []byte {
+	// AGY 不让群聊的模型看工具参数，写进系统提示才不用猜。
+	persona = append(persona, "\n# 你的工具\n\n参数照这里写：\n"...)
+	for _, t := range tools {
+		persona = fmt.Appendf(persona, "- %s：%s%s\n", t.Name, t.Description, t.Input)
+	}
+	return persona
 }

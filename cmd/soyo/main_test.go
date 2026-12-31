@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sbot5/soyo/internal/mind"
+
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
@@ -26,6 +28,16 @@ func TestMain(m *testing.M) {
 	case "agy":
 		model()
 	case "soyo":
+		mind.Pause, mind.MaxWait, mind.Quiet = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond
+		if _, err := os.Stat("night"); err == nil {
+			at := time.Now().Add(500 * time.Millisecond)
+			mind.NextDream = func() time.Duration {
+				if time.Now().After(at) {
+					return time.Hour
+				}
+				return time.Until(at)
+			}
+		}
 		main()
 	default:
 		os.Exit(m.Run())
@@ -64,6 +76,7 @@ func mcp(url, method string, params fields) string {
 func model() {
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	var release func()
+	pending := map[string]int{}
 	urls, menus := map[string]string{}, map[string]string{}
 	agent := os.Args[len(os.Args)-1]
 	profile := ".gemini/config/agents/" + agent + "/agent.md"
@@ -78,9 +91,9 @@ func model() {
 			ID     int
 			Method string
 			Params struct {
-				SessionID  string
-				MCPServers []struct{ URL string }
-				Prompt     []struct{ Text string }
+				SessionID, ModelID string
+				MCPServers         []struct{ URL string }
+				Prompt             []struct{ Text string }
 			}
 		}
 		if in.Decode(&req) != nil {
@@ -95,13 +108,18 @@ func model() {
 			if err != nil {
 				panic(err)
 			}
+			result["sessionId"] = id
+			if len(req.Params.MCPServers) == 0 {
+				menus[id] = "work"
+				break
+			}
 			list := mcp(req.Params.MCPServers[0].URL, "tools/list", nil)
 			for name := range strings.SplitSeq(list, ",") {
 				if !bytes.Contains(body, []byte("- "+name+"：")) {
 					panic("系统提示里没写 " + name)
 				}
 			}
-			if strings.Contains(list, "vault") == (agent == "soyo-guest") {
+			if list != "remember,recall" && strings.Contains(list, "vault") == (agent == "soyo-guest") {
 				panic("private 工具给错了人")
 			}
 			fallthrough
@@ -109,8 +127,12 @@ func model() {
 			result["sessionId"] = id
 			urls[id] = req.Params.MCPServers[0].URL
 			menus[id] = mcp(urls[id], "tools/list", nil)
+		case "session/set_model":
+			if (req.Params.ModelID == "strong") != (menus[id] == "work" || menus[id] == "remember,recall") {
+				panic("模型不对")
+			}
 		case "session/prompt":
-			if urls[id] == "" {
+			if menus[id] == "" {
 				panic("会话未接上")
 			}
 			var text string
@@ -124,6 +146,56 @@ func model() {
 			}
 			cached := 0
 			switch {
+			case menus[id] == "work":
+				if text == "追加" {
+					if pending[id] != -1 {
+						panic("补话没打断原任务")
+					}
+					answer = "排序完成"
+				} else {
+					pending[id] = req.ID
+					out.Encode(fields{"method": "session/update", "params": fields{"sessionId": id, "update": fields{"sessionUpdate": "tool_call", "title": "统计中"}}})
+					continue
+				}
+			case menus[id] == "remember,recall":
+				if strings.Contains(text, "蓝莓糖") {
+					call("remember", fields{"title": "夜里", "summary": "蓝莓糖"})
+				}
+				answer = "不发出去"
+			case strings.HasSuffix(text, "开工"):
+				answer = call("work", fields{"task": "统计"})
+			case strings.HasSuffix(text, "进度"):
+				answer = call("jobs", fields{})
+			case strings.HasSuffix(text, "补话"), strings.HasSuffix(text, "叫停"):
+				result := make(chan string)
+				go func() {
+					if strings.HasSuffix(text, "叫停") {
+						result <- call("jobs", fields{"stop": 2})
+					} else {
+						result <- call("work", fields{"id": 1, "task": "追加"})
+					}
+				}()
+				var cancel struct {
+					Method string
+					Params struct{ SessionID string }
+				}
+				if err := in.Decode(&cancel); err != nil {
+					panic(err)
+				}
+				job := cancel.Params.SessionID
+				if cancel.Method != "session/cancel" || pending[job] <= 0 {
+					panic("没打断")
+				}
+				time.Sleep(30 * time.Millisecond)
+				out.Encode(fields{"id": pending[job], "result": fields{"stopReason": "cancelled"}})
+				pending[job] = -1
+				answer = <-result
+			case strings.HasSuffix(text, "存一下"):
+				answer = call("keep", fields{"name": "开心"})
+			case strings.HasSuffix(text, "发表情"):
+				answer = "前[[表情：开心]]后"
+			case strings.HasSuffix(text, "没有就 [[noreply]]）"):
+				answer = "我也想吃"
 			case strings.HasSuffix(text, "画画"):
 				answer = call("paint", fields{"color": "red"})
 				if strings.Contains(answer, "已经发出去了") {
@@ -195,7 +267,7 @@ func TestChat(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Chdir(home)
-	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	exe, err := os.Executable()
 	check(err)
@@ -203,11 +275,15 @@ func TestChat(t *testing.T) {
 		check(os.Symlink(exe, name))
 	}
 	check(os.Mkdir("mind", 0700))
-	for _, name := range []string{"soul", "owner", "group"} {
+	for _, name := range []string{"soul", "owner", "group", "work", "dream"} {
 		check(os.WriteFile("mind/"+name+".md", []byte(name), 0600))
 	}
 	conns := make(chan *websocket.Conn, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pic" {
+			fmt.Fprint(w, "GIF89a")
+			return
+		}
 		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			t.Error(err)
@@ -216,7 +292,7 @@ func TestChat(t *testing.T) {
 		conns <- ws
 	}))
 	defer server.Close()
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"model":"mock","tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"model":"mock","heavy":"strong","chime":10,"tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
 	check(os.WriteFile("config.json", []byte(config), 0600))
 	var cmd *exec.Cmd
 	var ws *websocket.Conn
@@ -258,6 +334,12 @@ func TestChat(t *testing.T) {
 			}
 		}
 		check(wsjson.Read(ctx, ws, &msg))
+		if msg.Action == "set_input_status" {
+			if msg.Params.User != 1 {
+				t.Fatal("正在输入给错人")
+			}
+			check(wsjson.Read(ctx, ws, &msg))
+		}
 		if msg.Action == "get_msg" {
 			check(wsjson.Write(ctx, ws, fields{"status": "ok", "echo": msg.Echo, "data": fields{"group_id": group, "user_id": 9}}))
 			check(wsjson.Read(ctx, ws, &msg))
@@ -317,14 +399,14 @@ echo 红色
 	if d := time.Since(first); d < 100*time.Millisecond || d > 3*time.Second {
 		t.Fatal(d)
 	}
+	read(0, "下一轮\n同学1：权限allow")
 	send(3, 1, "小禾权限")
 	read(3, "deny")
 
-	read(0, "下一轮\n同学1：权限allow")
 	send(3, 1, "继续")
 	read(3, "继续")
 	send(3, 1, "释放")
-	read(2, "同学5：背景\n同学1→你：@你 暂停")
+	read(2, "同学5：背景\n同学1（最熟的那位）→你：@你 暂停")
 	send(2, 1, "接着说")
 	id := read(2, "接着说")
 	send(2, 1, "沉默")
@@ -334,8 +416,10 @@ echo 红色
 	if read(2, "同学7：[表情]\n同学8→你：（引用你：）引用") != id {
 		t.Fatal("别人发个表情就换了会话")
 	}
-	send(2, 1, "小禾看图", fields{"type": "image", "data": fields{"url": "http://127.0.0.1:1/a.png"}})
-	read(2, "（有张图没取到）")
+	image := func(url string) fields { return fields{"type": "image", "data": fields{"url": url}} }
+	send(2, 7, "", image(server.URL+"/pic"))
+	send(2, 1, "小禾看图", image("http://127.0.0.1:1/a.png"))
+	read(2, "同学7那句里的图：同学1那句里的图：（没取到）")
 	send(3, 5, "小禾断线")
 	read(3, "断线")
 	stop()
@@ -418,5 +502,41 @@ echo 红色
 	if msg := receive(2, "paint"); strings.Contains(msg, "fresh") {
 		t.Fatal(msg)
 	}
+	for _, text := range []string{"小禾来", "一起", "吃"} {
+		send(2, 7, text)
+		time.Sleep(15 * time.Millisecond)
+	}
+	read(2, "小禾来\n同学7：一起\n同学7：吃")
+	for range 15 {
+		send(2, 6, "蓝莓糖")
+	}
+	read(2, "我也想吃")
+	send(2, 6, "你也要吗")
+	send(0, 1, "好看吧", image(server.URL+"/pic"))
+	read(0, "好看吧")
+	send(0, 1, "存一下")
+	read(0, "存好了")
+	send(0, 1, "发表情")
+	read(0, "前")
+	if pic := receive(0, `"sub_type":1`); !strings.Contains(pic, "base64://R0lGODlh") {
+		t.Fatal(pic)
+	}
+	read(0, "后")
+	ask := func(q, want string) { t.Helper(); send(0, 1, q); read(0, want) }
+	ask("开工", "1 号活")
+	ask("喜欢什么颜色", "喜欢什么颜色")
+	ask("进度", "统计中")
+	ask("补话", "1 号活")
+	read(0, "后台：1 号活：排序完成")
+	ask("开工", "2 号活")
+	ask("叫停", "停了")
+	ask("进度", "已停")
+	stop()
+	check(os.WriteFile("night", nil, 0600))
+	start()
+	waitFor("memory/2/夜里.md")
+	check(os.WriteFile("mind/soul.md", []byte("第二天"), 0600))
+	send(2, 1, "小禾看清单")
+	read(2, "夜里：蓝莓糖")
 	stop()
 }

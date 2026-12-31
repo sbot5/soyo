@@ -12,8 +12,9 @@ type Line struct {
 	Time        time.Time
 	Group, User int64
 	Name, Text  string
-	Called      bool   `json:",omitempty"` // 是对她说的
-	Status      string `json:",omitempty"`
+	Called      bool     `json:",omitempty"` // 是对她说的
+	Status      string   `json:",omitempty"`
+	Images      []string `json:"-"` // 图的网址很快失效，不落盘
 }
 
 func (l Line) Append(dir string) error {
@@ -25,22 +26,22 @@ func (l Line) Append(dir string) error {
 	return json.NewEncoder(f).Encode(l)
 }
 
-// Recent 取每个聊天最近 30 条，只翻最近七个有记录的日子。
-func Recent(dir string) (map[int64][]Line, error) {
+// Recent 取每个聊天最近 limit 条，只翻最近七个有记录的日子。
+func Recent(dir string, limit int, since time.Time) (map[int64][]Line, error) {
 	files, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 	if err != nil {
 		return nil, err
 	}
 	history := map[int64][]Line{}
 	for _, file := range files[max(0, len(files)-7):] {
-		if err := read(file, history); err != nil {
+		if err := read(file, history, limit, since); err != nil {
 			return nil, err
 		}
 	}
 	return history, nil
 }
 
-func read(file string, history map[int64][]Line) error {
+func read(file string, history map[int64][]Line, limit int, since time.Time) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
@@ -53,8 +54,11 @@ func read(file string, history map[int64][]Line) error {
 		if err := json.Unmarshal(s.Bytes(), &l); err != nil {
 			return err
 		}
+		if l.Time.Before(since) {
+			continue
+		}
 		lines := append(history[l.Group], l)
-		history[l.Group] = lines[max(0, len(lines)-30):]
+		history[l.Group] = lines[max(0, len(lines)-limit):]
 	}
 	return s.Err()
 }

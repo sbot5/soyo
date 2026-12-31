@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/sbot5/soyo/internal/capabilities"
 	"github.com/sbot5/soyo/internal/infra"
@@ -37,12 +39,12 @@ func run() error {
 		return err
 	}
 	journal, work, guests := filepath.Join(home, "journal"), filepath.Join(home, "work"), filepath.Join(home, "guest")
-	for _, d := range []string{journal, work, guests} {
+	for _, d := range []string{journal, work, guests, filepath.Join(home, "stickers")} {
 		if err = os.MkdirAll(d, 0700); err != nil {
 			return err
 		}
 	}
-	history, err := memory.Recent(journal)
+	history, err := memory.Recent(journal, 30, time.Time{})
 	if err != nil {
 		return err
 	}
@@ -88,7 +90,7 @@ func run() error {
 		err = qq.Listen(cfg.Owner, in)
 	}
 	for _, ch := range in {
-		close(ch.Ready)
+		ch.Close()
 	}
 	wg.Wait()
 	return err
@@ -102,6 +104,7 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	if err = json.Unmarshal(data, &cfg); err != nil {
 		return cfg, err
 	}
+	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Model)
 	if cfg.Owner <= 0 || cfg.Model == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
 		return cfg, errors.New("config.json 里的 owner、model、names 或 groups 不对")
 	}
@@ -130,10 +133,7 @@ func start(home string, owner bool) (*infra.ACP, error) {
 func terminal(owner int64, in *infra.Inbox) error {
 	s := bufio.NewScanner(os.Stdin)
 	for s.Scan() {
-		m := infra.Message{User: owner, Message: []infra.Segment{{Type: "text"}}}
-		m.Sender.Nickname = "主人"
-		m.Message[0].Data.Text = s.Text()
-		in.Push(m)
+		in.Text(owner, "主人", s.Text())
 	}
 	return s.Err()
 }

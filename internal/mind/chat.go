@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -17,11 +19,12 @@ import (
 )
 
 type Config struct {
-	Owner             int64
-	URL, Token, Model string
-	Groups            []int64
-	Names, Tools      []string
-	Env               map[string]string
+	Chime                    int
+	Owner                    int64
+	URL, Token, Model, Heavy string
+	Groups                   []int64
+	Names, Tools             []string
+	Env                      map[string]string
 }
 
 // 一个聊天一个 Chat，在自己的 goroutine 里从头跑到尾，互不等待。
@@ -34,10 +37,15 @@ type Chat struct {
 	ACP      *infra.ACP
 	Sessions *Sessions
 
-	history []memory.Line
-	state   Session
-	partner int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
-	until   time.Time
+	in       *infra.Inbox
+	jobs     []*job
+	stickers map[string]string
+	image    infra.Block // 她最近看到的一张图，存表情用
+	quiet    int
+	history  []memory.Line
+	state    Session
+	partner  int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
+	until    time.Time
 }
 
 func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
@@ -45,55 +53,90 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 	if err := c.warm(); err != nil {
 		log.Printf("聊天 %d 没准备好: %v", c.Group, err)
 	}
-	for range in.Ready {
-		batch := in.Take()
-		if c.Group == 0 {
-			batch = append(batch, more(in)...)
-		}
-		if err := c.turn(batch); err != nil {
-			c.fail(err)
-		}
-	}
-}
-
-// 主人连着发的几条，等两秒没动静了再一起看。
-func more(in *infra.Inbox) (batch []infra.Message) {
+	c.in = in
+	var chime <-chan time.Time
+	var next time.Time
+	night := time.After(NextDream())
 	for {
+		var batch []infra.Message
 		select {
 		case _, ok := <-in.Ready:
 			if !ok {
-				return batch
+				return
 			}
-			batch = append(batch, in.Take()...)
-		case <-time.After(2 * time.Second):
-			return batch
+			batch = in.Take()
+		case <-chime:
+			next = time.Now().Add(time.Duration(c.Chime) * time.Minute)
+		case <-night:
+			if err := c.dream(); err != nil {
+				log.Printf("聊天 %d 整理记忆: %v", c.Group, err)
+			}
+			night = time.After(NextDream())
+			continue
+		}
+		chime = nil
+		if err := c.turn(batch); err != nil {
+			c.fail(err)
+		}
+		if c.Chime > 0 && c.quiet >= 15 && time.Now().Add(Quiet).After(next) {
+			chime = time.After(Quiet)
 		}
 	}
 }
 
+// 叫到她以后停两秒再想，免得别人一句话分几条发，她每条都回。聊热了安静四十五秒才插话。
+var Pause, MaxWait, Quiet = 2 * time.Second, 6 * time.Second, 45 * time.Second
+
 func (c *Chat) turn(batch []infra.Message) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	limit := 3 * time.Minute
+	if c.Group == 0 {
+		limit = 10 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if c.idle() {
 		c.state = Session{}
 	}
 	var partner int64
+	var deadline <-chan time.Time
 	owner := false
-	var images []string
-	for _, m := range batch {
-		msg := c.QQ.Read(ctx, m)
-		called := c.Group == 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
-		if err := c.record(memory.Line{User: m.User, Name: msg.Name, Text: msg.Quote + msg.Text, Called: called}); err != nil {
-			return err
+collect:
+	for len(batch) > 0 {
+		for _, m := range batch {
+			msg := c.QQ.Read(ctx, m)
+			called := c.Group == 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
+			if err := c.record(memory.Line{User: m.User, Name: msg.Name, Text: msg.Quote + msg.Text, Called: called, Images: msg.Images}); err != nil {
+				return err
+			}
+			if called || m.User == c.partner && time.Now().Before(c.until) {
+				if deadline == nil {
+					deadline = time.After(MaxWait)
+				}
+				partner = m.User
+				owner = owner || c.Group == 0 || m.User == c.Owner
+			}
 		}
-		if called || m.User == c.partner && time.Now().Before(c.until) {
-			partner = m.User
-			owner = owner || m.User == c.Owner
-			images = append(images, msg.Images...)
+		if partner == 0 {
+			c.quiet += len(batch)
+			return nil
+		}
+		select {
+		case _, ok := <-c.in.Ready:
+			if !ok {
+				break collect
+			}
+			batch = c.in.Take()
+		case <-time.After(Pause):
+			break collect
+		case <-deadline:
+			break collect
 		}
 	}
-	if partner == 0 {
-		return nil
+	c.quiet = 0
+	if c.Group == 0 && c.QQ != nil {
+		if err := c.QQ.Typing(ctx, c.Owner); err != nil {
+			return err
+		}
 	}
 	if err := c.prepare(ctx, false); err != nil {
 		return err
@@ -105,15 +148,22 @@ func (c *Chat) turn(batch []infra.Message) error {
 			return err
 		}
 	}
-	blocks := []infra.Block{{Type: "text", Text: index + c.unread()}}
-	for _, url := range images {
-		b, err := infra.Image(ctx, url)
+	text, pictures := c.unread()
+	if partner == 0 {
+		text += "（没人叫你。有想接的就接一句，没有就 [[noreply]]）"
+	}
+	var blocks []infra.Block
+	for _, p := range pictures {
+		b, err := infra.Image(ctx, p.url)
 		if err != nil {
 			log.Printf("聊天 %d 的图没取到: %v", c.Group, err)
-			b = infra.Block{Type: "text", Text: "（有张图没取到）"}
+			b = infra.Block{Type: "text", Text: "（没取到）"}
+		} else {
+			c.image = b
 		}
-		blocks = append(blocks, b)
+		blocks = append(blocks, infra.Block{Type: "text", Text: p.who + "那句里的图："}, b)
 	}
+	blocks = append(blocks, infra.Block{Type: "text", Text: index + text})
 	reply, tokens, err := c.prompt(ctx, blocks, owner)
 	if err != nil {
 		return err
@@ -131,9 +181,12 @@ func (c *Chat) turn(batch []infra.Message) error {
 	return c.Sessions.Save(c.Group, c.state)
 }
 
-// 她还没看过的原文。隔得久了插一个时间，不然她不知道冷场过。
-func (c *Chat) unread() string {
+type picture struct{ who, url string }
+
+// 她还没看过的原文和最后几张图，没叫她的也算。隔得久了插一个时间，不然她不知道冷场过。
+func (c *Chat) unread() (string, []picture) {
 	var b strings.Builder
+	var pictures []picture
 	var last time.Time
 	for _, l := range c.history {
 		if l.Time.After(c.state.Read) {
@@ -143,22 +196,48 @@ func (c *Chat) unread() string {
 			who := l.Name
 			if l.User == 0 {
 				who = "你"
-			} else if l.Called && c.Group != 0 {
+			}
+			if c.Group != 0 && l.User == c.Owner {
+				who += "（最熟的那位）"
+			}
+			if l.Called && c.Group != 0 {
 				who += "→你"
 			}
 			if l.Status != "" {
 				who += "（" + l.Status + "发没发出去）"
 			}
 			fmt.Fprintf(&b, "%s：%s\n", who, l.Text)
+			for _, url := range l.Images {
+				pictures = append(pictures, picture{l.Name, url})
+			}
 		}
 		last = l.Time
 	}
-	return b.String()
+	return b.String(), pictures[max(0, len(pictures)-4):]
 }
 
+var sticker = regexp.MustCompile(`\[\[表情[:：]([^\]]+)\]\]`)
+
 func (c *Chat) say(ctx context.Context, reply string) error {
+	reply = sticker.ReplaceAllString(reply, "[[split]]$0[[split]]")
 	for i, part := range strings.Split(reply, "[[split]]") {
 		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		if match := sticker.FindStringSubmatch(part); match != nil {
+			name := match[1]
+			path, ok := c.stickers[name]
+			if !ok {
+				log.Printf("没有表情 %s", name)
+				continue
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if err = c.send(ctx, "[表情] "+name, "sticker", data); err != nil {
+				return err
+			}
 			continue
 		}
 		if i > 0 {
@@ -208,7 +287,7 @@ func (c *Chat) fail(err error) {
 func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (reply string, tokens int, err error) {
 	done := make(chan struct{})
 	go func() {
-		reply, tokens, err = c.ACP.Prompt(ctx, c.state.ID, blocks)
+		reply, tokens, err = c.ACP.Prompt(ctx, c.state.ID, blocks, nil)
 		close(done)
 	}()
 	menu := c.MCP.Load()
@@ -218,7 +297,15 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (re
 			return
 		case call := <-menu.Calls:
 			start := time.Now()
-			content, e := call.Run(ctx, menu.Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, kind, data) })
+			var content []infra.Block
+			var e error
+			if c.Group == 0 && owner && (call.Name == "keep" || call.Name == "work" || call.Name == "jobs") {
+				var text string
+				text, e = c.private(call)
+				content = []infra.Block{{Type: "text", Text: text}}
+			} else {
+				content, e = call.Run(ctx, menu.Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, kind, data) })
+			}
 			log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), e)
 			if e != nil {
 				content = []infra.Block{{Type: "text", Text: e.Error()}}

@@ -26,14 +26,24 @@ type Tool struct {
 	run                         string
 }
 
-func Discover(dirs []string, private bool) ([]Tool, error) {
-	props := `"title":{"type":"string","description":"词条名，别带斜杠"},"summary":{"type":"string","description":"一行概括"},"note":{"type":"string","description":"要追加的细节"}`
+func Memory(private bool) []Tool {
+	props := `"title":{"type":"string","description":"词条名，别带斜杠"},"summary":{"type":"string","description":"一行概括"},"note":{"type":"string","description":"要追加的细节，记录日期会自动加"}`
 	if private {
 		props += `,"public":{"type":"boolean","description":"所有群都能知道才填 true"}`
 	}
-	tools := []Tool{
+	return []Tool{
 		{Name: "remember", Description: "记住一件事，或者更新已有的词条。", Input: json.RawMessage(`{"type":"object","properties":{` + props + `},"required":["title","summary"]}`)},
 		{Name: "recall", Description: "查你记得的事和以前的聊天原文，关键词用空格隔开。", Input: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`)},
+	}
+}
+
+func Discover(dirs []string, private bool) ([]Tool, error) {
+	tools := Memory(private)
+	if private {
+		tools = append(tools,
+			Tool{Name: "keep", Description: "把对方最近发的那张图存成你的表情，同名的会换掉。", Input: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`)},
+			Tool{Name: "work", Description: "花一分钟以上的活交给后台。那边看不见聊天，要求、背景、路径都要写全。传 id 给已有的活补要求或追问。", Input: json.RawMessage(`{"type":"object","properties":{"task":{"type":"string"},"id":{"type":"integer"}},"required":["task"]}`)},
+			Tool{Name: "jobs", Description: "查看后台进度，传 stop 编号叫停那个活。", Input: json.RawMessage(`{"type":"object","properties":{"stop":{"type":"integer"}}}`)})
 	}
 	for _, dir := range dirs {
 		files, err := filepath.Glob(filepath.Join(dir, "*", "tool.json"))
@@ -59,7 +69,7 @@ func Discover(dirs []string, private bool) ([]Tool, error) {
 	return tools, nil
 }
 
-func clip(text string) string {
+func Clip(text string) string {
 	r := []rune(strings.TrimSpace(text))
 	return string(r[:min(4000, len(r))])
 }
@@ -72,7 +82,7 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 		return []infra.Block{{Type: "text", Text: "记住了"}}, notes.Remember(c.Arguments)
 	case "recall":
 		text, err := notes.Recall(ctx, c.Arguments)
-		return []infra.Block{{Type: "text", Text: clip(text)}}, err
+		return []infra.Block{{Type: "text", Text: Clip(text)}}, err
 	}
 	i := slices.IndexFunc(tools, func(t Tool) bool { return t.Name == c.Name })
 	if i < 0 {
@@ -115,7 +125,7 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 		}
 		return nil, err
 	}
-	text := clip(string(data))
+	text := Clip(string(data))
 	blocks := []infra.Block{{Type: "text", Text: text}}
 	for _, dir := range []string{out, see} {
 		files, err := os.ReadDir(dir)

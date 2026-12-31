@@ -65,12 +65,17 @@ type packet struct {
 	Params struct {
 		SessionID string
 		Update    struct {
-			SessionUpdate string
-			Content       json.RawMessage
+			SessionUpdate, Title string
+			Content              json.RawMessage
 		}
 		ToolCall struct{ Name string }
 		Options  []struct{ Kind, OptionID string }
 	}
+}
+
+type reply struct {
+	strings.Builder
+	step func(string)
 }
 
 type ACP struct {
@@ -160,7 +165,9 @@ func (a *ACP) read(d *json.Decoder) error {
 				if err := json.Unmarshal(p.Params.Update.Content, &chunk); err != nil {
 					return err
 				}
-				b.(*strings.Builder).WriteString(chunk.Text)
+				b.(*reply).WriteString(chunk.Text)
+			} else if active && p.Params.Update.SessionUpdate == "tool_call" && b.(*reply).step != nil {
+				b.(*reply).step(p.Params.Update.Title)
 			}
 		case "session/request_permission":
 			kind := "reject_once"
@@ -195,6 +202,9 @@ func (a *ACP) request(ctx context.Context, method string, params object) (packet
 }
 
 func servers(url string) []object {
+	if url == "" {
+		return []object{}
+	}
 	return []object{{"type": "http", "name": "soyo", "url": url, "headers": []string{}}}
 }
 
@@ -225,15 +235,22 @@ func (a *ACP) model(ctx context.Context, id, model string) error {
 }
 
 // Prompt 返回她说的话，和这一轮喂进去多少 token。
-func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block) (string, int, error) {
-	var b strings.Builder
+func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, step func(string)) (string, int, error) {
+	b := reply{step: step}
 	a.replies.Store(id, &b)
 	defer a.replies.Delete(id)
-	p, err := a.request(ctx, "session/prompt", object{"sessionId": id, "prompt": blocks})
-	if ctx.Err() != nil {
-		if e := a.write(object{"method": "session/cancel", "params": object{"sessionId": id}}); e != nil {
-			return "", 0, e
+	stop := context.AfterFunc(ctx, func() {
+		if err := a.write(object{"method": "session/cancel", "params": object{"sessionId": id}}); err != nil {
+			log.Print(err)
 		}
+	})
+	defer stop()
+	// 叫停以后要等 AGY 认了，同一个会话才能接着用，所以比 ctx 多等几秒。
+	deadline, _ := ctx.Deadline()
+	wait, finish := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(5*time.Second))
+	defer finish()
+	p, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
+	if ctx.Err() != nil {
 		return "", 0, ctx.Err()
 	}
 	if err != nil {
