@@ -109,10 +109,14 @@ func (in *Inbox) Repeating(user int64) bool {
 	return p.count >= 3
 }
 
-func (in *Inbox) Close() {
+func (in *Inbox) Close(disconnected bool) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.closed = true
+	// 断桥时取消当前回合，让主管进程及时重连。终端 EOF 仍等她说完。
+	if disconnected && in.stop != nil {
+		in.stop()
+	}
 	close(in.Ready)
 }
 
@@ -174,16 +178,19 @@ func (in *Inbox) Take() []Message {
 
 type event struct {
 	Message
-	RequestType     string `json:"request_type"`
-	Sub             string `json:"sub_type"`
-	Duration        int
-	Flag, Comment   string
-	Notice          string `json:"notice_type"`
-	Post            string `json:"post_type"`
-	Kind            string `json:"message_type"`
-	Echo            int64
-	Status, Wording string
-	Data            json.RawMessage
+	RequestType   string `json:"request_type"`
+	Sub           string `json:"sub_type"`
+	Duration      int
+	Flag, Comment string
+	Notice        string `json:"notice_type"`
+	Post          string `json:"post_type"`
+	Kind          string `json:"message_type"`
+	Echo          int64
+	Meta          string `json:"meta_event_type"`
+	Interval      int64
+	Status        json.RawMessage // 心跳是对象，动作回执是字符串
+	Wording       string
+	Data          json.RawMessage
 }
 
 func Connect(url, token string) (*QQ, error) {
@@ -200,6 +207,7 @@ func Connect(url, token string) (*QQ, error) {
 func (q *QQ) Listen(owner int64, bots []int64, in map[int64]*Inbox) error {
 	defer close(q.closed)
 	defer q.conn.CloseNow()
+	var watchdog *time.Timer
 	for {
 		_, data, err := q.conn.Read(context.Background())
 		if err != nil {
@@ -208,6 +216,19 @@ func (q *QQ) Listen(owner int64, bots []int64, in map[int64]*Inbox) error {
 		var e event
 		if err = json.Unmarshal(data, &e); err != nil {
 			log.Print(err)
+			continue
+		}
+		if e.Post == "meta_event" {
+			if e.Meta == "heartbeat" && e.Interval > 0 {
+				// 桥自己声明心跳间隔。连续三个周期都收不到就关掉失效的连接。
+				wait := 3 * time.Duration(e.Interval) * time.Millisecond
+				if watchdog == nil {
+					watchdog = time.AfterFunc(wait, func() { q.conn.CloseNow() })
+					defer watchdog.Stop()
+				} else {
+					watchdog.Reset(wait)
+				}
+			}
 			continue
 		}
 		if e.Echo != 0 {
@@ -259,7 +280,7 @@ func (q *QQ) action(ctx context.Context, name string, params object, out any) er
 	if err != nil {
 		return err
 	}
-	if e.Status != "ok" {
+	if string(e.Status) != `"ok"` {
 		return fmt.Errorf("%s: %s %s", name, e.Status, e.Wording)
 	}
 	return json.Unmarshal(e.Data, out)

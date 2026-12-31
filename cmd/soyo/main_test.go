@@ -812,6 +812,25 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	stop()
 }
 
+func TestHeartbeat(t *testing.T) {
+	s := newStage(t)
+	s.start()
+	s.send(2, 7, "小禾先等等")
+	s.read(2, "还在等")
+	// 桥还连着，但从这一包以后不再发心跳。不能一直等模型。
+	s.recall(fields{"post_type": "meta_event", "meta_event_type": "heartbeat", "interval": 100, "status": fields{"online": true, "good": true}})
+	done := make(chan error, 1)
+	go func() { done <- s.cmd.Wait() }()
+	select {
+	case err := <-done:
+		if s.cmd.ProcessState.ExitCode() != 1 || strings.Contains(s.cmd.Stderr.(*bytes.Buffer).String(), "cannot unmarshal") {
+			t.Fatal(err, s.cmd.Stderr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("心跳丢了，账号进程没有退出")
+	}
+}
+
 func TestUpgrade(t *testing.T) {
 	runner, err := filepath.Abs("../../scripts/run.sh")
 	s := newStage(t)

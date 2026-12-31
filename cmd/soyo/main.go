@@ -91,9 +91,9 @@ func run() error {
 		err = qq.Listen(cfg.Owner, cfg.Bots, in)
 	}
 	for _, ch := range in {
-		ch.Close()
+		ch.Close(err != nil)
 		if ch.Extra != nil {
-			ch.Extra.Close()
+			ch.Extra.Close(err != nil)
 		}
 	}
 	wg.Wait()
