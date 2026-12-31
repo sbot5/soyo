@@ -3,12 +3,13 @@ package infra
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +42,7 @@ func (r *requests[T]) call(ctx context.Context, send func(int64) error) (T, erro
 	case result := <-ch:
 		return result, nil
 	case <-r.closed:
-		return zero, io.EOF
+		return zero, errors.New("连接断了")
 	case <-ctx.Done():
 		return zero, ctx.Err()
 	}
@@ -61,7 +62,7 @@ type packet struct {
 		Message string
 		Data    json.RawMessage
 	}
-	Result *struct{ SessionID string }
+	Result *struct{ SessionID, StopReason string }
 	Params struct {
 		SessionID string
 		Update    struct {
@@ -195,7 +196,9 @@ func (a *ACP) start(home string) error {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if _, err = a.request(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": object{}}); err != nil {
+	if _, err = a.request(ctx, "initialize", object{
+		"protocolVersion": 1, "clientCapabilities": object{"session": object{"notices": object{}}}, // 声明了这个，Claude 那边的旁白才不混进她的话里
+	}); err != nil {
 		cmd.Process.Kill()
 	}
 	return err
@@ -304,13 +307,15 @@ func (a *ACP) read(d *json.Decoder) error {
 					return err
 				}
 				r.text.WriteString(chunk.Text)
-			// 动手和报用量的时候，前面那句话刚好说完整。
+			// 动手的时候，前面那句话刚好说完整。
 			case "tool_call":
 				r.flush()
 				r.doing(u.Title)
 			case "usage_update":
 				r.used = u.Used
-				r.flush()
+				if a.vendor == "agy" {
+					r.flush() // 命令转到后台等着的时候没有下一次动手，靠这个切
+				}
 			}
 		case "session/request_permission":
 			kind := "reject_once"
@@ -418,13 +423,45 @@ func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said
 	deadline, _ := ctx.Deadline()
 	wait, finish := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(5*time.Second))
 	defer finish()
-	_, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
+	p, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	if err != nil {
-		return 0, err
+	// 额度用完、出错、拒答，三家都把英文提示当成她的话吐出来，所以没正常收尾的，剩下那句不要。
+	// AGY 出了事也说正常收尾，但它自己的话后面都跟着一次用量，提示后面没有。
+	left := strings.TrimSpace(r.text.String())
+	switch {
+	case err != nil:
+		return 0, spent(err)
+	case p.Result.StopReason != "end_turn":
+		return 0, fmt.Errorf("模型没说完：%s %s", p.Result.StopReason, left)
+	case a.vendor == "agy" && left != "":
+		return 0, spent(errors.New(left))
 	}
 	r.flush()
 	return r.used, nil
+}
+
+var (
+	quota   = regexp.MustCompile(`(?i)quota|hit your .*limit`)
+	resetIn = regexp.MustCompile(`Resets in (\w+)`)
+	resetAt = regexp.MustCompile(`(?:resets|try again at) ([^.({]+)`)
+)
+
+// spent 把额度用完的英文提示换成一句中文，原话只进日志。别的错照旧。
+func spent(err error) error {
+	raw := err.Error()
+	if !quota.MatchString(raw) {
+		return err
+	}
+	log.Print(raw)
+	text := "额度用完了"
+	if m := resetIn.FindStringSubmatch(raw); m != nil {
+		if d, err := time.ParseDuration(m[1]); err == nil {
+			text += time.Now().Add(d).Format("，1月2日 15:04 恢复")
+		}
+	} else if m := resetAt.FindStringSubmatch(raw); m != nil {
+		text += "，" + strings.TrimSpace(m[1]) + " 恢复"
+	}
+	return errors.New(text)
 }

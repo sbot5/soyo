@@ -219,14 +219,19 @@ func model() {
 				}
 				answer = "改好了"
 			case menus[id] == "work":
-				if text == "追加" {
+				switch text {
+				case "追加":
 					if pending[id] != -1 {
 						panic("补话没打断原任务")
 					}
 					say("先看看")
 					act()
 					answer = "排序完成"
-				} else {
+				case "弄崩":
+					os.Exit(1)
+				case "重来":
+					answer = "重来好了"
+				default:
 					pending[id] = req.ID
 					act()
 					continue
@@ -247,12 +252,12 @@ func model() {
 				wake = func() {
 					call("paint", fields{"color": "red"})
 					say("画好了")
-					out.Encode(fields{"id": req.ID, "result": fields{}})
+					out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
 				}
 				continue
 			case strings.HasSuffix(text, "做完吧"):
 				say(answer)
-				out.Encode(fields{"id": req.ID, "result": fields{}})
+				out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
 				time.Sleep(100 * time.Millisecond)
 				wake()
 				continue
@@ -266,6 +271,25 @@ func model() {
 				answer = call("jobs", fields{})
 			case strings.HasSuffix(text, "补话"):
 				answer = call("work", fields{"id": 1, "task": "追加"})
+			case strings.HasSuffix(text, "弄崩"), strings.HasSuffix(text, "重来"):
+				answer = call("work", fields{"id": 2, "task": text[len(text)-len("弄崩"):]})
+			case strings.HasSuffix(text, "额度"):
+				// 照真的录的：查到一半额度没了，三家都把英文提示当成她的话吐出来
+				say("我看看")
+				act()
+				limit := map[string]string{
+					"soyo-guest":       "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 11m9s.\n",
+					"claude-agent-acp": "You've hit your 5-hour limit · resets 8:01pm (Asia/Shanghai)",
+					"codex-acp":        "You’ve hit your usage limit. Upgrade to Pro (https://example.org/) or try again at 8:01 PM.",
+				}[agent]
+				if agent == "soyo-guest" {
+					update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": limit}})
+					out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
+				} else {
+					say(limit)
+					out.Encode(fields{"id": req.ID, "error": fields{"code": -32003, "message": limit}})
+				}
+				continue
 			case strings.HasSuffix(text, "叫停"):
 				answer = call("jobs", fields{"stop": 2})
 			case strings.HasSuffix(text, "存一下"):
@@ -325,7 +349,7 @@ func model() {
 			}
 			finish := func() {
 				say(answer)
-				out.Encode(fields{"id": req.ID, "result": fields{}})
+				out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
 			}
 			if strings.HasSuffix(text, "暂停") {
 				release = finish
@@ -567,6 +591,9 @@ func TestChat(t *testing.T) {
 		receive(3, "换成 "+name)
 		send(3, 5, "小禾是谁")
 		read(3, map[string]string{"claude": "claude-agent-acp-", "codex": "codex-acp-", "gemini": "soyo-guest-"}[name])
+		send(3, 5, "小禾额度")
+		read(3, "我看看")
+		receive(0, "群 3 那轮没跑成：额度用完了，")
 	}
 	send(3, 5, "小禾断线")
 	read(3, "断线")
@@ -698,6 +725,10 @@ func TestChat(t *testing.T) {
 	ask("开工", "2 号活")
 	ask("叫停", "停了")
 	ask("进度", "已停")
+	ask("弄崩", "2 号活")
+	read(0, "后台：2 号活：失败：连接断了")
+	ask("重来", "2 号活")
+	read(0, "后台：2 号活：重来好了")
 	ask("慢活", "在做了")
 	ask("在吗", "后台：3 号活：「慢活」还没做完")
 	ask("做完吧", "做完吧")
