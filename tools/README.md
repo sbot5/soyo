@@ -23,7 +23,7 @@ dice/
 }
 ```
 
-She decides whether to use a tool from `description` alone, so say clearly what it finds and when to use it. `input` is the JSON Schema of the parameters.
+She decides whether to use a tool from `description` alone, so say clearly what it finds and when to use it. The tools here describe themselves in Chinese, because that is what she reads. `input` is the JSON Schema of the parameters.
 
 | `audience` | Who can use it |
 | --- | --- |

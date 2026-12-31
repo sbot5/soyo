@@ -17,6 +17,11 @@ Read [VISION.md](VISION.md) first. This repository is a rewrite. The previous ve
 - Do not write a test for every error branch, test private functions or mock your own code. There are only two fakes: a fake QQ bridge and a fake model process.
 - To fix a bug, reproduce it first, then fix it, and add at most one test case.
 
+## Language
+
+- Docs and commit messages are in English. A commit message is `<type>: <what changed>`.
+- Everything she reads or says stays in Chinese: prompts, tool descriptions and tool output.
+
 ## Never commit
 
 Real accounts, group numbers, chat logs, persona drafts, voice samples or credentials. This repository is public, and what has been pushed cannot be taken back. Make up every example.

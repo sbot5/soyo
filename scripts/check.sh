@@ -19,6 +19,7 @@ test=$(lines '*_test.go'); code=$(( $(lines '*.go') - test ))
 # 公开仓库：密钥样式，加上本机私有词表（账号、群号、真名，一行一个，不进仓库）
 files=(${(f)"$(git ls-files -co --exclude-standard)"})
 grep -nIE 'gh[opsu]_[A-Za-z0-9]{30}|sk-[A-Za-z0-9_-]{30}|AIza[A-Za-z0-9_-]{30}|ya29\.|-----BEGIN [A-Z ]*PRIVATE KEY|/Users/[a-z]' -- $files && fail "像是密钥或本机路径"
+LC_ALL=C grep -nI $'[^\t -~]' -- ${(M)files:#*.md} && fail "文档要用英文"
 words=${SOYO_PRIVATE_WORDS:-$HOME/.config/soyo/private-words}
 [[ ! -s $words ]] || ! grep -nIFf $words -- $files || fail "命中私有词表"
 
