@@ -39,6 +39,7 @@ func (r *run) over() bool {
 }
 
 type job struct {
+	acp            *infra.ACP // 会话开在哪家
 	session, first string
 	todo           string // 还没交给模型的要求
 	*run
@@ -92,7 +93,7 @@ func (c *Chat) private(call capabilities.Call) (string, error) {
 	}
 	if a.ID == 0 {
 		first, _, _ := strings.Cut(a.Task, "\n")
-		c.jobs = append(c.jobs, &job{first: first})
+		c.jobs = append(c.jobs, &job{acp: c.Back, first: first})
 		a.ID = len(c.jobs)
 	}
 	j := c.jobs[a.ID-1]
@@ -137,12 +138,12 @@ func (c *Chat) work(ctx context.Context, j *job, blocks []infra.Block) (err erro
 		if err != nil {
 			return err
 		}
-		if j.session, err = c.ACP.New(ctx, c.Dir, c.Heavy, "", persona); err != nil {
+		if j.session, err = j.acp.New(ctx, c.Dir, c.Worker, "", persona); err != nil {
 			return err
 		}
 	}
 	j.todo = ""
-	j.tokens, err = c.ACP.Prompt(ctx, j.session, blocks, func(title string) {
+	j.tokens, err = j.acp.Prompt(ctx, j.session, blocks, func(title string) {
 		title, _, _ = strings.Cut(title, "\n")
 		log.Printf("聊天 %d 在做：%s", c.Group, title)
 		j.step.Store(title)

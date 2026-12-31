@@ -19,12 +19,13 @@ import (
 )
 
 type Config struct {
-	Chime                    int
-	Owner                    int64
-	URL, Token, Model, Heavy string
-	Groups                   []int64
-	Names, Tools             []string
-	Env                      map[string]string
+	Chime                int
+	Owner                int64
+	URL, Token           string
+	Model, Heavy, Worker string
+	Groups               []int64
+	Names, Tools         []string
+	Env                  map[string]string
 }
 
 // 一个聊天一个 Chat，在自己的 goroutine 里从头跑到尾，互不等待。
@@ -35,6 +36,7 @@ type Chat struct {
 	MCP      *capabilities.MCP
 	QQ       *infra.QQ
 	ACP      *infra.ACP
+	Back     *infra.ACP // 后台的活交给哪家
 	Sessions *Sessions
 
 	in       *infra.Inbox
@@ -308,7 +310,7 @@ func (c *Chat) fail(err error) {
 // prompt 跑一轮：她说一句就发一句，要用工具就当场给，直到她说完。
 func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say func(context.Context, string) error) (heard bool, tokens int, err error) {
 	first, _, _ := strings.Cut(c.history[len(c.history)-1].Text, "\n")
-	j := &job{session: c.state.ID, first: first}
+	j := &job{acp: c.ACP, session: c.state.ID, first: first}
 	deadline, _ := ctx.Deadline()
 	c.begin(j, time.Until(deadline), blocks)
 	var busy <-chan time.Time

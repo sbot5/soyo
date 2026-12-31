@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,12 @@ func run() error {
 			return err
 		}
 	}
+	back := owner
+	if strings.HasPrefix(cfg.Worker, "gpt-") {
+		if back, err = infra.Codex(filepath.Join(home, "acp/node_modules/.bin/codex-acp")); err != nil {
+			return err
+		}
+	}
 	var qq *infra.QQ
 	if !talk {
 		if qq, err = infra.Connect(cfg.URL, cfg.Token); err != nil {
@@ -80,7 +87,7 @@ func run() error {
 		in[id] = ch
 		c := mind.Chat{Config: cfg, Notes: memory.Notes{Home: home, Group: id}, MCP: mcp[id], QQ: qq, ACP: guest, Dir: guests, Sessions: sessions}
 		if id == 0 {
-			c.ACP, c.Dir = owner, work
+			c.ACP, c.Back, c.Dir = owner, back, work
 		}
 		wg.Go(func() { c.Run(ch, history[id]) })
 	}
@@ -105,6 +112,7 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 		return cfg, err
 	}
 	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Model)
+	cfg.Worker = cmp.Or(cfg.Worker, cfg.Heavy)
 	if cfg.Owner <= 0 || cfg.Model == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
 		return cfg, errors.New("config.json 里的 owner、model、names 或 groups 不对")
 	}

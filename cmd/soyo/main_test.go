@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -25,7 +26,7 @@ type fields map[string]any
 
 func TestMain(m *testing.M) {
 	switch filepath.Base(os.Args[0]) {
-	case "agy":
+	case "agy", "codex-acp":
 		model()
 	case "soyo":
 		mind.Pause, mind.MaxWait, mind.Quiet, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond
@@ -78,7 +79,7 @@ func model() {
 	var release, wake func()
 	pending := map[string]int{}
 	urls, menus := map[string]string{}, map[string]string{}
-	agent := os.Args[len(os.Args)-1]
+	agent := filepath.Base(os.Args[len(os.Args)-1])
 	profile := ".gemini/config/agents/" + agent + "/agent.md"
 	if agent == "soyo-guest" {
 		body, err := os.ReadFile(profile)
@@ -94,6 +95,7 @@ func model() {
 				SessionID, ModelID string
 				MCPServers         []struct{ URL string }
 				Prompt             []struct{ Text string }
+				SystemPrompt       struct{ Content []struct{ Text string } }
 			}
 		}
 		if in.Decode(&req) != nil {
@@ -104,14 +106,14 @@ func model() {
 		switch req.Method {
 		case "session/new":
 			id = fmt.Sprintf("%d-%d", os.Getpid(), req.ID)
+			result["sessionId"] = id
+			if agent == "codex-acp" {
+				menus[id] = req.Params.SystemPrompt.Content[0].Text
+				break
+			}
 			body, err := os.ReadFile(profile)
 			if err != nil {
 				panic(err)
-			}
-			result["sessionId"] = id
-			if len(req.Params.MCPServers) == 0 {
-				menus[id] = "work"
-				break
 			}
 			list := mcp(req.Params.MCPServers[0].URL, "tools/list", nil)
 			for name := range strings.SplitSeq(list, ",") {
@@ -128,9 +130,18 @@ func model() {
 			urls[id] = req.Params.MCPServers[0].URL
 			menus[id] = mcp(urls[id], "tools/list", nil)
 		case "session/set_model":
-			if (req.Params.ModelID == "strong") != (menus[id] == "work" || menus[id] == "remember,recall") {
+			want := map[string]string{"work": "gpt-mock", "remember,recall": "strong"}[menus[id]]
+			if req.Params.ModelID != cmp.Or(want, "mock") {
 				panic("模型不对")
 			}
+		case "session/cancel":
+			if pending[id] <= 0 {
+				panic("没打断")
+			}
+			time.Sleep(30 * time.Millisecond)
+			out.Encode(fields{"id": pending[id], "result": fields{"stopReason": "cancelled"}})
+			pending[id] = -1
+			continue
 		case "session/prompt":
 			if menus[id] == "" {
 				panic("会话未接上")
@@ -196,30 +207,10 @@ func model() {
 				answer = call("work", fields{"task": "统计"})
 			case strings.HasSuffix(text, "进度"):
 				answer = call("jobs", fields{})
-			case strings.HasSuffix(text, "补话"), strings.HasSuffix(text, "叫停"):
-				result := make(chan string)
-				go func() {
-					if strings.HasSuffix(text, "叫停") {
-						result <- call("jobs", fields{"stop": 2})
-					} else {
-						result <- call("work", fields{"id": 1, "task": "追加"})
-					}
-				}()
-				var cancel struct {
-					Method string
-					Params struct{ SessionID string }
-				}
-				if err := in.Decode(&cancel); err != nil {
-					panic(err)
-				}
-				job := cancel.Params.SessionID
-				if cancel.Method != "session/cancel" || pending[job] <= 0 {
-					panic("没打断")
-				}
-				time.Sleep(30 * time.Millisecond)
-				out.Encode(fields{"id": pending[job], "result": fields{"stopReason": "cancelled"}})
-				pending[job] = -1
-				answer = <-result
+			case strings.HasSuffix(text, "补话"):
+				answer = call("work", fields{"id": 1, "task": "追加"})
+			case strings.HasSuffix(text, "叫停"):
+				answer = call("jobs", fields{"stop": 2})
 			case strings.HasSuffix(text, "存一下"):
 				answer = call("keep", fields{"name": "开心"})
 			case strings.HasSuffix(text, "发表情"):
@@ -300,7 +291,8 @@ func TestChat(t *testing.T) {
 	defer cancel()
 	exe, err := os.Executable()
 	check(err)
-	for _, name := range []string{"soyo", "agy"} {
+	check(os.MkdirAll("acp/node_modules/.bin", 0700))
+	for _, name := range []string{"soyo", "agy", "acp/node_modules/.bin/codex-acp"} {
 		check(os.Symlink(exe, name))
 	}
 	check(os.Mkdir("mind", 0700))
@@ -321,7 +313,7 @@ func TestChat(t *testing.T) {
 		conns <- ws
 	}))
 	defer server.Close()
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"model":"mock","heavy":"strong","chime":10,"tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"model":"mock","heavy":"strong","worker":"gpt-mock","chime":10,"tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
 	check(os.WriteFile("config.json", []byte(config), 0600))
 	var cmd *exec.Cmd
 	var ws *websocket.Conn

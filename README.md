@@ -32,7 +32,8 @@ You need a Mac with Go, ripgrep, ffmpeg and the [Antigravity CLI](https://antigr
 | `owner` | The owner's QQ number |
 | `names` | Her names. Any of them calls her. The first one is used in the chat log |
 | `model` | The model she chats with |
-| `heavy` | The model for background jobs and the nightly tidy-up. Defaults to `model` |
+| `heavy` | The model for the nightly tidy-up. Defaults to `model` |
+| `worker` | The model for background jobs. Defaults to `heavy`. Names starting with `gpt-` go to Codex, with the effort in brackets, for example `gpt-6.3-astra[medium]` |
 | `url`, `token`, `groups` | For connecting QQ: the address and token of a OneBot v11 forward WebSocket, and the groups she is in |
 | `chime` | Minimum number of minutes between two unprompted messages in a group. Leave it out and she never chimes in |
 | `tools` | Absolute paths of one or more tool folders |
@@ -45,8 +46,14 @@ go run ./cmd/soyo        # connect to QQ
 
 Changes to files in `mind/` take effect from the next message, without a restart.
 
+To hand background jobs to Codex, log in to the Codex CLI, then install its ACP adapter. It needs Node and brings its own copy of Codex, about 400 MB:
+
+```sh
+npm install --prefix ~/soyo/acp @agentclientprotocol/codex-acp@2.18.0
+```
+
 `tools/` in this repository has five tools. To add one, see [tools/README.md](tools/README.md). The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
 
-In the owner's direct messages she can run commands and change files on this Mac without asking again. Only set `owner` to someone you trust.
+In the owner's direct messages she can run commands and change files on this Mac without asking again. Only set `owner` to someone you trust. Jobs given to Codex run in its own sandbox. When they need to leave it, Codex reviews the request itself and does not ask either.
 
 The character Soyo Nagasaki is from *BanG Dream! It's MyGO!!!!!* and belongs to its rights holders. This repository contains no character assets, persona drafts or voice samples.

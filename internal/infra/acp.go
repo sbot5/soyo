@@ -57,7 +57,10 @@ type Block struct {
 type packet struct {
 	ID     json.RawMessage
 	Method string
-	Error  *struct{ Message string }
+	Error  *struct {
+		Message string
+		Data    json.RawMessage
+	}
 	Result *struct {
 		SessionID string
 		Usage     struct{ InputTokens, CachedReadTokens int }
@@ -88,7 +91,7 @@ func (r *reply) flush() {
 type ACP struct {
 	requests[packet]
 	owner        bool
-	agent, tools string
+	agent, tools string // AGY 的档案，别家没有
 	writer       *json.Encoder
 	writing      sync.Mutex
 	opening      sync.Mutex
@@ -97,6 +100,7 @@ type ACP struct {
 
 type object map[string]any
 
+// Start 起 AGY，聊天用它。
 func Start(owner bool, persona []byte) (*ACP, error) {
 	a := &ACP{owner: owner, agent: "soyo-guest", tools: "[search_web]\ncommandExecutionPolicy: \"off\""}
 	args := []string{"acp", "--disable-telemetry", "--include-default-customizations=false"}
@@ -108,17 +112,27 @@ func Start(owner bool, persona []byte) (*ACP, error) {
 	if err := a.profile(persona); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("agy", append(args, "--agent", a.agent)...)
+	return a, a.start("agy", append(args, "--agent", a.agent)...)
+}
+
+// Codex 起 Codex 的转接程序，替主人干活用它。沙箱和出沙箱前的审查都用它自己的默认。
+func Codex(path string) (*ACP, error) {
+	a := &ACP{owner: true}
+	return a, a.start(path)
+}
+
+func (a *ACP) start(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err = cmd.Start(); err != nil {
-		return nil, err
+		return err
 	}
 	a.writer = json.NewEncoder(in)
 	go func() {
@@ -128,7 +142,7 @@ func Start(owner bool, persona []byte) (*ACP, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	_, err = a.request(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": object{}})
-	return a, err
+	return err
 }
 
 // 工具权限和人格都在这个文件里，正文就是系统提示。
@@ -181,7 +195,7 @@ func (a *ACP) read(d *json.Decoder) error {
 			case "tool_call":
 				r.doing(u.Title)
 			case "usage_update":
-				// AGY 每想完一步报一次用量，这时她那句话刚好说完整。
+				// 每想完一步报一次用量，这时她那句话刚好说完整。
 				r.flush()
 			}
 		case "session/request_permission":
@@ -208,7 +222,7 @@ func (a *ACP) request(ctx context.Context, method string, params object) (packet
 		return p, err
 	}
 	if p.Error != nil {
-		return p, fmt.Errorf("%s: %s", method, p.Error.Message)
+		return p, fmt.Errorf("%s: %s %s", method, p.Error.Message, p.Error.Data)
 	}
 	if p.Result == nil {
 		return p, fmt.Errorf("%s: 缺少结果", method)
@@ -224,13 +238,18 @@ func servers(url string) []object {
 }
 
 func (a *ACP) New(ctx context.Context, dir, model, url string, persona []byte) (string, error) {
-	// AGY 新开会话时重读人格文件，所以改人格不用重启，但写文件和开会话不能被别的聊天插进来。
-	a.opening.Lock()
-	defer a.opening.Unlock()
-	if err := a.profile(persona); err != nil {
-		return "", err
+	params := object{"cwd": dir, "mcpServers": servers(url)}
+	if a.agent == "" {
+		params["systemPrompt"] = object{"mode": "append", "content": []Block{{Type: "text", Text: string(persona)}}}
+	} else {
+		// AGY 新开会话时重读人格文件，所以改人格不用重启，但写文件和开会话不能被别的聊天插进来。
+		a.opening.Lock()
+		defer a.opening.Unlock()
+		if err := a.profile(persona); err != nil {
+			return "", err
+		}
 	}
-	p, err := a.request(ctx, "session/new", object{"cwd": dir, "mcpServers": servers(url)})
+	p, err := a.request(ctx, "session/new", params)
 	if err != nil {
 		return "", err
 	}
