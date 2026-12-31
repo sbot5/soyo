@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -41,7 +42,10 @@ func (r *run) over() bool {
 type job struct {
 	acp            *infra.ACP // 会话开在哪家
 	session, first string
-	todo           string // 还没交给模型的要求
+	todo           string                                     // 还没交给模型的要求
+	words          string                                     // 这一趟说过的话
+	plan           string                                     // 等本人点头的方案
+	do             func(context.Context, []infra.Block) error // 收到要求怎么办
 	*run
 }
 
@@ -49,6 +53,7 @@ type job struct {
 type order struct {
 	Name, Task string
 	ID, Stop   int
+	Go, Hold   bool
 }
 
 // hands 是替本人干活的工具，私聊和群里都有，只在他开口的那一轮能用。
@@ -67,6 +72,7 @@ func (c *Chat) hands() []capabilities.Tool {
 		tool("keep", "把最近那张图存成你的表情，name 是表情名，同名的会换掉。", `"name":{"type":"string"}`, c.keep),
 		tool("work", "花一分钟以上的活交给后台，要求写在 task 里。那边看不见聊天，要求、背景、路径都要写全。传 id 给已有的活补要求或追问。", `"task":{"type":"string"},"id":{"type":"integer"}`, c.hire),
 		tool("jobs", "查看后台进度，传 stop 编号叫停那个活。", `"stop":{"type":"integer"}`, c.progress),
+		tool("upgrade", "改你自己的核心程序，改完自动换版，没站稳会自己退回来。做成工具就能办的事用 work，别用这个。先传 task 写清想改成什么样，Claude 去读代码出方案；方案回来你用大白话讲给对方听，他点头了再传方案的 id，Codex 才动手，他想改方案就用 work 补话。他一开始就说直接做，就带上 go。他说先别推 GitHub，就带上 hold。", `"task":{"type":"string"},"id":{"type":"integer"},"go":{"type":"boolean"},"hold":{"type":"boolean"}`, c.upgrade),
 	}
 }
 
@@ -124,19 +130,38 @@ func (c *Chat) hire(o order) (string, error) {
 	}
 	first, _, _ := strings.Cut(o.Task, "\n")
 	j := &job{first: first}
+	j.do = func(ctx context.Context, blocks []infra.Block) error {
+		if j.session == "" {
+			persona, err := os.ReadFile(filepath.Join(c.Home, "mind/work.md"))
+			if err != nil {
+				return err
+			}
+			if err = c.open(ctx, j, c.Worker, infra.Work, "work", string(persona)); err != nil {
+				return err
+			}
+		}
+		return c.speak(ctx, j, blocks)
+	}
 	if o.ID != 0 {
 		var err error
 		if j, err = c.halt(o.ID); err != nil {
 			return "", err
 		}
-	} else {
-		c.jobs = append(c.jobs, j)
-		o.ID = len(c.jobs)
 	}
-	j.todo += o.Task + "\n"
+	return c.assign(j, o.Task), nil
+}
+
+// assign 把要求交给 j，新的活顺便编上号。
+func (c *Chat) assign(j *job, task string) string {
+	id := slices.Index(c.jobs, j) + 1
+	if id == 0 {
+		c.jobs = append(c.jobs, j)
+		id = len(c.jobs)
+	}
+	j.todo += task + "\n"
 	c.begin(j, time.Hour, []infra.Block{{Type: "text", Text: j.todo}})
-	go c.report(o.ID, j.run)
-	return fmt.Sprintf("%d 号活", o.ID), nil
+	go c.report(id, j.run)
+	return fmt.Sprintf("%d 号活", id)
 }
 
 // begin 让模型在 j 的会话里开工，不等它做完。
@@ -148,7 +173,7 @@ func (c *Chat) begin(j *job, limit time.Duration, blocks []infra.Block) {
 	go func() {
 		defer close(r.done)
 		defer cancel()
-		r.err = c.work(ctx, j, blocks)
+		r.err = j.do(ctx, blocks)
 		r.took = time.Since(r.since)
 		switch {
 		case r.err == nil:
@@ -161,25 +186,26 @@ func (c *Chat) begin(j *job, limit time.Duration, blocks []infra.Block) {
 	}()
 }
 
-func (c *Chat) work(ctx context.Context, j *job, blocks []infra.Block) (err error) {
-	if j.session == "" {
-		persona, err := os.ReadFile(filepath.Join(c.Home, "mind/work.md"))
-		if err != nil {
-			return err
-		}
-		if j.acp, err = c.Agents.Get(c.Worker, infra.Owner); err != nil {
-			return err
-		}
-		if j.session, err = j.acp.Open(ctx, "", filepath.Join(c.Home, "work"), c.Worker, "", persona); err != nil {
-			return err
-		}
+// open 给 j 新开一个会话，在 Home 下的 dir 里干活。
+func (c *Chat) open(ctx context.Context, j *job, model, role, dir, persona string) (err error) {
+	if j.acp, err = c.Agents.Get(model, role); err != nil {
+		return err
 	}
-	j.todo = ""
+	j.session, err = j.acp.Open(ctx, "", filepath.Join(c.Home, dir), model, "", []byte(persona))
+	return err
+}
+
+// speak 把话交给 j 的会话，边听边转。
+func (c *Chat) speak(ctx context.Context, j *job, blocks []infra.Block) (err error) {
+	j.todo, j.words = "", ""
 	j.tokens, err = j.acp.Prompt(ctx, j.session, blocks, func(title string) {
 		title, _, _ = strings.Cut(title, "\n")
 		log.Printf("聊天 %d 在做：%s", c.Group, title)
 		j.step.Store(title)
-	}, func(text string) { j.said <- text })
+	}, func(text string) {
+		j.words += text + "\n"
+		j.said <- text
+	})
 	return err
 }
 
@@ -198,6 +224,7 @@ func (c *Chat) report(id int, r *run) {
 	}
 	if r.err != nil {
 		answer = "失败：" + r.err.Error()
+		log.Printf("聊天 %d 的 %d 号活%s", c.Group, id, answer)
 	}
 	c.in.Text(-1, "后台", capabilities.Clip(fmt.Sprintf("%d 号活：%s", id, strings.ReplaceAll(answer, "[[split]]", "\n"))))
 }

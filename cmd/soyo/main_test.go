@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,6 +45,7 @@ func TestMain(m *testing.M) {
 		model()
 	case "soyo":
 		mind.Pause, mind.MaxWait, mind.Quiet, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond
+		mind.Calm, mind.Stable = 300*time.Millisecond, 300*time.Millisecond
 		if _, err := os.Stat("night"); err == nil {
 			at := time.Now().Add(500 * time.Millisecond)
 			mind.NextDream = func() time.Duration {
@@ -92,9 +94,9 @@ func model() {
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	var release, wake func()
 	pending := map[string]int{}
-	urls, menus := map[string]string{}, map[string]string{}
+	urls, menus, dirs := map[string]string{}, map[string]string{}, map[string]string{}
 	agent := filepath.Base(os.Args[len(os.Args)-1])
-	profile := ".gemini/config/agents/" + agent + "/agent.md"
+	profile := os.Getenv("HOME") + "/.gemini/config/agents/" + agent + "/agent.md"
 	if agent == "soyo-guest" {
 		body, err := os.ReadFile(profile)
 		if err != nil || !bytes.Contains(body, []byte("tools: [search_web]\ncommandExecutionPolicy: \"off\"")) || !slices.Contains(os.Args, "--sandbox") {
@@ -112,6 +114,7 @@ func model() {
 				Prompt             []struct{ Text string }
 				SystemPrompt       struct{ Content []struct{ Text string } }
 				ConfigID, Value    string
+				Cwd                string
 				Meta               struct {
 					ClaudeCode struct{ Options struct{ Tools []string } }
 				} `json:"_meta"`
@@ -135,7 +138,10 @@ func model() {
 				persona = string(body)
 			}
 			if len(req.Params.MCPServers) == 0 {
-				menus[id] = persona
+				if strings.Contains(os.Getenv("CODEX_CONFIG"), "mcp_servers") {
+					panic("Codex 不认没有地址的工具服务")
+				}
+				menus[id], dirs[id] = persona, req.Params.Cwd
 				break
 			}
 			urls[id] = req.Params.MCPServers[0].URL
@@ -197,6 +203,21 @@ func model() {
 				return mcp(urls[id], "tools/call", fields{"name": name, "arguments": args})
 			}
 			switch {
+			case strings.HasPrefix(menus[id], "你在给 soyo"):
+				answer = "方案：" + text + "。"
+			case strings.HasPrefix(menus[id], "照给你的方案"):
+				// 好的新版就是眼下这个程序，坏的一连 QQ 就崩
+				code := `package main; import ("os"; "syscall"); func main() { syscall.Exec(os.Getenv("REAL"), append([]string{"soyo"}, os.Args[1:]...), os.Environ()) }`
+				if strings.Contains(text, "坏") {
+					code = `package main; import "os"; func main() { if len(os.Args) > 1 { os.Stdout.WriteString("在"); return }; panic("零件掉了") }`
+				}
+				if err := os.WriteFile(dirs[id]+"/cmd/soyo/main.go", []byte(code), 0600); err != nil {
+					panic(err)
+				}
+				if out, err := exec.Command("git", "-C", dirs[id], "commit", "-qam", "feat: "+text).CombinedOutput(); err != nil {
+					panic(string(out))
+				}
+				answer = "改好了"
 			case menus[id] == "work":
 				if text == "追加" {
 					if pending[id] != -1 {
@@ -237,6 +258,10 @@ func model() {
 				continue
 			case strings.HasSuffix(text, "开工"):
 				answer = call("work", fields{"task": "统计"})
+			case strings.HasSuffix(text, "改好"), strings.HasSuffix(text, "改坏"):
+				answer = call("upgrade", fields{"task": text, "go": strings.HasSuffix(text, "改坏")})
+			case strings.HasSuffix(text, "就这么改"):
+				answer = call("upgrade", fields{"id": 1})
 			case strings.HasSuffix(text, "进度"):
 				answer = call("jobs", fields{})
 			case strings.HasSuffix(text, "补话"):
@@ -316,7 +341,22 @@ func model() {
 	}
 }
 
-func TestChat(t *testing.T) {
+// 一台戏：假 QQ 桥、假模型，加上真的程序。
+type stage struct {
+	ctx                  context.Context
+	home, url, exe       string
+	program              string
+	cmd                  *exec.Cmd
+	check                func(error)
+	start, connect, stop func()
+	send                 func(group, user int, text string, extra ...fields)
+	receive, read        func(group int, want string) string
+	ask                  func(q, want string)
+	tool                 func(name, audience string)
+}
+
+func newStage(t *testing.T) *stage {
+	s := &stage{program: "./soyo"}
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -325,8 +365,8 @@ func TestChat(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Chdir(home)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
 	exe, err := os.Executable()
 	check(err)
 	check(os.MkdirAll("acp/node_modules/.bin", 0700))
@@ -375,26 +415,31 @@ func TestChat(t *testing.T) {
 			frames <- f
 		}
 	}))
-	defer server.Close()
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock","chime":10,"tools":["tools"],"env":{"PAINT":"red"}}`, server.URL[4:])
+	t.Cleanup(server.Close)
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock","planner":"claude-mock[low]","chime":10,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
 	check(os.WriteFile("config.json", []byte(config), 0600))
-	var cmd *exec.Cmd
 	var ws *websocket.Conn
 	var logs bytes.Buffer
-	start := func() {
-		cmd = exec.CommandContext(ctx, "./soyo")
-		cmd.Env = append(os.Environ(), "PATH="+home+":"+os.Getenv("PATH"), "SOYO_HOME="+home, "HOME="+home)
-		cmd.Stderr = &logs
-		check(cmd.Start())
+	cache, err := exec.Command("go", "env", "GOCACHE").Output()
+	check(err)
+	connect := func() {
+		t.Helper()
 		select {
 		case ws = <-conns:
 		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+			t.Fatal(ctx.Err(), logs.String())
 		}
+	}
+	start := func() {
+		s.cmd = exec.CommandContext(ctx, s.program)
+		s.cmd.Env = append(os.Environ(), "PATH="+home+":"+os.Getenv("PATH"), "SOYO_HOME="+home, "HOME="+home, "REAL="+exe, "GOCACHE="+strings.TrimSpace(string(cache)))
+		s.cmd.Stderr = &logs
+		check(s.cmd.Start())
+		connect()
 	}
 	stop := func() {
 		check(ws.CloseNow())
-		if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+		if err := s.cmd.Wait(); s.cmd.ProcessState.ExitCode() != 1 {
 			t.Fatal(err, logs.String())
 		}
 	}
@@ -448,6 +493,15 @@ echo 红色
 	}
 	tool("paint", "owner")
 	tool("vault", "private")
+	s.ctx, s.home, s.url, s.exe, s.check, s.tool = ctx, home, server.URL, exe, check, tool
+	s.start, s.connect, s.stop, s.send, s.receive, s.read = start, connect, stop, send, receive, read
+	s.ask = func(q, want string) { t.Helper(); send(0, 1, q); read(0, want) }
+	return s
+}
+
+func TestChat(t *testing.T) {
+	s := newStage(t)
+	ctx, check, start, stop, send, receive, read, ask, tool := s.ctx, s.check, s.start, s.stop, s.send, s.receive, s.read, s.ask, s.tool
 	waitFor := func(name string) {
 		for {
 			if _, err := os.Stat(name); err == nil {
@@ -494,7 +548,7 @@ echo 红色
 		t.Fatal("别人发个表情就换了会话")
 	}
 	image := func(url string) fields { return fields{"type": "image", "data": fields{"url": url}} }
-	send(2, 7, "", image(server.URL+"/pic"))
+	send(2, 7, "", image(s.url+"/pic"))
 	send(2, 1, "小禾看图", image("http://127.0.0.1:1/a.png"))
 	read(2, "同学7那句里的图：同学1那句里的图：（没取到）")
 	send(2, 10, "", fields{"type": "forward", "data": fields{"id": "x"}}, fields{"type": "record"}, fields{"type": "at", "data": fields{"qq": "5"}})
@@ -611,7 +665,7 @@ echo 红色
 	}
 	read(2, "我也想吃")
 	send(2, 6, "你也要吗")
-	send(0, 1, "好看吧", image(server.URL+"/pic"))
+	send(0, 1, "好看吧", image(s.url+"/pic"))
 	read(0, "好看吧")
 	send(0, 1, "存一下")
 	read(0, "存好了")
@@ -621,7 +675,6 @@ echo 红色
 		t.Fatal(pic)
 	}
 	read(0, "后")
-	ask := func(q, want string) { t.Helper(); send(0, 1, q); read(0, want) }
 	ask("查一下", "我看看")
 	read(0, "查到了")
 	ask("开工", "1 号活")
@@ -645,4 +698,55 @@ echo 红色
 	send(2, 1, "小禾看清单")
 	read(2, "夜里：蓝莓糖")
 	stop()
+}
+
+func TestUpgrade(t *testing.T) {
+	runner, err := filepath.Abs("../../scripts/run.sh")
+	s := newStage(t)
+	s.check(err)
+	shell := func(script string) string {
+		t.Helper()
+		out, err := exec.Command("sh", "-ec", script).CombinedOutput()
+		if err != nil {
+			t.Fatal(string(out))
+		}
+		return string(out)
+	}
+	shell(`mkdir bin; ln -s "` + s.exe + `" bin/soyo
+		git init -q -b main repo; cd repo; git config user.name t; git config user.email t@example.org
+		mkdir -p scripts cmd/soyo; echo module m >go.mod; echo package main >cmd/soyo/main.go
+		printf '#!/bin/sh\n' >scripts/check.sh; chmod +x scripts/check.sh
+		git add -A; git commit -qm start; git clone -q --bare . ../origin.git
+		git remote add origin ../origin.git; git fetch -q; git branch -q -u origin/main`)
+	pushed := func(want string) {
+		t.Helper()
+		for !strings.Contains(shell("git -C origin.git log -1 --format=%s main"), want) {
+			if s.ctx.Err() != nil {
+				t.Fatal("没推上去 ", want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	s.program = runner
+	s.start()
+	s.ask("改好", "1 号活")
+	s.read(0, "1 号活：方案：")
+	s.ask("就这么改", "1 号活")
+	s.read(0, "检查和试跑都过了")
+	s.connect()
+	s.read(0, "新版换上了")
+	pushed("feat: 方案")
+	s.send(0, 1, "/back")
+	s.receive(0, "退回上一版")
+	s.connect()
+	pushed("Revert")
+	s.ask("改坏", "1 号活")
+	s.read(0, "检查和试跑都过了")
+	s.connect()
+	s.read(0, "零件掉了")
+	if log := shell("git -C repo log -1 --format=%s"); !strings.Contains(log, "Revert") {
+		t.Fatal("坏的合进去了", log)
+	}
+	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
+	s.cmd.Wait()
 }

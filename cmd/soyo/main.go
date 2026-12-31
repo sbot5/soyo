@@ -39,7 +39,7 @@ func run() error {
 		return err
 	}
 	journal, work, guests := filepath.Join(home, "journal"), filepath.Join(home, "work"), filepath.Join(home, "guest")
-	for _, d := range []string{journal, work, guests, filepath.Join(home, "stickers")} {
+	for _, d := range []string{journal, work, guests, filepath.Join(home, "stickers"), filepath.Join(home, "bin")} {
 		if err = os.MkdirAll(d, 0700); err != nil {
 			return err
 		}
@@ -97,6 +97,7 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	}
 	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Models[cfg.Model])
 	cfg.Worker = cmp.Or(cfg.Worker, cfg.Heavy)
+	cfg.Planner = cmp.Or(cfg.Planner, "claude-opus-5-6[high]")
 	if cfg.Owner <= 0 || cfg.Models[cfg.Model] == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
 		return cfg, errors.New("config.json 里的 owner、models、model、names 或 groups 不对")
 	}

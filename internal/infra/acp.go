@@ -90,7 +90,9 @@ func (r *reply) flush() {
 // 一个会话能动什么。
 const (
 	Guest = "guest" // 上网查，用她自己的工具，碰不到这台机器
-	Owner = "owner" // 跑命令、改文件，都不再问
+	Owner = "owner" // 跑命令、改文件，都不再问，也用她自己的工具
+	Work  = "work"  // 跟 Owner 一样放开，但没有她的工具，后台干活用
+	Plan  = "plan"  // 只读眼前这份代码，只有 Claude 有
 )
 
 // ACP 是一家模型的一个进程，一家一种权限一个。
@@ -101,6 +103,7 @@ type ACP struct {
 	writing      sync.Mutex
 	opening      sync.Mutex
 	replies      sync.Map
+	busy         *atomic.Int64
 }
 
 type object map[string]any
@@ -108,6 +111,7 @@ type object map[string]any
 // Agents 管这些进程：第一次用到才起，断了下次用到再起。
 type Agents struct {
 	Home  string
+	Busy  atomic.Int64 // 有几处正忙着，全闲下来才能换版
 	seats sync.Map
 }
 
@@ -117,7 +121,7 @@ type seat struct {
 }
 
 func (g *Agents) Get(model, role string) (*ACP, error) {
-	a := &ACP{vendor: vendor(model), role: role}
+	a := &ACP{vendor: vendor(model), role: role, busy: &g.Busy}
 	v, _ := g.seats.LoadOrStore(a.vendor+role, &seat{})
 	s := v.(*seat)
 	s.Lock()
@@ -211,11 +215,7 @@ func (a *ACP) codex(dir string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	config := object{
-		"web_search":                     "live",
-		"project_doc_fallback_filenames": []string{"CLAUDE.md"},
-		"mcp_servers":                    object{"soyo": object{"default_tools_approval_mode": "approve"}},
-	}
+	config := object{"web_search": "live", "project_doc_fallback_filenames": []string{"CLAUDE.md"}}
 	if a.role == Guest {
 		// 底子换成一句话，不然它总当自己在写代码。能碰到本机的开关全关，越界一律不问直接拒。
 		base := filepath.Join(dir, "guest.md")
@@ -229,17 +229,27 @@ func (a *ACP) codex(dir string) ([]byte, error) {
 		config["model_instructions_file"], config["features"] = base, off
 		config["sandbox_mode"], config["approval_policy"] = "read-only", "never"
 	}
+	if a.role != Work {
+		// 不然每次用她自己的工具都要先审一遍，群里干脆用不了。没有工具服务的会话带上这条会起不来。
+		config["mcp_servers"] = object{"soyo": object{"default_tools_approval_mode": "approve"}}
+	}
 	return json.Marshal(config)
 }
 
 // claude 是给 Claude 的工具名单。不加载本人的设置，也不带 claude.ai 账号上连着的服务。
 func (a *ACP) claude() object {
-	tools := []string{"WebSearch"}
-	if a.role == Owner {
-		tools = append(tools, "WebFetch", "Bash", "Read", "Write", "Edit")
+	tools := map[string][]string{
+		Guest: {"WebSearch"},
+		Owner: {"WebSearch", "WebFetch", "Bash", "Read", "Write", "Edit"},
+		Work:  {"WebSearch", "WebFetch", "Bash", "Read", "Write", "Edit"},
+		Plan:  {"Read", "Glob", "Grep"},
+	}[a.role]
+	allowed := append(tools, "mcp__soyo")
+	if a.role == Plan {
+		allowed = []string{} // 眼前的目录本来就能读，别处的要问，一问就拒
 	}
 	return object{"claudeCode": object{"options": object{
-		"settingSources": []string{}, "strictMcpConfig": true, "tools": tools, "allowedTools": append(tools, "mcp__soyo"),
+		"settingSources": []string{}, "strictMcpConfig": true, "tools": tools, "allowedTools": allowed,
 	}}}
 }
 
@@ -253,9 +263,9 @@ func (a *ACP) profile(persona []byte) error {
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	tools := "[search_web]\ncommandExecutionPolicy: \"off\""
-	if a.role == Owner {
-		tools = "[read_file, write_file, edit_file, run_command, search_web]"
+	tools := "[read_file, write_file, edit_file, run_command, search_web]"
+	if a.role == Guest {
+		tools = "[search_web]\ncommandExecutionPolicy: \"off\""
 	}
 	head := fmt.Sprintf("---\nname: soyo-%s\ndescription: soyo\nmainAgent: true\nsubagent: false\ntools: %s\n---\n", a.role, tools)
 	return os.WriteFile(filepath.Join(dir, "agent.md"), append([]byte(head), persona...), 0600)
@@ -304,7 +314,7 @@ func (a *ACP) read(d *json.Decoder) error {
 			}
 		case "session/request_permission":
 			kind := "reject_once"
-			if active && (a.role == Owner || p.Params.ToolCall.Name == "call_mcp_tool") {
+			if active && (a.role == Owner || a.role == Work || p.Params.ToolCall.Name == "call_mcp_tool") {
 				kind = "allow_once"
 			}
 			outcome := object{"outcome": "cancelled"}
@@ -393,6 +403,8 @@ func (a *ACP) model(ctx context.Context, id, model string) error {
 
 // Prompt 返回会话现在有多长。每动一次手叫一声 doing，每说完一句叫一声 said。
 func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said func(string)) (int, error) {
+	a.busy.Add(1)
+	defer a.busy.Add(-1)
 	r := &reply{doing: doing, said: said}
 	a.replies.Store(id, r)
 	defer a.replies.Delete(id)

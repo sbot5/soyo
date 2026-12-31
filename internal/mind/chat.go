@@ -26,6 +26,7 @@ type Config struct {
 	Models        map[string]string // 名字到模型，本人发 /名字 就换过去
 	Model         string            // 平时用哪个，写名字
 	Heavy, Worker string
+	Planner       string // 改自己的核心代码时，出方案的那个
 	Groups        []int64
 	Names, Tools  []string
 	Env           map[string]string
@@ -60,11 +61,12 @@ type Chat struct {
 }
 
 func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
-	c.history = history
+	c.history, c.in = history, in
 	if err := c.warm(); err != nil {
 		log.Printf("聊天 %d 没准备好: %v", c.Group, err)
+	} else if err = c.settle(); err != nil {
+		log.Printf("换版没收好尾: %v", err)
 	}
-	c.in = in
 	var chime <-chan time.Time
 	var next time.Time
 	night := time.After(NextDream())
@@ -111,6 +113,8 @@ var Busy = 15 * time.Second
 var errAway = errors.New("转到后台了")
 
 func (c *Chat) turn(batch []infra.Message) error {
+	c.Agents.Busy.Add(1)
+	defer c.Agents.Busy.Add(-1)
 	limit := 3 * time.Minute
 	if c.Group == 0 {
 		limit = time.Hour
@@ -226,6 +230,9 @@ func (c *Chat) command(user int64, text string) (string, error) {
 	name, slash := strings.CutPrefix(name, "/")
 	if user != c.Owner || !slash {
 		return "", nil
+	}
+	if name == "back" {
+		return c.back(), nil
 	}
 	if name == "model" {
 		return fmt.Sprintf("（现在是 %s，能换 %s。后面加 all 就全部聊天一起换）", c.using(), c.others()), nil
@@ -436,6 +443,8 @@ func (c *Chat) record(l memory.Line) error {
 	return nil
 }
 
+const lost = "没跑成"
+
 // 出错的会话不再用，下一轮带着原文重开。群里不吭声，私下告诉本人，同一个毛病只说一次。
 func (c *Chat) fail(err error) {
 	log.Printf("聊天 %d: %v", c.Group, err)
@@ -450,7 +459,7 @@ func (c *Chat) fail(err error) {
 	if c.Group != 0 {
 		where = fmt.Sprintf("群 %d 那轮", c.Group)
 	}
-	text := fmt.Sprintf("（%s没跑成：%v。现在用的是 %s，能换 %s）", where, err, c.using(), c.others())
+	text := fmt.Sprintf("（%s%s：%v。现在用的是 %s，能换 %s）", where, lost, err, c.using(), c.others())
 	if e := c.QQ.Send(context.Background(), 0, c.Owner, text, infra.Text(text)); e != nil {
 		log.Print(e)
 	}
@@ -460,6 +469,7 @@ func (c *Chat) fail(err error) {
 func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say func(context.Context, string) error) (heard bool, tokens int, err error) {
 	first, _, _ := strings.Cut(c.history[len(c.history)-1].Text, "\n")
 	j := &job{acp: c.acp, session: c.state.ID, first: first}
+	j.do = func(ctx context.Context, blocks []infra.Block) error { return c.speak(ctx, j, blocks) }
 	deadline, _ := ctx.Deadline()
 	c.begin(j, time.Until(deadline), blocks)
 	var busy <-chan time.Time
