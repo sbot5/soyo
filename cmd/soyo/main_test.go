@@ -581,6 +581,13 @@ echo 红色
 	if msg := receive(3, "fresh"); strings.Contains(msg, "花园") {
 		t.Fatal(msg)
 	}
+	for _, name := range []string{"开工", "补话"} {
+		send(2, 7, "小禾"+name)
+		read(2, "只给你最熟的那位用")
+		send(2, 1, "小禾"+name)
+		read(2, "1 号活")
+	}
+	read(2, "后台→你：1 号活：排序完成")
 	send(2, 1, "小禾查以前")
 	if msg := receive(2, "同学6：回溯青石"); strings.Contains(msg, "海蓝") || !strings.Contains(msg, "窗边") {
 		t.Fatal(msg)

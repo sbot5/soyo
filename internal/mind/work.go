@@ -45,69 +45,98 @@ type job struct {
 	*run
 }
 
-func (c *Chat) private(call capabilities.Call) (string, error) {
-	var a struct {
-		Name, Task string
-		ID, Stop   int
-	}
-	if err := json.Unmarshal(call.Arguments, &a); err != nil {
-		return "", err
-	}
-	if call.Name == "keep" {
-		if !memory.ValidName(a.Name) {
-			return "", fmt.Errorf("表情名不能带路径")
-		}
-		if c.image.Data == nil {
-			return "", fmt.Errorf("还没收到图")
-		}
-		if old, ok := c.stickers[a.Name]; ok {
-			if err := os.Remove(old); err != nil {
-				return "", err
-			}
-		}
-		path := filepath.Join(c.Home, "stickers", a.Name+"."+strings.TrimPrefix(c.image.MIME, "image/"))
-		return "存好了", os.WriteFile(path, c.image.Data, 0600)
-	}
-	if call.Name == "jobs" {
-		a.ID = a.Stop
-		if a.ID == 0 {
-			var b strings.Builder
-			for i, j := range c.jobs {
-				elapsed := time.Since(j.since)
-				if j.over() {
-					elapsed = j.took
+// 她派活、查活、存表情时填的参数。
+type order struct {
+	Name, Task string
+	ID, Stop   int
+}
+
+// hands 是替本人干活的工具，私聊和群里都有，只在他开口的那一轮能用。
+func (c *Chat) hands() []capabilities.Tool {
+	tool := func(name, about, props string, do func(order) (string, error)) capabilities.Tool {
+		return capabilities.Tool{Name: name, Description: about, Audience: "owner", Input: json.RawMessage(`{"type":"object","properties":{` + props + `}}`),
+			Do: func(data json.RawMessage) (string, error) {
+				var o order
+				if err := json.Unmarshal(data, &o); err != nil {
+					return "", err
 				}
-				fmt.Fprintf(&b, "%d. %s（%s）%s\n", i+1, j.first, elapsed.Round(time.Second), j.step.Load())
-			}
-			if b.Len() == 0 {
-				return "还没有活", nil
-			}
-			return b.String(), nil
+				return do(o)
+			}}
+	}
+	return []capabilities.Tool{
+		tool("keep", "把最近那张图存成你的表情，name 是表情名，同名的会换掉。", `"name":{"type":"string"}`, c.keep),
+		tool("work", "花一分钟以上的活交给后台，要求写在 task 里。那边看不见聊天，要求、背景、路径都要写全。传 id 给已有的活补要求或追问。", `"task":{"type":"string"},"id":{"type":"integer"}`, c.hire),
+		tool("jobs", "查看后台进度，传 stop 编号叫停那个活。", `"stop":{"type":"integer"}`, c.progress),
+	}
+}
+
+func (c *Chat) keep(o order) (string, error) {
+	if !memory.ValidName(o.Name) {
+		return "", fmt.Errorf("表情名不能空着，也不能带路径")
+	}
+	if c.image.Data == nil {
+		return "", fmt.Errorf("还没收到图")
+	}
+	if old, ok := c.stickers[o.Name]; ok {
+		if err := os.Remove(old); err != nil {
+			return "", err
 		}
 	}
-	if call.Name == "work" && strings.TrimSpace(a.Task) == "" {
-		return "", fmt.Errorf("没说要做什么")
-	}
-	if a.ID < 0 || a.ID > len(c.jobs) {
-		return "", fmt.Errorf("没有 %d 号活", a.ID)
-	}
-	if a.ID == 0 {
-		first, _, _ := strings.Cut(a.Task, "\n")
-		c.jobs = append(c.jobs, &job{first: first})
-		a.ID = len(c.jobs)
-	}
-	j := c.jobs[a.ID-1]
-	if j.run != nil {
-		j.cancel()
-		<-j.done
-	}
-	if a.Stop != 0 {
+	path := filepath.Join(c.Home, "stickers", o.Name+"."+strings.TrimPrefix(c.image.MIME, "image/"))
+	return "存好了", os.WriteFile(path, c.image.Data, 0600)
+}
+
+func (c *Chat) progress(o order) (string, error) {
+	if o.Stop != 0 {
+		if _, err := c.halt(o.Stop); err != nil {
+			return "", err
+		}
 		return "停了", nil
 	}
-	j.todo += a.Task + "\n"
+	if len(c.jobs) == 0 {
+		return "还没有活", nil
+	}
+	var b strings.Builder
+	for i, j := range c.jobs {
+		elapsed := time.Since(j.since)
+		if j.over() {
+			elapsed = j.took
+		}
+		fmt.Fprintf(&b, "%d. %s（%s）%s\n", i+1, j.first, elapsed.Round(time.Second), j.step.Load())
+	}
+	return b.String(), nil
+}
+
+// halt 停下 id 号活，等它真的停住。
+func (c *Chat) halt(id int) (*job, error) {
+	if id < 1 || id > len(c.jobs) {
+		return nil, fmt.Errorf("没有 %d 号活", id)
+	}
+	j := c.jobs[id-1]
+	j.cancel()
+	<-j.done
+	return j, nil
+}
+
+func (c *Chat) hire(o order) (string, error) {
+	if strings.TrimSpace(o.Task) == "" {
+		return "", fmt.Errorf("没说要做什么")
+	}
+	first, _, _ := strings.Cut(o.Task, "\n")
+	j := &job{first: first}
+	if o.ID != 0 {
+		var err error
+		if j, err = c.halt(o.ID); err != nil {
+			return "", err
+		}
+	} else {
+		c.jobs = append(c.jobs, j)
+		o.ID = len(c.jobs)
+	}
+	j.todo += o.Task + "\n"
 	c.begin(j, time.Hour, []infra.Block{{Type: "text", Text: j.todo}})
-	go c.report(a.ID, j.run)
-	return fmt.Sprintf("%d 号活", a.ID), nil
+	go c.report(o.ID, j.run)
+	return fmt.Sprintf("%d 号活", o.ID), nil
 }
 
 // begin 让模型在 j 的会话里开工，不等它做完。

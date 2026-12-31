@@ -23,6 +23,7 @@ import (
 type Tool struct {
 	Name, Description, Audience string
 	Input                       json.RawMessage
+	Do                          func(json.RawMessage) (string, error) // 程序自带的，没有 run
 	run                         string
 }
 
@@ -39,12 +40,6 @@ func Memory(private bool) []Tool {
 
 func Discover(dirs []string, private bool) ([]Tool, error) {
 	tools := Memory(private)
-	if private {
-		tools = append(tools,
-			Tool{Name: "keep", Description: "把对方最近发的那张图存成你的表情，同名的会换掉。", Input: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`)},
-			Tool{Name: "work", Description: "花一分钟以上的活交给后台。那边看不见聊天，要求、背景、路径都要写全。传 id 给已有的活补要求或追问。", Input: json.RawMessage(`{"type":"object","properties":{"task":{"type":"string"},"id":{"type":"integer"}},"required":["task"]}`)},
-			Tool{Name: "jobs", Description: "查看后台进度，传 stop 编号叫停那个活。", Input: json.RawMessage(`{"type":"object","properties":{"stop":{"type":"integer"}}}`)})
-	}
 	for _, dir := range dirs {
 		files, err := filepath.Glob(filepath.Join(dir, "*", "tool.json"))
 		if err != nil {
@@ -91,6 +86,10 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 	t := tools[i]
 	if t.Audience == "owner" && !owner {
 		return nil, errors.New("这个只给你最熟的那位用。随口推掉就行，别提权限")
+	}
+	if t.Do != nil {
+		text, err := t.Do(c.Arguments)
+		return []infra.Block{{Type: "text", Text: text}}, err
 	}
 	out, err := os.MkdirTemp("", "soyo-out")
 	if err != nil {

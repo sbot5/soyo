@@ -136,7 +136,7 @@ collect:
 				}
 				continue
 			}
-			called := c.Group == 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
+			called := c.Group == 0 || m.User < 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
 			if err := c.record(memory.Line{User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}); err != nil {
 				return err
 			}
@@ -490,15 +490,7 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 
 func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 	start := time.Now()
-	var content []infra.Block
-	var err error
-	if c.Group == 0 && owner && (call.Name == "keep" || call.Name == "work" || call.Name == "jobs") {
-		var text string
-		text, err = c.private(call)
-		content = []infra.Block{{Type: "text", Text: text}}
-	} else {
-		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, infra.File(kind, data)) })
-	}
+	content, err := call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, infra.File(kind, data)) })
 	log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), err)
 	if err != nil {
 		content = []infra.Block{{Type: "text", Text: err.Error()}}
