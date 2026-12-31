@@ -1,6 +1,6 @@
 {
   "name": "cs",
-  "description": "查 CS2 八图职业比赛样本。只填地图看双方开局站位、道具路线和下包分布，指定道具、出手点或落区看可追溯的投掷动作与坐标。点位和按键可能有误，不能保证复现。",
+  "description": "CS2 八图道具教学和职业比赛样本。问怎么丢就填地图、kind、to，有图直接发站位或瞄点和投法。远古 B 门快烟填远古遗迹、烟、B门，可指定警家出生位。只填地图看图解目录、开局站位、路线和下包分布。职业样本的点位按键只是估算。",
   "input": {
     "type": "object",
     "properties": {
@@ -8,7 +8,8 @@
       "side": {"type": "string", "enum": ["T", "CT"], "description": "只查一方"},
       "kind": {"type": "string", "enum": ["烟", "闪", "雷", "火"]},
       "from": {"type": "string", "minLength": 1, "description": "出手点，如匪家、Banana"},
-      "to": {"type": "string", "minLength": 1, "description": "生效区域，如中窗、A点、B门或英文区域名"}
+      "to": {"type": "string", "minLength": 1, "description": "落点名，不带道具名，如中窗、B门、棺材、X箱、银行"},
+      "spawn": {"type": "integer", "minimum": 1, "description": "出生位编号，仅在群友指定时填，如警家3号位填3"}
     },
     "required": ["map"],
     "additionalProperties": false

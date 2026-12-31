@@ -53,11 +53,12 @@ Tools have no test files. Run it once by hand and look at what comes out.
 | Tool | Scope and setup |
 | --- | --- |
 | `x` | Read public posts, conversations, profiles and trends via FxTwitter. No account or keyword search. |
+| `xiaoheihe` | Read the public Xiaoheihe feed, search posts and PC games, or open a shared post or game page. Uses the headless Chromium installation below. No account. A verification prompt stops the lookup. |
 | `github` | Search public repositories or read an overview, README, tree or source lines on the default branch. Uses the anonymous GitHub API. |
 | `web` | Read a public page or use `render: true` for a static image of up to three pages. Rendering skips JavaScript and uses the same public-address checks for resources. Install the headless browser with `uv run --with playwright python -m playwright install --only-shell chromium`. |
 | `reverse` | For explicit reverse searches, send the image attached to that message to Baidu via PicImageSearch. Results are possible sources. |
 | `draw` | GPT by default via the local Codex CLI bundled with the ACP install. For an explicit Nano Banana request use `model: nanobanana`. This uses the signed-in [Antigravity image generator](https://antigravity.google/blog/nano-banana-3/). AGY chooses the image model. |
-| [`cs`](cs/README.md) | Look up CS2 positions, plants and grenade examples in a local noncommercial dataset. Set `SOYO_CS` to the directory containing `raw`. |
+| [`cs`](cs/README.md) | Send local CS2 lineup images and look up pro positions, plants and throws. Set `SOYO_CS` to the directory containing `raw`. |
 | [`wanmei`](wanmei/README.md) | Public Perfect World profiles and Valve matchmaking stats. Recent platform matches need a local login and a public match list. |
 
 For Nano Banana, sign in to `agy` with a personal Google account and install the image-only profile from the repository root:

@@ -1,0 +1,84 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright"]
+# ///
+import json
+import re
+import sys
+from urllib.parse import parse_qs, quote, urlsplit
+
+from playwright.sync_api import Error, TimeoutError, sync_playwright
+
+ROOT = "https://www.xiaoheihe.cn"
+POST = "/app/bbs/link/"
+GAME = "/app/topic/game/pc/"
+CARDS = f'a[href^="{POST}"]'
+GAMES = f'a[href^="{GAME}"]'
+
+
+def target(q):
+    if not q:
+        return "/app/bbs/home", CARDS
+    if "://" not in q:
+        return "/app/search/list?q=" + quote(q, safe=""), CARDS + ", " + GAMES
+    u = urlsplit(q)
+    path = u.path.rstrip("/")
+    if u.hostname == "api.xiaoheihe.cn" and path == "/v3/bbs/app/api/web/share":
+        path = POST + parse_qs(u.query).get("link_id", [""])[0]
+    elif u.hostname not in ("www.xiaoheihe.cn", "xiaoheihe.cn"):
+        sys.exit("只接收小黑盒的公开链接")
+    if re.fullmatch(POST + "[0-9a-fA-F]+", path):
+        return path, ".hb-bbs-post"
+    if re.fullmatch(GAME + "[0-9]+", path):
+        return path, ".game-data .game-name"
+    sys.exit("请给小黑盒帖子、PC 游戏详情链接或搜索词")
+
+
+def text(node, selector):
+    part = node.locator(selector)
+    return " ".join(part.first.inner_text().split()) if part.count() else ""
+
+
+def show(page, path):
+    print(ROOT + path)
+    if path.startswith(POST):
+        print(text(page, ".section-title__content"), text(page, ".link-user__username"), text(page, ".link-data__time"))
+        print(page.locator(".hb-bbs-post .post__content").inner_text()[:3500])
+    elif path.startswith(GAME):
+        print(text(page, ".game-data .game-name"), text(page, ".game-data .score-wrapper"))
+        print("页面标价", text(page, ".game-detail-section-medias .price-row"))
+        for item in page.locator(".game-data .data-item").all():
+            value = text(item, ".editor")
+            if value:
+                print(text(item, ".p2"), value)
+    else:
+        for game in page.locator(GAMES).all()[:5]:
+            price = text(game, ".now-price")
+            print(text(game, ".game-name"), "￥" + price if price else text(game, ".free"), ROOT + game.get_attribute("href"))
+        for post in page.locator(CARDS).all()[:8]:
+            print(text(post, ".bbs-content__title"), text(post, ".list-content__username"), ROOT + post.get_attribute("href"))
+            print(text(post, ".bbs-content__content")[:160])
+
+
+def main(query):
+    path, selector = target(query.strip())
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page(locale="zh-CN")
+        page.set_default_timeout(15000)
+        page.route("**/*", lambda r: r.abort() if r.request.resource_type in ("media", "image", "font") else r.continue_())
+        page.goto(ROOT + path, wait_until="domcontentloaded")
+        result = page.wait_for_selector(selector + ", .tcaptcha-transform")
+        if result.evaluate('node => node.matches(".tcaptcha-transform")'):
+            sys.exit("小黑盒要求验证，未读取内容，请在小黑盒内打开原链接")
+        show(page, path)
+        browser.close()
+
+
+try:
+    main(json.load(sys.stdin).get("query", ""))
+except TimeoutError:
+    sys.exit("小黑盒未显示公开结果，请核对关键词或链接，不能据此推断正文")
+except Error as err:
+    sys.exit("小黑盒页面读取失败，" + str(err).splitlines()[0])

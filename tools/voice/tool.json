@@ -1,6 +1,6 @@
 {
   "name": "voice",
-  "description": "用月之森口音朗读给定原文，生成一条语音。",
+  "description": "本人和群友都能点播。用月之森口音朗读给定原文，直接发一条语音。",
   "input": {
     "type": "object",
     "properties": {
@@ -15,5 +15,5 @@
     ],
     "additionalProperties": false
   },
-  "audience": "owner"
+  "audience": "everyone"
 }

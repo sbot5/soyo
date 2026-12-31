@@ -90,7 +90,7 @@ A new tool is only a folder, so it needs none of this. When the owner asks for s
 
 This needs a clone of this repository at `~/soyo/repo` and `run.sh`. `run.sh` itself is never replaced automatically.
 
-For public lookups, image tools and CS2 setup, see [tools/README.md](tools/README.md). The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
+For public lookups, image tools and CS2 setup, see [tools/README.md](tools/README.md). Anyone in an enabled group can request a reading. The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
 
 The owner can have her run commands and change files on this Mac without being asked again. Only set `owner` to someone you trust. Jobs given to Codex run in its own sandbox. When they need to leave it, Codex reviews the request itself and does not ask either.
 

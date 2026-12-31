@@ -1,0 +1,16 @@
+{
+  "name": "xiaoheihe",
+  "description": "查小黑盒，留空浏览社区推荐，输入关键词搜帖子摘要和 PC 游戏价格，传小黑盒分享链接读公开帖子正文或游戏详情（评分、在线、史低等）。只读公开页面，摘要不能当全文。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "关键词或单个小黑盒链接，例如 CS2 或 https://www.xiaoheihe.cn/app/topic/game/pc/730"
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}
