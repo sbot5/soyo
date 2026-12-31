@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+import json
+import re
+import sys
+from http.client import HTTPSConnection, HTTPException
+
+SITE = r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/"
+
+
+def get(path):
+    conn = HTTPSConnection("api.fxtwitter.com", timeout=15)
+    try:
+        conn.request("GET", "/2/" + path, headers={"User-Agent": "soyo"})
+        res = conn.getresponse()
+        if res.status != 200:
+            sys.exit(f"FxTwitter 查询失败，HTTP {res.status}")
+        d = json.load(res)
+        if d["code"] != 200:
+            sys.exit(f'FxTwitter 无法返回公开内容，状态码 {d["code"]}')
+        return d
+    finally:
+        conn.close()
+
+
+def main(args):
+    action = args["action"]
+    target = args.get("target", "").strip()
+    if action == "trends":
+        trends = get("trends")["trends"]
+        print("FxTwitter 热门话题样本，不代表全球排名。" if trends else "暂无热门话题")
+        for t in trends[:20]:
+            print(t["name"], t.get("context") or "")
+        return
+    if action == "profile":
+        match = re.fullmatch(rf"(?:{SITE}|@)?([a-zA-Z0-9_]{{1,15}})/?(?:[?#].*)?", target)
+        if not match:
+            sys.exit("请提供 X 用户名、@账号或个人主页链接")
+        u = get("profile/" + match[1])["user"]
+        print(f'{u["name"]} @{u["screen_name"]} {u["url"]}')
+        print(f'关注 {u["following"]}，粉丝 {u["followers"]}，发帖 {u["statuses"]}，加入时间 {u["joined"]}')
+        print(u["description"], (u.get("website") or {}).get("url", ""))
+        return
+    match = re.fullmatch(rf"(?:{SITE}(?:[a-zA-Z0-9_]+|i/web)/status/)?([0-9]{{1,20}})/?(?:[?#].*)?", target)
+    if action not in ("post", "conversation") or not match:
+        sys.exit("请用 post 或 conversation 并提供 X 帖子链接或数字 ID")
+    d = get(("thread/" if action == "post" else "conversation/") + match[1])
+    s = d["status"]
+    print(f'{s["author"]["name"]} @{s["author"]["screen_name"]} {s["created_at"]} {s["url"]}')
+    print(f'赞 {s["likes"]}，转发 {s["reposts"]}，回复 {s["replies"]}')
+    if s.get("replying_to"):
+        print("回复的是", s["replying_to"]["url"])
+    print(s["text"][:2400] + ("…（长帖已截断）" if len(s["text"]) > 2400 else ""))
+    for media in s["media"].get("all", []):
+        print("媒体", media["url"])
+    thread = [p for p in d["thread"] if p["id"] != s["id"]]
+    for title, posts in [("同串", thread), ("回复", d.get("replies", []))]:
+        for p in posts[:5]:
+            print(f'{title} @{p["author"]["screen_name"]} {p["url"]} {p["text"][:220]}')
+
+
+try:
+    main(json.load(sys.stdin))
+except (OSError, HTTPException):
+    sys.exit("连接 FxTwitter 失败")
+except (KeyError, ValueError, TypeError, AttributeError):
+    sys.exit("请核对查询参数或 FxTwitter 返回格式")

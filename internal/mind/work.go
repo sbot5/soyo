@@ -72,7 +72,7 @@ func (c *Chat) hands() []capabilities.Tool {
 		tool("keep", "把最近那张图存成你的表情，name 是表情名，同名的会换掉。", `"name":{"type":"string"}`, c.keep),
 		tool("work", "花一分钟以上的活交给后台，要求写在 task 里。那边看不见聊天，要求、背景、路径都要写全。传 id 给已有的活补要求或追问。", `"task":{"type":"string"},"id":{"type":"integer"}`, c.hire),
 		tool("jobs", "查看后台进度，传 stop 编号叫停那个活。", `"stop":{"type":"integer"}`, c.progress),
-		tool("upgrade", "改你自己的核心程序，改完自动换版，没站稳会自己退回来。做成工具就能办的事用 work，别用这个。先传 task 写清想改成什么样，Claude 去读代码出方案；方案回来你用大白话讲给对方听，他点头了再传方案的 id，Codex 才动手，他想改方案就用 work 补话。他一开始就说直接做，就带上 go。他说先别推 GitHub，就带上 hold。", `"task":{"type":"string"},"id":{"type":"integer"},"go":{"type":"boolean"},"hold":{"type":"boolean"}`, c.upgrade),
+		tool("upgrade", "改你自己的核心程序，改完自动换版，没站稳会自己退回来。做成工具就能办的事用 work，别用这个。先传 task 写清想改成什么样，Neon 去读代码出方案；方案回来你用大白话讲给对方听，他点头了再传方案的 id，Codex 才动手，他想改方案就用 work 补话。他一开始就说直接做，就带上 go。他说先别推 GitHub，就带上 hold。", `"task":{"type":"string"},"id":{"type":"integer"},"go":{"type":"boolean"},"hold":{"type":"boolean"}`, c.upgrade),
 	}
 }
 

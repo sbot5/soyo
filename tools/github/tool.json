@@ -1,0 +1,18 @@
+{
+  "name": "github",
+  "description": "只读查询 GitHub 公开仓库。可搜仓库、看概述、README、默认分支目录树，按行号读源码。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "action": {"type": "string", "enum": ["search", "overview", "readme", "tree", "file"]},
+      "repo": {"type": "string", "description": "除 search 外必填，owner/repo 或公开仓库主页链接"},
+      "query": {"type": "string", "description": "search 必填，仓库搜索词"},
+      "path": {"type": "string", "description": "仓库内相对路径，file 必填文件名，tree 可填子目录"},
+      "start": {"type": "integer", "minimum": 1, "description": "源码或 README 起始行，默认 1"},
+      "end": {"type": "integer", "minimum": 1, "description": "结束行，含本行"}
+    },
+    "required": ["action"],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

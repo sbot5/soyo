@@ -35,10 +35,11 @@ func (m Member) Name() string {
 }
 
 type Message struct {
-	ID      int64 `json:"message_id"`
-	Group   int64 `json:"group_id"`
-	User    int64 `json:"user_id"`
-	Self    int64 `json:"self_id"`
+	Request *Request `json:"-"`
+	ID      int64    `json:"message_id"`
+	Group   int64    `json:"group_id"`
+	User    int64    `json:"user_id"`
+	Self    int64    `json:"self_id"`
 	Sender  Member
 	Message []Segment
 }
@@ -48,13 +49,64 @@ type Segment struct {
 	Data struct{ Text, QQ, ID, URL, Summary, Data string }
 }
 
-// 群聊等模型时，读桥的 goroutine 还要给别的聊天分发消息和发送回执。
+type exchange struct {
+	at      time.Time
+	count   int
+	counted bool
+}
+
 type Inbox struct {
-	Gone   sync.Map // 对方撤回的消息号
-	Ready  chan struct{}
-	mu     sync.Mutex
-	queue  []Message
-	closed bool
+	Extra   *Inbox
+	talking int64
+	peers   map[int64]exchange
+	muted   time.Time
+	stop    context.CancelFunc
+	Gone    sync.Map // 对方撤回的消息号
+	Ready   chan struct{}
+	mu      sync.Mutex
+	queue   []Message
+	closed  bool
+}
+
+// 主会话正在回答时，另外一个人的明确 @ 可以走第二路。
+func (in *Inbox) Talking(user int64) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.talking = user
+}
+
+func (in *Inbox) Answered(user int64) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.peers == nil {
+		in.peers = map[int64]exchange{}
+	}
+	peer := in.peers[user]
+	if !peer.counted || peer.count >= 3 || time.Since(peer.at) >= time.Minute {
+		peer.count = 0
+	}
+	peer.at, peer.counted = time.Now(), false
+	in.peers[user] = peer
+}
+
+// 对方发一串话只算一次。仅在她已经回复过、对方又快速接话时累计。
+func (in *Inbox) Repeating(user int64) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	p, ok := in.peers[user]
+	if !ok {
+		return false
+	}
+	if p.count >= 3 {
+		return time.Since(p.at) < time.Minute
+	}
+	if p.counted || time.Since(p.at) >= 12*time.Second {
+		return false
+	}
+	p.count++
+	p.counted = true
+	in.peers[user] = p
+	return p.count >= 3
 }
 
 func (in *Inbox) Close() {
@@ -74,13 +126,36 @@ func (in *Inbox) Text(user int64, name, text string) {
 func (in *Inbox) Push(m Message) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if in.closed {
+	if in.closed || time.Now().Before(in.muted) {
+		return
+	}
+	if in.talking != 0 && in.talking != m.User && slices.ContainsFunc(m.Message, func(s Segment) bool {
+		return s.Type == "at" && s.Data.QQ == strconv.FormatInt(m.Self, 10)
+	}) {
+		in.Extra.Push(m)
 		return
 	}
 	in.queue = append(in.queue, m)
 	if len(in.queue) == 1 {
 		in.Ready <- struct{}{}
 	}
+}
+
+// 读桥时就叫停正忙的那一轮，不能等模型或工具回来才处理禁言。
+func (in *Inbox) mute(d time.Duration) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.muted = time.Now().Add(d)
+	if d > 0 && in.stop != nil {
+		in.stop()
+	}
+}
+
+func (in *Inbox) Start(stop context.CancelFunc) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.stop = stop
+	return time.Now().After(in.muted)
 }
 
 func (in *Inbox) Has(user int64) bool {
@@ -99,6 +174,10 @@ func (in *Inbox) Take() []Message {
 
 type event struct {
 	Message
+	RequestType     string `json:"request_type"`
+	Sub             string `json:"sub_type"`
+	Duration        int
+	Flag, Comment   string
 	Notice          string `json:"notice_type"`
 	Post            string `json:"post_type"`
 	Kind            string `json:"message_type"`
@@ -118,7 +197,7 @@ func Connect(url, token string) (*QQ, error) {
 	return q, nil
 }
 
-func (q *QQ) Listen(owner int64, in map[int64]*Inbox) error {
+func (q *QQ) Listen(owner int64, bots []int64, in map[int64]*Inbox) error {
 	defer close(q.closed)
 	defer q.conn.CloseNow()
 	for {
@@ -135,8 +214,23 @@ func (q *QQ) Listen(owner int64, in map[int64]*Inbox) error {
 			q.answer(e.Echo, e)
 			continue
 		}
-		if ch := in[e.Group]; ch != nil && e.ID != 0 && (e.Notice == "group_recall" || e.Notice == "friend_recall") {
+		ch := in[e.Group]
+		if e.Post == "request" && e.RequestType == "group" && e.Flag != "" && e.Group > 0 && e.User > 0 &&
+			(e.Sub == "invite" || e.Sub == "add" && ch != nil) {
+			in[0].Push(Message{Request: &Request{e.Group, e.User, e.Sub, e.Flag, e.Comment}})
+			continue
+		}
+		if e.Post == "notice" && e.Notice == "group_ban" && e.Group > 0 && ch != nil &&
+			(e.User == e.Self || e.User == 0) {
+			ch.mute(time.Duration(e.Duration) * time.Second)
+			ch.Extra.mute(time.Duration(e.Duration) * time.Second)
+			continue
+		}
+		if ch != nil && e.ID != 0 && (e.Notice == "group_recall" || e.Notice == "friend_recall") {
 			ch.Gone.Store(e.ID, true)
+			if ch.Extra != nil {
+				ch.Extra.Gone.Store(e.ID, true)
+			}
 		}
 		if e.Post != "message" || e.User == e.Self || e.User == 0 || e.Self == 0 {
 			continue
@@ -147,7 +241,10 @@ func (q *QQ) Listen(owner int64, in map[int64]*Inbox) error {
 		if e.Group != 0 && e.Kind != "group" {
 			continue
 		}
-		if ch := in[e.Group]; ch != nil {
+		if ch == nil {
+			continue
+		}
+		if e.User == owner || !slices.Contains(bots, e.User) {
 			ch.Push(e.Message)
 		}
 	}
@@ -179,6 +276,15 @@ func (q *QQ) Members(ctx context.Context, group int64) (map[int64]Member, error)
 	return people, err
 }
 
+type Request struct {
+	Group, User        int64
+	Sub, Flag, Comment string
+}
+
+func (q *QQ) Review(ctx context.Context, r Request, approve bool) error {
+	return q.action(ctx, "set_group_add_request", object{"flag": r.Flag, "sub_type": r.Sub, "approve": approve}, &struct{}{})
+}
+
 func (q *QQ) Typing(ctx context.Context, owner int64) error {
 	return wsjson.Write(ctx, q.conn, object{"action": "set_input_status", "params": object{"user_id": owner, "event_type": 1}})
 }
@@ -188,6 +294,8 @@ type Part struct {
 	Type string `json:"type"`
 	Data object `json:"data"`
 }
+
+func Reply(id int64) Part { return Part{"reply", object{"id": strconv.FormatInt(id, 10)}} }
 
 func Text(text string) Part { return Part{"text", object{"text": text}} }
 

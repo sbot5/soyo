@@ -1,9 +1,10 @@
 {
   "name": "web",
-  "description": "读取公网 HTTP 或 HTTPS 网页的标题和正文。",
+  "description": "读公网网页标题和正文。对方要看网页长图时把 render 设为 true，直接发静态页面图片，最多前三页。",
   "input": {
     "type": "object",
     "properties": {
+      "render": {"type": "boolean", "description": "渲染成图发到当前聊天"},
       "url": {
         "type": "string",
         "minLength": 1,

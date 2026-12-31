@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+from http.client import HTTPSConnection
+import base64
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from uuid import UUID
+
+
+def gpt(prompt, out):
+    home = Path(os.getenv("SOYO_HOME", Path.home() / "soyo"))
+    codex = home / "acp/node_modules/.bin/codex"
+    disabled = "shell_tool unified_exec apps plugins browser_use computer_use multi_agent hooks view_image goals sleep_tool model_catalog_lookup"
+    cmd = [str(codex), "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+           "--sandbox", "read-only", "--json", "-m", "gpt-6.3-astra", "--effort", "low",
+           "-c", 'web_search="disabled"', "--enable", "image_generation"]
+    for flag in disabled.split():
+        cmd.extend(["--disable", flag])
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "LANG") if k in os.environ}
+    env["CODEX_HOME"] = str(home / "codex")
+    task = "只调用一次 image_generation 生成一幅图，不做别的事。画面要求为以下 JSON 字符串：\n"
+    run = subprocess.run(cmd + ["-"], cwd=out, env=env, input=task + json.dumps(prompt, ensure_ascii=False),
+                         text=True, capture_output=True)
+    if run.returncode:
+        sys.exit("GPT 画图失败，请检查本机 Codex 登录和额度")
+    events = [json.loads(line) for line in run.stdout.splitlines()]
+    thread = next(e["thread_id"] for e in events if e["type"] == "thread.started")
+    folder = home / "codex/generated_images" / str(UUID(thread))
+    images = list(folder.glob("*.png"))
+    if len(images) != 1:
+        sys.exit("本次 GPT 没有生成单张 PNG")
+    return images[0].read_bytes()
+
+
+def nano(prompt):
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        sys.exit("本机尚未配置 Nano Banana 3 的 Gemini API 密钥，请勿在聊天里发送密钥")
+    conn = HTTPSConnection("generativelanguage.googleapis.com", timeout=85)
+    try:
+        body = {"model": "gemini-nano-banana-3", "input": [{"type": "text", "text": prompt}], "store": False}
+        conn.request("POST", "/v1beta/interactions", json.dumps(body).encode(), {
+            "Content-Type": "application/json", "x-goog-api-key": key, "Api-Revision": "2026-05-20"})
+        response = conn.getresponse()
+        if response.status != 200:
+            sys.exit(f"Nano Banana 3 画图失败，HTTP {response.status}")
+        for step in json.load(response)["steps"]:
+            if step["type"] == "model_output":
+                for item in step["content"]:
+                    if item["type"] == "image":
+                        return base64.b64decode(item["data"], validate=True)
+        sys.exit("Nano Banana 3 未返回图片")
+    finally:
+        conn.close()
+
+
+args = json.load(sys.stdin)
+prompt = args["prompt"].strip()
+model = args.get("model", "gpt")
+if not 1 <= len(prompt) <= 3000 or model not in ("gpt", "nanobanana"):
+    sys.exit("请给出画面要求，模型可用 gpt 或 nanobanana")
+out = Path(os.environ["SOYO_OUT"])
+image = gpt(prompt, out) if model == "gpt" else nano(prompt)
+(out / "draw.png").write_bytes(image)
+print("GPT 画图" if model == "gpt" else "Nano Banana 3 画图")

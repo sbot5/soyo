@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+import base64
+import json
+import re
+import sys
+from http.client import HTTPSConnection, HTTPException
+from urllib.parse import quote, urlencode
+
+
+def get(path):
+    conn = HTTPSConnection("api.github.com", timeout=15)
+    try:
+        conn.request("GET", path, headers={"User-Agent": "soyo"})
+        res = conn.getresponse()
+        if res.status == 404:
+            sys.exit("找不到公开仓库、目录或文件")
+        if res.status != 200:
+            sys.exit(f"GitHub 查询失败，HTTP {res.status}")
+        return json.load(res)
+    finally:
+        conn.close()
+
+
+def summary(r):
+    print(f'{r["full_name"]} · {r["language"] or "语言未知"} · {r["stargazers_count"]} 星 · {r["html_url"]}')
+    print((r["description"] or "无简介")[:240])
+
+
+def main(args):
+    action = args["action"]
+    if action == "search":
+        query = args["query"].strip()
+        if not query:
+            sys.exit("请输入仓库搜索词")
+        result = get("/search/repositories?" + urlencode({"q": query, "per_page": 6}))
+        print(f'GitHub 找到 {result["total_count"]} 个公开仓库')
+        for item in result["items"]:
+            summary(item)
+        return
+    match = re.fullmatch(r"(?:https://github\.com/)?([a-zA-Z0-9-]+/[\w.-]+)/?", args["repo"].strip(), re.ASCII)
+    if not match or match[1].split("/")[1] in (".", ".."):
+        sys.exit("请提供 GitHub 的 owner/repo 或公开仓库主页链接")
+    repo = "/repos/" + match[1]
+    if action == "overview":
+        r = get(repo)
+        summary(r)
+        print(f'默认分支 {r["default_branch"]}，分叉 {r["forks_count"]}，最近推送 {r["pushed_at"]}')
+        print("许可", (r["license"] or {}).get("name", "未标注"), "主题", "、".join(r["topics"]))
+        return
+    path = args.get("path", "")
+    if action == "tree" and not path.startswith("/"):
+        path = path.removesuffix("/")
+    if (path and any(p in ("", ".", "..") for p in path.split("/"))) or "\\" in path or ":" in path:
+        sys.exit("请提供仓库内相对路径")
+    if action == "tree":
+        data = get(repo + "/git/trees/HEAD?recursive=1")
+        print(f'{match[1]} 默认分支 {data["sha"][:12]}，目录以 / 结尾')
+        if data["truncated"]:
+            print("GitHub 返回的目录树不完整")
+        paths = [x["path"] + ("/" if x["type"] == "tree" else "") for x in data["tree"]
+                 if not path or x["path"].startswith(path + "/")]
+        if not paths:
+            print("未找到该目录下的条目")
+        listing = "\n".join(paths)
+        print(listing[:3650])
+        if len(listing) > 3650:
+            print("仅展示开头，可用 path 缩小目录范围")
+        return
+    if action != "readme" and (action != "file" or not path):
+        sys.exit("读源码请用 file 并指定文件路径")
+    start, end = args.get("start", 1), args.get("end")
+    if type(start) is not int or start < 1 or (end is not None and (type(end) is not int or end < start)):
+        sys.exit("请提供从 1 开始且结束不早于起始的行号")
+    f = get(repo + ("/readme" if action == "readme" else "/contents/" + quote(path)))
+    if not isinstance(f, dict) or f["type"] != "file" or f["encoding"] != "base64":
+        sys.exit("请指定 GitHub 可直接读取的文件，大小不超过 1 MiB")
+    raw = base64.b64decode(f["content"])
+    if b"\0" in raw:
+        sys.exit("无法按文本读取二进制文件")
+    lines = raw.decode("utf-8").replace("\r\n", "\n").removesuffix("\n").split("\n") if raw else []
+    if start > len(lines):
+        sys.exit(f"文件共 {len(lines)} 行，起始行超出范围")
+    print(f'{f["html_url"]} 共 {len(lines)} 行')
+    text = "\n".join(f"{n} {line}" for n, line in enumerate(lines[start-1:end], start))
+    print(text[:3600])
+    if len(text) > 3600:
+        print("内容已截断，请按行号分段读取")
+
+
+try:
+    main(json.load(sys.stdin))
+except (OSError, HTTPException):
+    sys.exit("连接 GitHub 失败")
+except UnicodeDecodeError:
+    sys.exit("只能读取 UTF-8 文本")
+except (KeyError, ValueError, TypeError, AttributeError):
+    sys.exit("请核对查询参数或 GitHub 返回格式")

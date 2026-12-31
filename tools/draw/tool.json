@@ -1,0 +1,28 @@
+{
+  "name": "draw",
+  "description": "按对方明确要求画一张图并直接发送。默认用 GPT。只有对方明确点名 Nano Banana、nanobanana 或香蕉时才填 nanobanana。只传画面要求，不传聊天记录。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 3000,
+        "description": "画面描述"
+      },
+      "model": {
+        "type": "string",
+        "enum": [
+          "gpt",
+          "nanobanana"
+        ],
+        "description": "默认 gpt，nanobanana 对应 Nano Banana 3"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

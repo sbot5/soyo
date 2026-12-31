@@ -69,19 +69,19 @@ func Clip(text string) string {
 	return string(r[:min(4000, len(r))])
 }
 
-func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.Notes, env map[string]string, send func(string, string, []byte) error) ([]infra.Block, error) {
+func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.Notes, env map[string]string, image []byte, send func(string, string, []byte) error) ([]infra.Block, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	i := slices.IndexFunc(tools, func(t Tool) bool { return t.Name == c.Name })
+	if i < 0 {
+		return nil, fmt.Errorf("没有工具 %s", c.Name)
+	}
 	switch c.Name {
 	case "remember":
 		return []infra.Block{{Type: "text", Text: "记住了"}}, notes.Remember(c.Arguments)
 	case "recall":
 		text, err := notes.Recall(ctx, c.Arguments)
 		return []infra.Block{{Type: "text", Text: Clip(text)}}, err
-	}
-	i := slices.IndexFunc(tools, func(t Tool) bool { return t.Name == c.Name })
-	if i < 0 {
-		return nil, fmt.Errorf("没有工具 %s", c.Name)
 	}
 	t := tools[i]
 	if t.Audience == "owner" && !owner {
@@ -91,16 +91,17 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 		text, err := t.Do(c.Arguments)
 		return []infra.Block{{Type: "text", Text: text}}, err
 	}
-	out, err := os.MkdirTemp("", "soyo-out")
+	dir, err := os.MkdirTemp("", "soyo-tool")
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(out)
-	see, err := os.MkdirTemp("", "soyo-see")
-	if err != nil {
-		return nil, err
+	defer os.RemoveAll(dir)
+	out, see := filepath.Join(dir, "out"), filepath.Join(dir, "see")
+	for _, path := range []string{out, see} {
+		if err = os.Mkdir(path, 0700); err != nil {
+			return nil, err
+		}
 	}
-	defer os.RemoveAll(see)
 	cmd := exec.CommandContext(ctx, t.run)
 	// 工具自己会再起进程（ffmpeg、配音），超时要一起停掉。
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -111,6 +112,13 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	cmd.Env = append(cmd.Env, "SOYO_OUT="+out, "SOYO_SEE="+see)
+	if image != nil {
+		path := filepath.Join(dir, "input")
+		if err = os.WriteFile(path, image, 0600); err != nil {
+			return nil, err
+		}
+		cmd.Env = append(cmd.Env, "SOYO_IMAGE="+path)
+	}
 	var why bytes.Buffer
 	cmd.Stderr = &why
 	data, err := cmd.Output()

@@ -1,0 +1,14 @@
+{
+  "name": "wanmei",
+  "description": "用昵称或 SteamID64 查 CS2 战绩。平台可查公开天梯分，本机已登录可查最近五场公开平台对局。官匹单独查完美同步的近期胜率、KD、ADR 和地图统计。同名时让对方确认账号，别猜。不要索要登录凭证。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "player": {"type": "string", "minLength": 1, "maxLength": 64, "description": "玩家昵称或 17 位 SteamID64 字符串"},
+      "source": {"type": "string", "enum": ["平台", "官匹"], "description": "问完美战绩用平台，问官方匹配用官匹"}
+    },
+    "required": ["player", "source"],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

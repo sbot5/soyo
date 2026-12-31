@@ -17,7 +17,7 @@ import (
 	"github.com/sbot5/soyo/internal/memory"
 )
 
-// 她改自己的核心代码：Claude 只读代码出方案，本人点头，Codex 在另一份工作区里照着改，
+// 她改自己的核心代码：Neon 只读代码出方案，本人点头，Codex 在另一份工作区里照着改，
 // 程序检查、编译、试跑，scripts/run.sh 换上新版。新版站稳了才合进 main，没站稳就换回上一版。
 
 const planner = `你在给 soyo 的 Go 核心出修改方案，照做的是另一个程序员。你只读代码，不改。
@@ -49,8 +49,8 @@ func (r release) save(home string) error {
 }
 
 func (c *Chat) upgrade(o order) (string, error) {
-	if !strings.HasPrefix(c.Planner, "claude-") || !strings.HasPrefix(c.Worker, "gpt-") {
-		return "", errors.New("要 Claude 出方案、Codex 动手，config.json 里的 planner 或 worker 不对")
+	if c.Planner != "gemini-4-neon-xhigh" || !strings.HasPrefix(c.Worker, "gpt-") {
+		return "", errors.New("要 Neon xhigh 出方案、Codex 动手，config.json 里的 planner 或 worker 不对")
 	}
 	if os.Getenv("SOYO_RUN") == "" {
 		return "", errors.New("你不是用 bin/run.sh 启动的，换不了版")
@@ -73,7 +73,7 @@ func (c *Chat) upgrade(o order) (string, error) {
 	return c.assign(j, ask), nil
 }
 
-// plan 让 Claude 出方案，等本人点头。一开始就说了直接做的，接着就动手。
+// plan 让 Neon 出方案，等本人点头。一开始就说了直接做的，接着就动手。
 func (c *Chat) plan(j *job, o order) func(context.Context, []infra.Block) error {
 	return func(ctx context.Context, blocks []infra.Block) error {
 		if j.session == "" {
@@ -129,7 +129,8 @@ func (c *Chat) build(j *job, hold bool) {
 				return err
 			}
 		}
-		if err = c.open(ctx, j, c.Worker, infra.Work, "upgrade", builder); err != nil {
+		model, _, _ := strings.Cut(c.Worker, "[")
+		if err = c.open(ctx, j, model+"[high]", infra.Work, "upgrade", builder); err != nil {
 			return err
 		}
 		if err = c.speak(ctx, j, blocks); err != nil {

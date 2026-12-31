@@ -93,7 +93,7 @@ const (
 	Guest = "guest" // 上网查，用她自己的工具，碰不到这台机器
 	Owner = "owner" // 跑命令、改文件，都不再问，也用她自己的工具
 	Work  = "work"  // 跟 Owner 一样放开，但没有她的工具，后台干活用
-	Plan  = "plan"  // 只读眼前这份代码，只有 Claude 有
+	Plan  = "plan"  // 只读眼前这份代码，给 Neon 出方案
 )
 
 // ACP 是一家模型的一个进程，一家一种权限一个。
@@ -171,7 +171,7 @@ func (a *ACP) start(home string) error {
 			return err
 		}
 		args := []string{"acp", "--disable-telemetry", "--include-default-customizations=false"}
-		if a.role == Guest {
+		if a.role == Guest || a.role == Plan {
 			args = append(args, "--sandbox")
 		}
 		cmd = exec.Command("agy", append(args, "--agent", "soyo-"+a.role)...)
@@ -245,12 +245,8 @@ func (a *ACP) claude() object {
 		Guest: {"WebSearch"},
 		Owner: {"WebSearch", "WebFetch", "Bash", "Read", "Write", "Edit"},
 		Work:  {"WebSearch", "WebFetch", "Bash", "Read", "Write", "Edit"},
-		Plan:  {"Read", "Glob", "Grep"},
 	}[a.role]
 	allowed := append(tools, "mcp__soyo")
-	if a.role == Plan {
-		allowed = []string{} // 眼前的目录本来就能读，别处的要问，一问就拒
-	}
 	return object{"claudeCode": object{"options": object{
 		"settingSources": []string{}, "strictMcpConfig": true, "tools": tools, "allowedTools": allowed,
 	}}}
@@ -269,6 +265,8 @@ func (a *ACP) profile(persona []byte) error {
 	tools := "[read_file, write_file, edit_file, run_command, search_web]"
 	if a.role == Guest {
 		tools = "[search_web]\ncommandExecutionPolicy: \"off\""
+	} else if a.role == Plan {
+		tools = "[read_file, list_dir, grep_search]\ncommandExecutionPolicy: \"off\""
 	}
 	head := fmt.Sprintf("---\nname: soyo-%s\ndescription: soyo\nmainAgent: true\nsubagent: false\ntools: %s\n---\n", a.role, tools)
 	return os.WriteFile(filepath.Join(dir, "agent.md"), append([]byte(head), persona...), 0600)
@@ -319,7 +317,7 @@ func (a *ACP) read(d *json.Decoder) error {
 			}
 		case "session/request_permission":
 			kind := "reject_once"
-			if active && (a.role == Owner || a.role == Work || p.Params.ToolCall.Name == "call_mcp_tool") {
+			if active && (a.role == Owner || a.role == Work || a.role == Guest && p.Params.ToolCall.Name == "call_mcp_tool") {
 				kind = "allow_once"
 			}
 			outcome := object{"outcome": "cancelled"}

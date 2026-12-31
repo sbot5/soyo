@@ -9,7 +9,7 @@ The reference is [madoka](https://github.com/majmadoka/madoka). Before making an
 | Module | Its only job |
 | --- | --- |
 | `infra` | Sends and receives QQ messages. Connects AGY, Codex and Claude over one protocol (ACP) |
-| `mind` | Persona, context, whether to speak and how. One goroutine and one session per chat. Tidies memory at night |
+| `mind` | Persona, context, whether to speak and how. One main session per chat, with one extra session for a busy group. Tidies memory at night |
 | `memory` | Markdown entries, their index and the chat log, searched with `rg` |
 | `capabilities` | Finds the tools under `tools/` and decides who may use them in the current turn |
 
@@ -18,13 +18,13 @@ The reference is [madoka](https://github.com/majmadoka/madoka). Before making an
 ## Settled decisions
 
 - **The model is in charge.** It decides what to say, whether to use a tool and whether to send a sticker. The program handles only transport, identity, permissions and delivery. It never uses rules or a second model to second-guess what she said.
-- **Chats never wait for each other.** There is no global lock and no global queue. If the owner speaks in direct messages while she is busy, the current work moves to the background with its session, and she answers from a new one.
+- **Chats never wait for each other.** There is no global lock and no global queue. Another person who mentions her in a busy group can get a separate answer without taking over the original task. If the owner speaks in direct messages while she is busy, the current work moves to the background with its session, and she answers from a new one.
 - **Each sentence is sent as soon as it is finished.** "Let me check" has to arrive right away, not together with the result.
 - **The chat log is the only source of truth, and sessions are disposable.** Normally a chat continues in the same session. After a long silence, too much context, a persona change, a request from the owner to forget, or a failed resume, a new session starts from the persona, the memory index and the most recent messages.
 - **Memory is Markdown files.** The index stays in the session, and the model looks up the details itself. People can open and edit the files directly. No database, no vector store.
 - **She is not an encyclopedia.** When she meets a meme she does not know, she plays along or asks back, then looks it up later and writes an entry. She looks it up on the spot only when someone asks.
 - **Adding a feature means adding a folder to `tools/`.** Drop it in and it works from the next message.
-- **Changing her core takes two models and a way back.** Claude plans, Codex builds, the program checks, and `scripts/run.sh` restores the old build if the new one does not hold up. Neither model stands in for the other.
+- **Changing her core takes two models and a way back.** Gemini Neon (xhigh) plans, Codex (high) builds, the program checks, and `scripts/run.sh` restores the old build if the new one does not hold up. Neither model stands in for the other.
 - **The owner picks the model, per chat.** Switching never goes through a model and never happens on its own.
 - **Runs only on a Mac.**
 

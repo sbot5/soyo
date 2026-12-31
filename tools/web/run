@@ -1,4 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright", "pypdfium2", "pillow"]
+# ///
+import os
+from pathlib import Path
 import ipaddress
 import json
 import socket
@@ -58,8 +64,7 @@ def connect(url):
     return conn
 
 
-def main(args):
-    url = args["url"]
+def fetch(url):
     for _ in range(6):
         parts = urlsplit(url)
         conn = connect(parts)
@@ -74,14 +79,63 @@ def main(args):
                     continue
                 if response.status != 200:
                     raise ValueError(f"网页返回 HTTP {response.status}")
-                charset = response.headers.get_content_charset("utf-8")
-                page = Page()
-                page.feed(response.read(2_000_000).decode(charset, errors="replace"))
-                page.close()
-                return page.text()
+                return url, response.headers, response.read(2_000_000)
         finally:
             conn.close()
     raise ValueError("网页跳转次数过多")
+
+
+def render(url, headers, body):
+    from playwright.sync_api import sync_playwright
+    import pypdfium2
+    from PIL import Image
+
+    if headers.get_content_type() != "text/html":
+        raise ValueError("只能渲染 HTML 网页")
+    # Chromium 只负责排版。主文档和外部资源均由上面的公网连接读取。
+    left = 36
+
+    def load(route):
+        nonlocal left
+        req = route.request
+        if req.is_navigation_request() and req.frame == page.main_frame and not page.url.startswith("http"):
+            return route.fulfill(body=body, content_type=headers["Content-Type"])
+        if req.resource_type not in ("stylesheet", "image", "font") or not left:
+            return route.abort()
+        left -= 1
+        try:
+            _, h, data = fetch(req.url)
+        except (OSError, ValueError) as err:
+            print("网页资源未载入：", err, file=sys.stderr)
+            return route.abort()
+        route.fulfill(body=data, content_type=h.get_content_type())
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"])
+        page = browser.new_page(java_script_enabled=False, service_workers="block",
+                                viewport={"width": 1100, "height": 1500})
+        page.route("**/*", load)
+        page.goto(url, timeout=45000)
+        page.emulate_media(media="screen")
+        pdf = page.pdf(width="1100px", height="1500px", print_background=True, page_ranges="1-3")
+        browser.close()
+    doc = pypdfium2.PdfDocument(pdf)
+    pages = [p.render(scale=4/3).to_pil().convert("RGB") for p in doc]
+    image = Image.new("RGB", (pages[0].width, sum(p.height for p in pages)), "white")
+    for i, p in enumerate(pages):
+        image.paste(p, (0, i * p.height))
+    image.save(Path(os.environ["SOYO_OUT"]) / "page.jpg", quality=88)
+    return "网页静态渲染（最多前三页，不运行脚本）"
+
+
+def main(args):
+    url, headers, data = fetch(args["url"])
+    if args.get("render"):
+        return render(url, headers, data)
+    page = Page()
+    page.feed(data.decode(headers.get_content_charset("utf-8"), errors="replace"))
+    page.close()
+    return page.text()
 
 
 try:

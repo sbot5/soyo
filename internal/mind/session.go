@@ -10,6 +10,7 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +62,9 @@ func (s *Sessions) Edit(change func()) error {
 // save 换上新的会话状态，并记到盘上。
 func (c *Chat) save(state Session) error {
 	c.state = state
+	if c.Primary != nil {
+		return nil
+	}
 	return c.Sessions.Edit(func() { c.Sessions.Chats[c.Group] = state })
 }
 
@@ -114,7 +118,12 @@ func (c *Chat) prepare(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tools = append(tools, c.hands()...)
+	if c.Primary == nil {
+		tools = append(tools, c.hands()...)
+	} else {
+		// 另一条会话只回答群友，不跟主会话争着记事或派活。
+		tools = slices.DeleteFunc(tools, func(t capabilities.Tool) bool { return t.Name == "remember" || t.Audience == "owner" })
+	}
 	alive := ctx
 	if c.Group == 0 {
 		alive = context.Background() // 转到后台的活，过了这一轮还要用工具
@@ -143,6 +152,9 @@ func (c *Chat) prepare(ctx context.Context) error {
 	}
 	if c.Group != 0 {
 		persona = append(persona, manners...)
+		if c.Primary != nil {
+			persona = append(persona, "主会话正忙，你只回答这次单独叫你的问题。要派活让对方等原来那句说完。\n"...)
+		}
 	}
 	persona = withTools(persona, tools)
 	model := c.Models[c.using()]

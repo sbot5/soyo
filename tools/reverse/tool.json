@@ -1,0 +1,11 @@
+{
+  "name": "reverse",
+  "description": "对方明确要求以图搜图或找出处时，把他这条消息中的最后一张图交给百度识图。结果是相似图候选，不能当作已确认出处。没有图就请他把图和要求放在同一条消息里。",
+  "input": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

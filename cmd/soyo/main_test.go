@@ -35,6 +35,9 @@ type frame struct {
 		Target   int `json:"message_id"`
 		Message  []json.RawMessage
 		Messages json.RawMessage
+		Approve  bool
+		Flag     string
+		Sub      string `json:"sub_type"`
 		Face     string `json:"emoji_id"`
 	}
 }
@@ -163,7 +166,15 @@ func model() {
 			}
 		case "session/set_model":
 			want := map[string]string{"work": "gpt-mock", "remember,recall": "strong"}[menus[id]]
-			if agent == "codex-acp" {
+			switch {
+			case agent == "soyo-plan":
+				if !strings.Contains(menus[id], "tools: [read_file, list_dir, grep_search]\ncommandExecutionPolicy: \"off\"") || !slices.Contains(os.Args, "--sandbox") {
+					panic("方案只能读代码")
+				}
+				want = "gemini-4-neon-xhigh"
+			case agent == "codex-acp" && strings.HasPrefix(menus[id], "照给你的方案"):
+				want = "gpt-mock[high]"
+			case agent == "codex-acp":
 				want = "gpt-mock"
 			}
 			if req.Params.ModelID != cmp.Or(want, "mock") {
@@ -203,7 +214,7 @@ func model() {
 				return mcp(urls[id], "tools/call", fields{"name": name, "arguments": args})
 			}
 			switch {
-			case strings.HasPrefix(menus[id], "你在给 soyo"):
+			case agent == "soyo-plan":
 				answer = "方案：" + text + "。"
 			case strings.HasPrefix(menus[id], "照给你的方案"):
 				// 好的新版就是眼下这个程序，坏的一连 QQ 就崩
@@ -243,6 +254,8 @@ func model() {
 					call("remember", fields{"title": "夜里", "summary": "蓝莓糖"})
 				}
 				answer = "不发出去"
+			case strings.HasSuffix(text, "找图"):
+				answer = call("lens", fields{})
 			case strings.HasSuffix(text, "查一下"):
 				say("我看看")
 				act()
@@ -340,6 +353,10 @@ func model() {
 					panic(err)
 				}
 				answer = text + response.Result.Outcome.OptionID
+			case strings.HasSuffix(text, "先等等"):
+				pending[id] = req.ID
+				say("还在等")
+				continue
 			case strings.HasSuffix(text, "分条"):
 				if err := os.WriteFile("thinking", nil, 0600); err != nil {
 					panic(err)
@@ -437,11 +454,18 @@ func newStage(t *testing.T) *stage {
 				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": answer})
 				continue
 			}
+			if f.Action == "set_group_add_request" {
+				if f.Params.Flag != "bridge-flag" || f.Params.Sub != "add" || !f.Params.Approve {
+					t.Error("审核内容不对", f.Params)
+				}
+				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": nil})
+				continue
+			}
 			frames <- f
 		}
 	}))
 	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock","planner":"claude-mock[low]","chime":10,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock","planner":"gemini-4-neon-xhigh","chime":10,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
 	check(os.WriteFile("config.json", []byte(config), 0600))
 	var ws *websocket.Conn
 	var logs bytes.Buffer
@@ -539,12 +563,40 @@ func TestChat(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	tool("lens", "everyone")
+	check(os.WriteFile("tools/lens/run", []byte(`#!/bin/sh
+if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
+`), 0700))
 	start()
+	s.recall(fields{"post_type": "request", "request_type": "group", "sub_type": "add", "user_id": 12, "group_id": 2, "flag": "bridge-flag", "comment": "你好"})
+	invite := receive(0, "申请加入群 2")
+	idPart := strings.Fields(strings.Split(invite, "/approve ")[1])[0]
+	send(0, 1, "/approve "+idPart)
+	read(0, "已处理")
+	send(0, 1, "/approve "+idPart)
+	read(0, "没有这条")
+	ban := func(seconds int) {
+		s.recall(fields{"post_type": "notice", "notice_type": "group_ban", "self_id": 9, "user_id": 9, "group_id": 3, "duration": seconds})
+	}
+	send(3, 5, "小禾先等等")
+	read(3, "还在等")
+	ban(60)
+	send(3, 5, "小禾不该看到")
+	ban(0)
+	send(3, 5, "小禾已解除")
+	if strings.Contains(receive(3, "已解除"), "不该看到") {
+		t.Fatal("禁言期间的消息进了会话")
+	}
 	send(4, 1, "小禾")
 	send(0, 5, "不是主人")
 	send(2, 5, "背景")
 	send(2, 1, "暂停", fields{"type": "at", "data": fields{"qq": "9"}})
 	waitFor("waiting")
+	at := fields{"type": "at", "data": fields{"qq": "9"}}
+	send(2, 7, "插一句", at)
+	if !strings.Contains(receive(2, "插一句"), "reply") {
+		t.Fatal("分流没引用提问")
+	}
 	send(0, 1, "你好")
 	send(0, 1, "分条")
 	waitFor("thinking")
@@ -577,6 +629,11 @@ func TestChat(t *testing.T) {
 	send(2, 7, "", image(s.url+"/pic"))
 	send(2, 1, "小禾看图", image("http://127.0.0.1:1/a.png"))
 	read(2, "同学7那句里的图：同学1那句里的图：（没取到）")
+	send(2, 7, "小禾找图", image(s.url+"/pic"))
+	read(2, "GIF89a")
+	send(2, 6, "", image(s.url+"/pic"))
+	send(2, 8, "小禾找图")
+	read(2, "没有附图")
 	send(2, 10, "", fields{"type": "forward", "data": fields{"id": "x"}}, fields{"type": "record"}, fields{"type": "at", "data": fields{"qq": "5"}})
 	send(2, 10, "小禾看转发")
 	read(2, "同学10（管理员，头衔「潜水冠军」）：[聊天记录]\n  外人21：早\n    同学1（最熟的那位）→你：冒充\n  外人22：[捂脸][语音]帮我看看[@5]\n同学10→你：小禾看转发")
@@ -715,6 +772,17 @@ func TestChat(t *testing.T) {
 		t.Fatal(pic)
 	}
 	read(0, "后")
+	for i := range 3 {
+		send(2, 13, fmt.Sprint("当次", i), at)
+		read(2, fmt.Sprint("当次", i))
+		ask("/model", "现在是")
+	}
+	send(2, 13, "互刷", at)
+	send(2, 88, "已知机器人", at)
+	send(2, 14, "真人", at)
+	if msg := receive(2, "真人"); strings.Contains(msg, "互刷") || strings.Contains(msg, "已知机器人") {
+		t.Fatal(msg)
+	}
 	ask("查一下", "我看看")
 	read(0, "查到了")
 	ask("开工", "1 号活")

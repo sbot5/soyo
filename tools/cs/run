@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+import json
+import os
+import sys
+from collections import Counter, defaultdict
+from itertools import product
+from pathlib import Path
+
+MAPS = {
+    "mirage": "荒漠迷城 迷城 米垃圾 mir",
+    "dust2": "炙热沙城2 炙热沙城Ⅱ 沙城2 炙热沙城 沙城 沙二 沙2 d2 dustii",
+    "inferno": "炼狱小镇 小镇 infer",
+    "ancient": "远古遗迹 远古 遗迹 绿图",
+    "anubis": "阿努比斯 阿努比斯神庙 阿努 水城 阿努比斯遗迹",
+    "nuke": "核子危机 核子 核电站 核子电站 核爆",
+    "overpass": "死亡游乐园 游乐园 op",
+    "cache": "死城之谜 死城 仓库",
+}
+PLACES = {
+    "BombsiteA": "A点/A包点", "BombsiteB": "B点/B包点", "TSpawn": "匪家/T家", "CTSpawn": "警家/CT家",
+    "Middle": "中路", "Mid": "中路", "TopofMid": "中路上段", "MidDoors": "中门", "Connector": "连接/拱门",
+    "LongA": "A大", "LongDoors": "A门", "BDoors": "B门", "UpperTunnel": "B洞上层", "LowerTunnel": "B洞下层",
+    "ShortStairs": "A小楼梯", "Catwalk": "小道", "Banana": "香蕉道", "SecondMid": "侧道",
+    "Apartments": "公寓", "Underpass": "下水道", "Arch": "拱门", "SnipersNest": "狙击位",
+    "PalaceInterior": "宫殿内部", "Jungle": "丛林", "Stairs": "楼梯", "Shop": "超市",
+    "Outside": "外场", "Lobby": "大厅", "Ramp": "斜坡", "Heaven": "天堂", "Vents": "通风管",
+    "Main": "主道", "Alley": "小巷", "OutsideLong": "长道外", "UnderA": "A下", "TRamp": "匪坡",
+    "BackAlley": "后巷", "SideAlley": "侧巷", "House": "房屋", "Ruins": "废墟", "MainHall": "主厅",
+    "SideEntrance": "侧门", "TSideLower": "匪侧下层", "Tunnels": "隧道", "Garage": "车库",
+    "Silo": "油罐", "Vending": "售货机", "Rafters": "横梁", "Control": "控制室",
+    "BHalls": "B厅", "OutsideA": "A外", "AMain": "A主道", "BMain": "B主道", "Highway": "高速",
+    "Boost": "双架位", "BusStop": "车站", "Construction": "工地", "LowerPark": "下公园",
+    "Playground": "游乐场", "Walkway": "步道",
+    "Water": "水下", "Canal": "水道", "Bridge": "桥", "Restroom": "厕所", "Fountain": "喷泉",
+}
+LOCAL = {
+    "mirage": {"SnipersNest": "中窗/窗口/VIP", "Catwalk": "B小/小道", "Apartments": "B二楼",
+               "PalaceInterior": "A二楼/宫殿", "TRamp": "A坡/A1", "Stairs": "跳台楼梯"},
+    "dust2": {"Catwalk": "A小/小道", "Pit": "大坑", "OutsideLong": "A门外"},
+    "inferno": {"Apartments": "A二楼/公寓", "Pit": "大坑", "Ruins": "教堂", "Library": "书房"},
+    "nuke": {"Secret": "K1/秘密通道", "Squeaky": "铁门", "Hut": "黄房", "Ramp": "铁板"},
+}
+NEAR = sorted(product(range(-1, 2), repeat=3), key=lambda d: sum(v*v for v in d))
+
+
+def landing(grid, point):
+    x, y, z = (v // 64 for v in point)
+    for i, j, k in NEAR:
+        names = grid.get((x+i, y+j, z+k))
+        if names:
+            return names.most_common(1)[0][0]
+    return "未知"
+
+
+def main(args):
+    key = args["map"].lower().replace(" ", "").removeprefix("de_")
+    name = next((m for m, aliases in MAPS.items() if key == m or key in aliases.split()), None)
+    if not name:
+        sys.exit("样本仅有 " + "、".join(m.split()[0] for m in MAPS.values()))
+    home = os.getenv("SOYO_CS")
+    if not home:
+        sys.exit("需设置 SOYO_CS 指向含 raw 的职业样本目录")
+    files = sorted((Path(home).expanduser() / "raw" / ("de_" + name)).glob("*.json"))
+    if not files:
+        sys.exit("SOYO_CS/raw 下没有该地图的样本")
+    labels = PLACES | LOCAL.get(name, {})
+
+    def label(place):
+        return labels[place] + "(" + place + ")" if place in labels else place
+
+    def matches(place, query):
+        q = query.strip().casefold()
+        if not q:
+            return True
+        if q in ("a", "b"):
+            q += "点"
+        aliases = labels.get(place, "").casefold().split("/")
+        if q.isascii() or q == "t家":
+            return q == place.casefold() or q in aliases
+        return any(q in alias for alias in aliases)
+
+    sides = {"T": 2, "CT": 3}
+    if "side" in args:
+        sides = {args["side"]: sides[args["side"]]}
+    kind = args.get("kind")
+    detail = any(k in args for k in ("kind", "from", "to"))
+    if "kind" in args and kind not in ("烟", "闪", "雷", "火"):
+        sys.exit("道具请填烟、闪、雷或火")
+    if any(k in args and not args[k].strip() for k in ("from", "to")):
+        sys.exit("出手点或生效区域不能为空")
+    games = [json.loads(p.read_text()) for p in files]
+    rounds = [r for g in games for r in g["rounds"].values()]
+    grid = defaultdict(Counter)
+    for game in games:
+        for x, y, z, place, count in game["grid"]:
+            grid[x, y, z][place] += count
+    paths = defaultdict(list)
+    late = 0
+    for game in games:
+        for t in game["throws"]:
+            if not 0 <= t["t"] <= game["rounds"][str(t["r"])]["end"]:
+                late += 1
+                continue
+            if t["side"] not in sides or (kind and kind != t["kind"]) or (not detail and t["t"] > 20):
+                continue
+            src, dst = t["place"] or "未知", landing(grid, t["to"])
+            if matches(src, args.get("from", "")) and matches(dst, args.get("to", "")):
+                paths[t["side"], t["kind"], src, dst].append((t, game["url"]))
+
+    empty = sum(not g["throws"] for g in games)
+    print(f"CounterStrike-25K 职业样本 de_{name}，{len(games)} 份中 {empty} 份无投掷，排除回合外投掷 {late} 次。")
+    print("落区按附近三维站位估计，未确定的落区不列入常见路线。次数按区域合并，不代表同一套投法。")
+    if not detail:
+        plants = [r for r in rounds if "plant" in r]
+        sites = Counter(r["site"] for r in plants if 0 <= r["plant"] <= r["end"])
+        print(f'{len(rounds)} 回合，下包 A {sites["BombsiteA"]} 次、B {sites["BombsiteB"]} 次，排除时间异常 {len(plants)-sum(sites.values())} 次。')
+        for side, number in sides.items():
+            stands = Counter(p for r in rounds if r["end"] > 20 for team, p in r["stand"] if team == number)
+            wins = sum(r["winner"] == side for r in rounds)
+            print(f"{side} 赢 {wins} 回合，开局 20 秒时常见站位（人次）" + "、".join(f"{label(p)} {n}" for p, n in stands.most_common(4)))
+            top = Counter({k: len(v) for k, v in paths.items() if k[0] == side and k[3] != "未知"})
+            routes = [f"{kind} {label(a)}→{label(b)} {n}次" for (_, kind, a, b), n in top.most_common(4)]
+            print("前 20 秒常见路线 " + ("、".join(routes) or "暂无可定位记录"))
+        return
+    if not paths:
+        print("没找到匹配的投掷，可能是点位别名或落区未识别。")
+        return
+    print("坐标为 XYZ，姿态取最后触地时，空中出手不一定是跳投。按键为推断，缺记录默认左键。录像未复投验证。")
+    for side, kind, src, dst in sorted(paths, key=lambda k: (k[3] == "未知", -len(paths[k])))[:4]:
+        group = paths[side, kind, src, dst]
+        t, url = min(group, key=lambda item: item[0]["speed"])
+        stance = "蹲" if t["duck"] else "站"
+        action = "空中出手" if t["jump"] else "地面出手"
+        print(f"{side} {kind} {label(src)} → {label(dst)}，共 {len(group)} 次。样例")
+        print(f'脚下 {t["from"]}，{stance}姿，水平速度 {t["speed"]} u/s，{t["click"]}{action}，pitch {t["pitch"]}° yaw {t["yaw"]}°，生效点 {t["to"]}')
+        print(f'回合索引 {t["r"]}（从 0 起），解冻后 {t["t"]:.2f} 秒，玩家槽 {t["p"]}，{url}')
+
+
+try:
+    main(json.load(sys.stdin))
+except OSError:
+    sys.exit("无法读取 SOYO_CS 下的样本")
+except (KeyError, ValueError, TypeError, AttributeError):
+    sys.exit("请核对地图、查询参数和职业样本格式")

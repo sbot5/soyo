@@ -1,0 +1,28 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["PicImageSearch", "typing_extensions"]
+# ///
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+from PicImageSearch import BaiDu, Network
+
+
+async def main():
+    if "SOYO_IMAGE" not in os.environ:
+        sys.exit("请把要搜的图片和搜图要求放在同一条消息里")
+    async with Network(timeout=20) as client:
+        result = await BaiDu(client=client).search(file=Path(os.environ["SOYO_IMAGE"]).read_bytes())
+    hits = dict.fromkeys(x.url for x in result.raw if x.url and x.url.startswith(("https://", "http://")))
+    if not hits:
+        print("百度识图没有返回相似图片的来源网页")
+        return
+    print("相似图所在页面，尚未核实原出处：")
+    for link in list(hits)[:6]:
+        print(link)
+
+
+asyncio.run(main())

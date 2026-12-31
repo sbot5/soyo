@@ -1,6 +1,6 @@
 # soyo
 
-A QQ group member who lives on a Mac. The core is written in Go, with one goroutine per chat. Features are small scripts under `tools/` that work as soon as you drop them in.
+A QQ group member who lives on a Mac. The core is written in Go, with an independent conversation for each chat. Features are small scripts under `tools/` that work as soon as you drop them in.
 
 Being rewritten. You can now chat with her in the terminal, in QQ direct messages and in groups:
 
@@ -41,12 +41,13 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | --- | --- |
 | `owner` | The owner's QQ number |
 | `names` | Her names. Any of them calls her. The first one is used in the chat log |
-| `models` | The models she can chat with, each under a short name, for example `{"claude": "claude-opus-5-6[low]", "codex": "gpt-6.3-astra[low]", "gemini": "gemini-4-hydrogen-medium"}`. Names starting with `claude-` go to Claude and `gpt-` to Codex, with the effort in brackets. Everything else goes to `agy` |
+| `models` | The models she can chat with, each under a short name, for example `{"claude": "claude-opus-5-6[low]", "codex": "gpt-6.3-astra[low]", "gemini": "gemini-4-neon-medium"}`. Names starting with `claude-` go to Claude and `gpt-` to Codex, with the effort in brackets. Everything else goes to `agy` |
 | `model` | The short name she uses unless a chat has been switched |
 | `heavy` | The model for the nightly tidy-up. Defaults to the one in `model` |
 | `worker` | The model for background jobs. Defaults to `heavy` |
-| `planner` | The Claude model that plans changes to her core. Defaults to `claude-opus-5-6[medium]` |
+| `planner` | The read-only planner for core changes, `gemini-4-neon-xhigh` |
 | `url`, `token`, `groups` | For connecting QQ: the address and token of a OneBot v11 forward WebSocket, and the groups she is in |
+| `bots` | QQ numbers of known bots to ignore in groups. The owner is exempt. |
 | `chime` | Minimum number of minutes between two unprompted messages in a group. Leave it out and she never chimes in |
 | `tools` | Absolute paths of one or more tool folders |
 | `env` | Environment variables passed to the tools |
@@ -69,19 +70,27 @@ The owner can send these in any chat. The program answers them itself, so they w
 
 When a model runs out of quota or its process dies, only that reply or job is lost. The owner is told why in direct messages, and the next message starts the process again. What the vendor itself says about quota or errors is never posted in a group.
 
+## Busy groups and membership
+
+While a group answer or tool is running, another person can mention her with a QQ @. One extra session can answer that person and quote the request. It uses public group tools and cannot write notes, start jobs or replace the main session. Ordinary messages stay in order. A mute notice stops the active replies in that group. Messages while muted are skipped.
+
+A person can follow up without another mention for a minute. To break loops, after three rapid mentions, quotes or automatic follow-ups across separate replies, she pauses those triggers for that person for the rest of the minute. A rapid follow-up arrives within 12 seconds of her reply. The owner, other people and direct calls by name stay available.
+
+The owner receives invitations and applications for configured groups in private. Use the exact `/approve CODE` or `/reject CODE` from that message. Each code is used once and expires on restart. Approving an invitation does not enable chat in that group. Add its number to `groups` separately.
+
 ## How she changes her own core
 
 A new tool is only a folder, so it needs none of this. When the owner asks for something a tool cannot do:
 
-1. Claude reads the code, without being able to change it, and writes a plan. She explains it to the owner.
-2. The owner agrees, or said at the start to go straight ahead. Codex carries out the plan in a separate git worktree.
+1. Gemini Neon (xhigh) reads the code, without being able to change it, and writes a plan. She explains it to the owner.
+2. The owner agrees, or said at the start to go straight ahead. Codex uses the configured GPT worker with high effort in a separate git worktree. Regular jobs keep their configured effort.
 3. The program runs `scripts/check.sh`, builds, and has the new build answer one message in an empty home. If any of that fails, nothing changes.
 4. When nobody is waiting for her, she exits and `run.sh` starts the new build. If it is not ready within 90 seconds, or dies within 10 minutes, `run.sh` puts the old build back and she says why.
 5. After 10 minutes the change is merged into `main` and pushed, unless the owner said not to push.
 
 This needs a clone of this repository at `~/soyo/repo` and `run.sh`. `run.sh` itself is never replaced automatically.
 
-`tools/` in this repository has five tools. To add one, see [tools/README.md](tools/README.md). The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
+For public lookups, image tools and CS2 setup, see [tools/README.md](tools/README.md). The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
 
 The owner can have her run commands and change files on this Mac without being asked again. Only set `owner` to someone you trust. Jobs given to Codex run in its own sandbox. When they need to leave it, Codex reviews the request itself and does not ask either.
 

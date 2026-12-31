@@ -1,0 +1,17 @@
+{
+  "name": "cs",
+  "description": "查 CS2 八图职业比赛样本。只填地图看双方开局站位、道具路线和下包分布，指定道具、出手点或落区看可追溯的投掷动作与坐标。点位和按键可能有误，不能保证复现。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "map": {"type": "string", "description": "迷城、沙二、小镇、远古遗迹、阿努比斯、核子、游乐园、死城或英文图名"},
+      "side": {"type": "string", "enum": ["T", "CT"], "description": "只查一方"},
+      "kind": {"type": "string", "enum": ["烟", "闪", "雷", "火"]},
+      "from": {"type": "string", "minLength": 1, "description": "出手点，如匪家、Banana"},
+      "to": {"type": "string", "minLength": 1, "description": "生效区域，如中窗、A点、B门或英文区域名"}
+    },
+    "required": ["map"],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

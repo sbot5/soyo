@@ -40,9 +40,24 @@ She decides whether to use a tool from `description` alone, so say clearly what 
 
 | Environment variable | Purpose |
 | --- | --- |
+| `SOYO_IMAGE` | Temporary input path for the last image attached directly to the triggering message, when present |
 | `SOYO_OUT` | A temporary folder. Images, `.wav` and `.mp3` files put here are sent straight to the chat |
 | `SOYO_SEE` | A temporary folder. Images put here are shown only to her. Each can be at most 10,000 bytes, but there can be several |
 
 Variables under `env` in `config.json` are passed in as well. Keep local paths and secrets there, never in the tool.
 
 Tools have no test files. Run it once by hand and look at what comes out.
+
+## Lookups and images
+
+| Tool | Scope and setup |
+| --- | --- |
+| `x` | Read public posts, conversations, profiles and trends via FxTwitter. No account or keyword search. |
+| `github` | Search public repositories or read an overview, README, tree or source lines on the default branch. Uses the anonymous GitHub API. |
+| `web` | Read a public page or use `render: true` for a static image of up to three pages. Rendering skips JavaScript and uses the same public-address checks for resources. Install the headless browser with `uv run --with playwright python -m playwright install --only-shell chromium`. |
+| `reverse` | For explicit reverse searches, send the image attached to that message to Baidu via PicImageSearch. Results are possible sources. |
+| `draw` | GPT by default via the local Codex CLI bundled with the ACP install. For an explicit Nano Banana request use `model: nanobanana`. This calls [Nano Banana 3](https://ai.google.dev/gemini-api/docs/image-generation) with `GEMINI_API_KEY` and may incur API charges. |
+| [`cs`](cs/README.md) | Look up CS2 positions, plants and grenade examples in a local noncommercial dataset. Set `SOYO_CS` to the directory containing `raw`. |
+| [`wanmei`](wanmei/README.md) | Public Perfect World profiles and Valve matchmaking stats. Recent platform matches need a local login and a public match list. |
+
+Install `uv` on the Mac for Python script dependencies. Keep credentials out of chat, prompts and Git. External searches and drawing send the query, image or prompt to their respective providers.

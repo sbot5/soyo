@@ -1,0 +1,14 @@
+{
+  "name": "x",
+  "description": "通过 FxTwitter 读 X（Twitter）公开帖子和上下文、用户资料或热门话题。回复只是样本，不能按关键词搜帖。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "action": {"type": "string", "enum": ["post", "conversation", "profile", "trends"], "description": "post 读帖子及同串，conversation 加看回复，profile 查用户，trends 看热门"},
+      "target": {"type": "string", "description": "帖子链接或数字 ID，查资料填用户名或主页，trends 无需填写"}
+    },
+    "required": ["action"],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

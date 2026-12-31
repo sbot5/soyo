@@ -2,6 +2,7 @@ package mind
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
@@ -27,13 +28,14 @@ type Config struct {
 	Model         string            // 平时用哪个，写名字
 	Heavy, Worker string
 	Planner       string // 改自己的核心代码时，出方案的那个
-	Groups        []int64
+	Groups, Bots  []int64
 	Names, Tools  []string
 	Env           map[string]string
 }
 
 // 一个聊天一个 Chat，在自己的 goroutine 里从头跑到尾，互不等待。
 type Chat struct {
+	Primary *infra.Inbox // 只有分流的群聊有这一项
 	Config
 	memory.Notes
 	Dir      string
@@ -47,12 +49,14 @@ type Chat struct {
 	failed   string // 上一轮没跑成的原因
 	jobs     []*job
 	stickers map[string]string
+	input    []byte          // 只取这一轮调用者直接附上的图片，不能把旁人的图送出去
 	image    infra.Block     // 她最近看到的一张图，存表情用
 	quiet    int             // 上次开口以后，攒了几条没叫她的话
 	spoke    bool            // 这一轮发过东西没有，语音和图也算
 	calls    []infra.Message // 这一轮叫她的
 	void     bool            // 这一轮作废了
 	history  []memory.Line
+	pending  map[string]infra.Request
 	state    Session
 	partner  int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
 	until    time.Time
@@ -64,6 +68,15 @@ type Chat struct {
 
 func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 	c.history, c.in = history, in
+	if c.Primary != nil {
+		for range in.Ready {
+			if err := c.turn(in.Take()); err != nil && !errors.Is(err, context.Canceled) {
+				c.fail(err)
+			}
+			c.state, c.calls = Session{}, nil
+		}
+		return
+	}
 	if err := c.warm(); err != nil {
 		log.Printf("聊天 %d 没准备好: %v", c.Group, err)
 	} else if err = c.settle(); err != nil {
@@ -98,7 +111,9 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 			continue
 		}
 		chime = nil
-		if err := c.turn(batch); err != nil {
+		if err := c.turn(batch); errors.Is(err, context.Canceled) {
+			c.state = Session{}
+		} else if err != nil {
 			c.fail(err)
 		}
 		if c.Chime > 0 && c.quiet >= 15 && time.Now().Add(Quiet).After(next) {
@@ -133,6 +148,7 @@ func (c *Chat) forget() bool {
 
 func (c *Chat) turn(batch []infra.Message) error {
 	c.calls = nil
+	defer func() { c.input = nil }()
 	c.Agents.Busy.Add(1)
 	defer c.Agents.Busy.Add(-1)
 	limit := 3 * time.Minute
@@ -141,8 +157,15 @@ func (c *Chat) turn(batch []infra.Message) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
+	if !c.in.Start(cancel) {
+		return nil
+	}
 	if c.idle() {
 		c.state = Session{}
+	}
+	room := c.in
+	if c.Primary != nil {
+		room = c.Primary
 	}
 	var partner int64
 	var deadline <-chan time.Time
@@ -150,7 +173,13 @@ func (c *Chat) turn(batch []infra.Message) error {
 collect:
 	for len(batch) > 0 {
 		c.meet(ctx, batch)
+		ambient := 0
 		for _, m := range batch {
+			if handled, err := c.review(ctx, m); err != nil {
+				return err
+			} else if handled {
+				continue
+			}
 			msg := c.QQ.Read(ctx, m, c.people)
 			if answer, err := c.command(m.User, msg.Text); err != nil {
 				return err
@@ -165,11 +194,16 @@ collect:
 				continue
 			}
 			called := c.Group == 0 || m.User < 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
+			hit := called || m.User == c.partner && time.Now().Before(c.until)
+			// 只限制快速互引和自动接话。直接喊名字仍能开口，本人不受限。
+			if hit && m.User > 0 && m.User != c.Owner && (msg.At || !called) && room.Repeating(m.User) {
+				continue
+			}
 			if err := c.record(memory.Line{ID: m.ID, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}); err != nil {
 				return err
 			}
-			hit := called || m.User == c.partner && time.Now().Before(c.until)
 			if m.User > 0 {
+				ambient++
 				c.self, c.target = m.Self, m.ID
 			}
 			if hit {
@@ -181,7 +215,7 @@ collect:
 			}
 		}
 		if partner == 0 {
-			c.quiet += len(batch)
+			c.quiet += ambient
 			return nil
 		}
 		select {
@@ -190,6 +224,8 @@ collect:
 				break collect
 			}
 			batch = c.in.Take()
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-time.After(Pause):
 			break collect
 		case <-deadline:
@@ -230,6 +266,7 @@ again:
 		text += "（没人叫你。有想接的就接一句，没有就 [[noreply]]）"
 	}
 	var blocks []infra.Block
+	c.input = nil
 	for _, p := range pictures {
 		b, err := infra.Image(ctx, p.url)
 		if err != nil {
@@ -237,12 +274,26 @@ again:
 			b = infra.Block{Type: "text", Text: "（没取到）"}
 		} else {
 			c.image = b
+			if n := len(c.calls); n > 0 && p.id == c.target {
+				for _, part := range c.calls[n-1].Message {
+					if part.Type == "image" && part.Data.URL == p.url {
+						c.input = b.Data
+					}
+				}
+			}
 		}
 		blocks = append(blocks, infra.Block{Type: "text", Text: p.who + "那句里的图："}, b)
 	}
 	blocks = append(blocks, infra.Block{Type: "text", Text: index + text})
 	c.spoke = false
+	if c.in.Extra != nil {
+		c.in.Talking(partner)
+		defer c.in.Talking(0)
+	}
 	heard, tokens, err := c.prompt(ctx, blocks, owner, c.say)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if c.void {
 		goto again
 	}
@@ -259,9 +310,50 @@ again:
 	}
 	if c.spoke {
 		c.partner, c.until = partner, time.Now().Add(time.Minute)
+		if c.Group != 0 && partner > 0 {
+			room.Answered(partner)
+		}
 	}
 	c.failed = ""
 	return c.save(Session{c.state.ID, c.state.Hash, time.Now(), tokens})
+}
+
+// 加群审核只走本人私聊。附言不送模型，桥的 flag 不出进程。
+func (c *Chat) review(ctx context.Context, m infra.Message) (bool, error) {
+	if c.Group != 0 || c.QQ == nil {
+		return false, nil
+	}
+	var answer string
+	if r := m.Request; r != nil {
+		if c.pending == nil {
+			c.pending = map[string]infra.Request{}
+		}
+		id := rand.Text()[:8]
+		c.pending[id] = *r
+		what := "申请加入群"
+		if r.Sub == "invite" {
+			what = "邀请我加入群"
+		}
+		answer = fmt.Sprintf("%d %s %d，附言 %q。回复 /approve %s 或 /reject %s", r.User, what, r.Group, r.Comment, id, id)
+	} else {
+		if m.User != c.Owner || len(m.Message) != 1 || m.Message[0].Type != "text" {
+			return false, nil
+		}
+		cmd := strings.Fields(m.Message[0].Data.Text)
+		if len(cmd) != 2 || (cmd[0] != "/approve" && cmd[0] != "/reject") {
+			return false, nil
+		}
+		r, ok := c.pending[cmd[1]]
+		answer = "没有这条待审核的请求"
+		if ok {
+			delete(c.pending, cmd[1])
+			if err := c.QQ.Review(ctx, r, cmd[0] == "/approve"); err != nil {
+				return true, err
+			}
+			answer = fmt.Sprintf("群 %d 的请求已处理", r.Group)
+		}
+	}
+	return true, c.QQ.Send(ctx, 0, c.Owner, answer, infra.Text(answer))
 }
 
 // command 办本人的斜杠命令。不经过模型，哪家的额度用完了都换得动。
@@ -317,7 +409,10 @@ func (c *Chat) meet(ctx context.Context, batch []infra.Message) {
 	c.people = people
 }
 
-type picture struct{ who, url string }
+type picture struct {
+	who, url string
+	id       int64
+}
 
 // 她还没看过的原文和最后几张图，没叫她的也算。隔得久了插一个时间，不然她不知道冷场过。
 func (c *Chat) unread() (string, []picture) {
@@ -347,7 +442,7 @@ func (c *Chat) unread() (string, []picture) {
 			}
 			fmt.Fprintf(&b, "%s：%s\n", who, infra.Indent(l.Text))
 			for _, url := range l.Images {
-				pictures = append(pictures, picture{l.Name, url})
+				pictures = append(pictures, picture{l.Name, url, l.ID})
 			}
 		}
 		last = l.Time
@@ -436,6 +531,9 @@ const long = 300
 
 // send 发一条。不给 parts 就发 text 本身。
 func (c *Chat) send(ctx context.Context, text string, parts ...infra.Part) (err error) {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if c.forget() {
 		return errors.New("有话被撤回，没发")
 	}
@@ -445,6 +543,9 @@ func (c *Chat) send(ctx context.Context, text string, parts ...infra.Part) (err 
 	} else {
 		if parts == nil {
 			parts = c.address(text)
+		}
+		if c.Primary != nil && c.target != 0 {
+			parts = append([]infra.Part{infra.Reply(c.target)}, parts...)
 		}
 		err = c.QQ.Send(ctx, c.Group, c.Owner, text, parts...)
 	}
@@ -521,6 +622,9 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 	}
 	for {
 		select {
+		case <-ctx.Done():
+			j.cancel()
+			return heard, 0, ctx.Err()
 		case text := <-j.said:
 			heard = true
 			err = errors.Join(err, say(ctx, text))
@@ -543,7 +647,7 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 
 func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 	start := time.Now()
-	content, err := call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, infra.File(kind, data)) })
+	content, err := call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, c.input, func(text, kind string, data []byte) error { return c.send(ctx, text, infra.File(kind, data)) })
 	log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), err)
 	if err != nil {
 		content = []infra.Block{{Type: "text", Text: err.Error()}}

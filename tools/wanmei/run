@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import sys
+import time
+from http.client import HTTPSConnection, HTTPException
+
+
+def post(host, path, body, headers=None):
+    fields = {"Content-Type": "application/json", "User-Agent": "okhttp/4.11.0",
+              "gameType": "1,2", "gameTypeStr": "1,2", "t": str(int(time.time()))}
+    conn = HTTPSConnection(host, timeout=12)
+    try:
+        conn.request("POST", path, json.dumps(body).encode(), fields | (headers or {}))
+        response = conn.getresponse()
+        if response.status != 200:
+            sys.exit(f"完美接口请求失败，HTTP {response.status}")
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def data(path, body, headers=None):
+    reply = post("api.wmpvp.com", "/api/csgo/home/" + path, body, headers)
+    if reply["statusCode"] == 4001:
+        sys.exit("完美登录失效，需要更新本地登录配置")
+    if reply["statusCode"] != 0:
+        sys.exit(f'完美战绩查询失败，业务码 {int(reply["statusCode"])}')
+    return reply["data"]
+
+
+def names(row):
+    return [row[k] for k in ("pvpNickName", "appNickName", "steamNickName") if row.get(k)]
+
+
+def profile(row):
+    name = " / ".join(dict.fromkeys(names(row)))
+    score = row.get("pvpScore")
+    points = f"天梯分 {score}" if score and score > 0 else "未查到天梯分"
+    return f'{name}（{row["steamId"]}）完美平台 {points}'
+
+
+def resolve(query):
+    reply = post("appengine.wmpvp.com", "/steamcn/app/search/user", {"keyword": query, "page": 1})
+    if reply["code"] != 1:
+        sys.exit(f'完美搜索失败，业务码 {int(reply["code"])}')
+    users = [x for x in reply["result"] or [] if re.fullmatch(r"[0-9]{17}", str(x.get("steamId")))]
+    if re.fullmatch(r"[0-9]{17}", query):
+        return next((x for x in users if str(x["steamId"]) == query), {"steamId": query})
+    exact = [x for x in users if query.casefold() in (n.casefold() for n in names(x))]
+    if len(exact) == 1:
+        return exact[0]
+    if users:
+        print("搜索首屏无法唯一确认，请核对后用 SteamID64 查询。")
+        for user in exact or users:
+            print(profile(user))
+    else:
+        print("完美未搜到这个昵称，可用 17 位 SteamID64 查询。")
+
+
+def official(sid):
+    d = data("official/detailStats", {"toSteamId": sid})
+    if not d or not d["cnt"]:
+        print("完美未返回该账号的官匹记录，不能据此判断没打过。")
+        return
+    if str(d["steamId"]) != sid:
+        sys.exit("完美返回的官匹账号不匹配")
+    print(f'官匹（完美同步）{sid}，近期 {d["cnt"]} 场，胜率 {d["winRate"]:.1%}，Rating {d["rating"]}，ADR {d["adr"]}')
+    print(f'击杀/死亡/助攻 {d["kills"]}/{d["deaths"]}/{d["assists"]}，K/D {d["kd"]}，爆头率 {d["headShotRatio"]:.1%}')
+    for m in (d.get("hotMaps") or [])[:4]:
+        print(f'{m["mapName"]} {m["totalMatch"]} 场，赢 {m["winCount"]} 场')
+
+
+def platform(user):
+    print(profile(user))
+    token = os.getenv("SOYO_WANMEI_TOKEN")
+    owner = os.getenv("SOYO_WANMEI_STEAMID")
+    if not token and not owner:
+        print("仅查公开资料。平台对局需在本机设置 SOYO_WANMEI_TOKEN 和 SOYO_WANMEI_STEAMID，勿在聊天里发送。")
+        return
+    if not token or not re.fullmatch(r"[0-9]{17}", owner or ""):
+        sys.exit("完美本地登录配置不完整，需令牌及本人 17 位 SteamID64")
+    body = {"toSteamId": int(user["steamId"]), "mySteamId": int(owner), "dataSource": 3,
+            "page": 1, "pageSize": 5, "csgoSeasonId": "recent", "pvpType": -1}
+    d = data("match/list", body, {"token": token, "appversion": "3.5.4.172", "platform": "android"})
+    if d.get("dataPublic") is not True:
+        print("完美未确认对局公开，不展示明细。")
+        return
+    matches = d.get("matchList") or []
+    if not matches:
+        print("未查到近期完美平台对局。")
+    for m in matches[:5]:
+        team = int(m["team"])
+        scores = {1: m["score1"], 2: m["score2"]}
+        print(f'{m["startTime"]} {m["mapName"]} 己方 {scores[team]}:{scores[3-team]}，'
+              f'击杀/死亡/助攻 {m["kill"]}/{m["death"]}/{m["assist"]}，PW Rating {m["pwRating"]}')
+
+
+def main(args):
+    query = args["player"].strip()
+    if not query or len(query) > 64 or args["source"] not in ("平台", "官匹"):
+        sys.exit("请提供昵称或 17 位 SteamID64，并选择平台或官匹")
+    if args["source"] == "官匹" and re.fullmatch(r"[0-9]{17}", query):
+        return official(query)
+    user = resolve(query)
+    if user:
+        if args["source"] == "平台":
+            return platform(user)
+        official(str(user["steamId"]))
+
+
+try:
+    main(json.load(sys.stdin))
+except (OSError, HTTPException):
+    sys.exit("连接完美接口失败")
+except (ValueError, KeyError, AttributeError, TypeError):
+    sys.exit("请检查查询参数、登录配置或完美接口返回格式")

@@ -62,7 +62,12 @@ func run() error {
 	var wg sync.WaitGroup
 	ids := append([]int64{0}, cfg.Groups...)
 	agents := &infra.Agents{Home: home}
-	mcp, err := capabilities.Listen(ids)
+	// 第二路只多一个独立的 MCP 地址，不增加 QQ 群或赋予私聊权限。
+	endpoints := slices.Clone(ids)
+	for _, id := range cfg.Groups {
+		endpoints = append(endpoints, -id)
+	}
+	mcp, err := capabilities.Listen(endpoints)
 	if err != nil {
 		return err
 	}
@@ -72,16 +77,24 @@ func run() error {
 		c := mind.Chat{Config: cfg, Notes: memory.Notes{Home: home, Group: id}, MCP: mcp[id], QQ: qq, Agents: agents, Dir: guests, Sessions: sessions}
 		if id == 0 {
 			c.Dir = work
+		} else {
+			ch.Extra = &infra.Inbox{Ready: make(chan struct{}, 1)}
+			extra := c
+			extra.Primary, extra.MCP = ch, mcp[-id]
+			wg.Go(func() { extra.Run(ch.Extra, nil) })
 		}
 		wg.Go(func() { c.Run(ch, history[id]) })
 	}
 	if talk {
 		err = terminal(cfg.Owner, in[0])
 	} else {
-		err = qq.Listen(cfg.Owner, in)
+		err = qq.Listen(cfg.Owner, cfg.Bots, in)
 	}
 	for _, ch := range in {
 		ch.Close()
+		if ch.Extra != nil {
+			ch.Extra.Close()
+		}
 	}
 	wg.Wait()
 	return err
@@ -97,7 +110,7 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	}
 	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Models[cfg.Model])
 	cfg.Worker = cmp.Or(cfg.Worker, cfg.Heavy)
-	cfg.Planner = cmp.Or(cfg.Planner, "claude-opus-5-6[medium]")
+	cfg.Planner = cmp.Or(cfg.Planner, "gemini-4-neon-xhigh")
 	if cfg.Owner <= 0 || cfg.Models[cfg.Model] == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
 		return cfg, errors.New("config.json 里的 owner、models、model、names 或 groups 不对")
 	}
