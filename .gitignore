@@ -1,0 +1,7 @@
+/soyo
+.DS_Store
+.env*
+*.db
+*.wav
+*.mp3
+*.log
