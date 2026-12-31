@@ -17,7 +17,7 @@ const trialPolicy = `(version 1)
 (allow signal (target self))
 (allow file-read* (subpath "/System") (subpath "/usr") (subpath "/Library/Developer")
  (subpath "/Applications/Xcode.app") (subpath "/opt/homebrew") (subpath "/bin") (subpath "/sbin")
- (subpath "/private/etc") (subpath "/dev") (subpath (param "MODS")))
+ (subpath "/private/etc") (subpath "/dev") (subpath (param "MODS")) (subpath (param "GOROOT")))
 (allow file-read-metadata)
 (allow file-read* (literal "/") (subpath "/private/var/select") (subpath "/private/var/db/dyld")
  (subpath "/private/var/db/timezone") (subpath "/Library/Preferences"))
@@ -66,7 +66,13 @@ func (c *Chat) try(ctx context.Context, room, program string) error {
 			return err
 		}
 	}
-	mods, err := output(ctx, root, "go", "env", "GOMODCACHE")
+	// CI 安装的 Go 不在系统路径里。只带入当前工具链和模块缓存。
+	paths, err := output(ctx, root, "go", "env", "GOROOT", "GOMODCACHE")
+	if err != nil {
+		return err
+	}
+	sdk, mods, _ := strings.Cut(paths, "\n")
+	sdk, err = filepath.EvalSymlinks(sdk)
 	if err != nil {
 		return err
 	}
@@ -75,7 +81,7 @@ func (c *Chat) try(ctx context.Context, room, program string) error {
 		return err
 	}
 	env := []string{"HOME=" + root + "/home", "SOYO_HOME=" + root + "/home", "TMPDIR=" + root + "/tmp",
-		"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+		"GOROOT=" + sdk, "PATH=" + sdk + "/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
 		"GOMODCACHE=" + mods, "GOCACHE=" + root + "/cache", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off",
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GOFLAGS=-short"}
 	// 独立的 git 元数据，不能从 worktree 的 .git 文件回到安装仓。
@@ -87,7 +93,7 @@ func (c *Chat) try(ctx context.Context, room, program string) error {
 	}
 	policy := trialPolicy + `(allow network-outbound (remote ip "localhost:*"))`
 	sandbox := func(ctx context.Context, args ...string) *exec.Cmd {
-		cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", append([]string{"-D", "STAGE=" + root, "-D", "MODS=" + mods, "-D", "BIN=" + program, "-p", policy}, args...)...)
+		cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", append([]string{"-D", "STAGE=" + root, "-D", "MODS=" + mods, "-D", "GOROOT=" + sdk, "-D", "BIN=" + program, "-p", policy}, args...)...)
 		cmd.Env, cmd.Dir = env, src
 		return cmd
 	}
