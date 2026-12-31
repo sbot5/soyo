@@ -50,6 +50,7 @@ type Segment struct {
 
 // 群聊等模型时，读桥的 goroutine 还要给别的聊天分发消息和发送回执。
 type Inbox struct {
+	Gone   sync.Map // 对方撤回的消息号
 	Ready  chan struct{}
 	mu     sync.Mutex
 	queue  []Message
@@ -98,6 +99,7 @@ func (in *Inbox) Take() []Message {
 
 type event struct {
 	Message
+	Notice          string `json:"notice_type"`
 	Post            string `json:"post_type"`
 	Kind            string `json:"message_type"`
 	Echo            int64
@@ -132,6 +134,9 @@ func (q *QQ) Listen(owner int64, in map[int64]*Inbox) error {
 		if e.Echo != 0 {
 			q.answer(e.Echo, e)
 			continue
+		}
+		if ch := in[e.Group]; ch != nil && e.ID != 0 && (e.Notice == "group_recall" || e.Notice == "friend_recall") {
+			ch.Gone.Store(e.ID, true)
 		}
 		if e.Post != "message" || e.User == e.Self || e.User == 0 || e.Self == 0 {
 			continue

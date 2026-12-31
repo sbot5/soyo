@@ -350,6 +350,7 @@ type stage struct {
 	check                func(error)
 	start, connect, stop func()
 	send                 func(group, user int, text string, extra ...fields)
+	recall               func(fields)
 	receive, read        func(group int, want string) string
 	ask                  func(q, want string)
 	tool                 func(name, audience string)
@@ -451,6 +452,7 @@ func newStage(t *testing.T) *stage {
 		parts := append(extra, fields{"type": "text", "data": fields{"text": text}})
 		check(wsjson.Write(ctx, ws, fields{"post_type": "message", "message_type": kind, "self_id": 9, "group_id": group, "user_id": user, "message_id": user * 10, "sender": fields{"nickname": fmt.Sprint("同学", user)}, "message": parts}))
 	}
+	s.recall = func(notice fields) { check(wsjson.Write(ctx, ws, notice)) }
 	receive := func(group int, want string) string {
 		t.Helper()
 		var msg frame
@@ -660,6 +662,14 @@ func TestChat(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	read(2, "小禾来\n同学7：一起\n同学7：吃")
+	check(os.Remove("thinking"))
+	send(2, 12, "小禾留下")
+	send(2, 11, "小禾撤掉分条")
+	waitFor("thinking")
+	s.recall(fields{"post_type": "notice", "group_id": 2, "message_id": 110, "notice_type": "group_recall"})
+	if msg := receive(2, "留下"); strings.Contains(msg, "撤掉") {
+		t.Fatal(msg)
+	}
 	for range 15 {
 		send(2, 6, "蓝莓糖")
 	}

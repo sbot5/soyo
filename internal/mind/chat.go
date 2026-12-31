@@ -47,9 +47,11 @@ type Chat struct {
 	failed   string // 上一轮没跑成的原因
 	jobs     []*job
 	stickers map[string]string
-	image    infra.Block // 她最近看到的一张图，存表情用
-	quiet    int         // 上次开口以后，攒了几条没叫她的话
-	spoke    bool        // 这一轮发过东西没有，语音和图也算
+	image    infra.Block     // 她最近看到的一张图，存表情用
+	quiet    int             // 上次开口以后，攒了几条没叫她的话
+	spoke    bool            // 这一轮发过东西没有，语音和图也算
+	calls    []infra.Message // 这一轮叫她的
+	void     bool            // 这一轮作废了
 	history  []memory.Line
 	state    Session
 	partner  int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
@@ -85,6 +87,7 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 		case <-chime:
 			next = time.Now().Add(time.Duration(c.Chime) * time.Minute)
 		case <-night:
+			c.forget()
 			if err := c.dream(); err != nil {
 				log.Printf("聊天 %d 整理记忆: %v", c.Group, err)
 			}
@@ -112,7 +115,24 @@ var Busy = 15 * time.Second
 
 var errAway = errors.New("转到后台了")
 
+// forget 抹掉对方撤回的话，聊天记录里也抹。这一轮她还没开口就作废，照剩下的重想。
+func (c *Chat) forget() bool {
+	c.history = slices.DeleteFunc(c.history, func(l memory.Line) bool {
+		if _, gone := c.in.Gone.LoadAndDelete(l.ID); !gone {
+			return false
+		}
+		if err := l.Erase(filepath.Join(c.Home, "journal")); err != nil {
+			log.Printf("撤回的没抹掉: %v", err)
+		}
+		c.calls = slices.DeleteFunc(c.calls, func(m infra.Message) bool { return m.ID == l.ID })
+		c.state, c.void = Session{}, !c.spoke
+		return true
+	})
+	return c.void
+}
+
 func (c *Chat) turn(batch []infra.Message) error {
+	c.calls = nil
 	c.Agents.Busy.Add(1)
 	defer c.Agents.Busy.Add(-1)
 	limit := 3 * time.Minute
@@ -145,7 +165,7 @@ collect:
 				continue
 			}
 			called := c.Group == 0 || m.User < 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
-			if err := c.record(memory.Line{User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}); err != nil {
+			if err := c.record(memory.Line{ID: m.ID, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}); err != nil {
 				return err
 			}
 			hit := called || m.User == c.partner && time.Now().Before(c.until)
@@ -157,7 +177,7 @@ collect:
 					deadline = time.After(MaxWait)
 				}
 				partner = m.User
-				owner = owner || c.Group == 0 || m.User == c.Owner
+				c.calls = append(c.calls, m)
 			}
 		}
 		if partner == 0 {
@@ -175,6 +195,15 @@ collect:
 		case <-deadline:
 			break collect
 		}
+	}
+again:
+	if c.forget(); len(c.history) == 0 || partner != 0 && len(c.calls) == 0 {
+		return nil
+	}
+	c.void, owner = false, false
+	for _, m := range c.calls {
+		partner, c.self, c.target = m.User, m.Self, m.ID
+		owner = owner || c.Group == 0 || m.User == c.Owner
 	}
 	c.quiet = 0
 	if c.Group == 0 && c.QQ != nil {
@@ -210,6 +239,9 @@ collect:
 	blocks = append(blocks, infra.Block{Type: "text", Text: index + text})
 	c.spoke = false
 	heard, tokens, err := c.prompt(ctx, blocks, owner, c.say)
+	if c.void {
+		goto again
+	}
 	if err == errAway {
 		n := len(c.jobs)
 		text := fmt.Sprintf("%d 号活：「%s」还没做完，接着做，做完来报", n, c.jobs[n-1].first)
@@ -347,7 +379,7 @@ var (
 
 func (c *Chat) say(ctx context.Context, reply string) error {
 	for _, match := range react.FindAllStringSubmatch(reply, -1) {
-		if c.Group == 0 {
+		if c.Group == 0 || c.forget() {
 			break // 私聊贴不了
 		}
 		if err := c.QQ.React(ctx, c.target, match[1]); err != nil {
@@ -400,6 +432,9 @@ const long = 300
 
 // send 发一条。不给 parts 就发 text 本身。
 func (c *Chat) send(ctx context.Context, text string, parts ...infra.Part) (err error) {
+	if c.forget() {
+		return errors.New("有话被撤回，没发")
+	}
 	c.spoke = true
 	if parts == nil && c.Group != 0 && utf8.RuneCountInString(text) > long {
 		err = c.QQ.Fold(ctx, c.Group, c.self, c.Names[0], strings.Split(text, "\n\n"))
@@ -486,13 +521,13 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 			heard = true
 			err = errors.Join(err, say(ctx, text))
 		case call := <-c.MCP.Calls:
-			c.serve(ctx, call, owner)
+			c.serve(ctx, call, owner && !c.forget())
 		case <-j.done:
 			if len(j.said) == 0 {
 				return heard, j.tokens, errors.Join(j.err, err)
 			}
 		case <-busy:
-			if !j.over() && c.in.Has(c.Owner) {
+			if !j.over() && c.in.Has(c.Owner) && !c.forget() {
 				c.jobs = append(c.jobs, j)
 				go c.report(len(c.jobs), j.run)
 				return heard, 0, errAway
