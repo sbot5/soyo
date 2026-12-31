@@ -44,7 +44,7 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | `model` | The short name she uses unless a chat has been switched |
 | `heavy` | The model for the nightly tidy-up. Defaults to the one in `model` |
 | `worker` | The model for background jobs. Defaults to `heavy` |
-| `planner` | The Claude model that plans changes to her core. Defaults to `claude-opus-5-6[high]` |
+| `planner` | The Claude model that plans changes to her core. Defaults to `claude-opus-5-6[medium]` |
 | `url`, `token`, `groups` | For connecting QQ: the address and token of a OneBot v11 forward WebSocket, and the groups she is in |
 | `chime` | Minimum number of minutes between two unprompted messages in a group. Leave it out and she never chimes in |
 | `tools` | Absolute paths of one or more tool folders |

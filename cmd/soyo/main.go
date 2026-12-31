@@ -97,7 +97,7 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	}
 	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Models[cfg.Model])
 	cfg.Worker = cmp.Or(cfg.Worker, cfg.Heavy)
-	cfg.Planner = cmp.Or(cfg.Planner, "claude-opus-5-6[high]")
+	cfg.Planner = cmp.Or(cfg.Planner, "claude-opus-5-6[medium]")
 	if cfg.Owner <= 0 || cfg.Models[cfg.Model] == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
 		return cfg, errors.New("config.json 里的 owner、models、model、names 或 groups 不对")
 	}
