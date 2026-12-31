@@ -41,7 +41,7 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | --- | --- |
 | `owner` | The owner's QQ number |
 | `names` | Her names. Any of them calls her. The first one is used in the chat log |
-| `models` | The models she can chat with, each under a short name, for example `{"gemini": "gemini-4-hydrogen-medium", "claude": "claude-sonnet-5-6[low]", "codex": "gpt-6.3-astra[low]"}`. Names starting with `claude-` go to Claude and `gpt-` to Codex, with the effort in brackets. Everything else goes to `agy` |
+| `models` | The models she can chat with, each under a short name, for example `{"claude": "claude-opus-5-6[low]", "codex": "gpt-6.3-astra[low]", "gemini": "gemini-4-hydrogen-medium"}`. Names starting with `claude-` go to Claude and `gpt-` to Codex, with the effort in brackets. Everything else goes to `agy` |
 | `model` | The short name she uses unless a chat has been switched |
 | `heavy` | The model for the nightly tidy-up. Defaults to the one in `model` |
 | `worker` | The model for background jobs. Defaults to `heavy` |
@@ -66,6 +66,8 @@ The owner can send these in any chat. The program answers them itself, so they w
 | `/model` | Shows which model this chat uses and which ones it can switch to |
 | `/claude`, `/codex`, or any other name from `models` | Switches this chat. She keeps her memory and the last 30 messages. Add `all` to switch every chat |
 | `/back` | Goes back to the build that ran before her last upgrade |
+
+When a model runs out of quota or its process dies, only that reply or job is lost. The owner is told why, and the next message starts the process again. Quota notices and error messages from a vendor are never sent to a chat.
 
 ## How she changes her own core
 
