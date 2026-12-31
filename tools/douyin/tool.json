@@ -1,0 +1,27 @@
+{
+  "name": "douyin",
+  "description": "看抖音热榜，或从分享链接读一个视频的标题、作者、互动数据和封面。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "hot",
+          "video"
+        ],
+        "description": "hot 看热榜，video 按 url 看一个视频"
+      },
+      "url": {
+        "type": "string",
+        "minLength": 1,
+        "description": "抖音分享链接，video 时必填"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import sys
+from http.client import HTTPSConnection
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+
+
+def fetch(url):
+    with urlopen(Request(url, headers={"User-Agent": UA}), timeout=12) as response:
+        return response.read()
+
+
+def video_id(url):
+    link = urlsplit(url)
+    if link.hostname == "v.douyin.com":
+        conn = HTTPSConnection("v.douyin.com", timeout=12)
+        conn.request("GET", link.path, headers={"User-Agent": UA})
+        link = urlsplit(conn.getresponse().headers["Location"])
+        conn.close()
+    if link.hostname not in ("www.douyin.com", "www.iesdouyin.com", "m.douyin.com"):
+        raise ValueError("请提供抖音视频分享链接")
+    match = re.search(r"/video/(\d+)", link.path)
+    if not match:
+        raise ValueError("链接里没有视频编号")
+    return match[1]
+
+
+def main(args):
+    if args["action"] == "hot":
+        data = json.loads(fetch("https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"))
+        if data["status_code"]:
+            raise ValueError("热榜请求失败")
+        return "\n".join(f'{n}. {w["word"]} · 热度{w["hot_value"]}'
+                         for n, w in enumerate(data["word_list"], 1))
+    if args["action"] != "video":
+        raise ValueError("未知操作")
+    if not args.get("url"):
+        raise ValueError("video 要给 url")
+    vid = video_id(args["url"])
+    page = fetch(f"https://www.iesdouyin.com/share/video/{vid}/").decode()
+    _, marker, script = page.partition("window._ROUTER_DATA = ")
+    if not marker:
+        raise ValueError("分享页未提供公开视频信息")
+    data, _ = json.JSONDecoder().raw_decode(script)
+    info = data["loaderData"]["video_(id)/page"]["videoInfoRes"]
+    if not info["item_list"]:
+        raise ValueError("没有找到公开视频")
+    item = info["item_list"][0]
+    stats = item["statistics"]
+    cover = fetch(item["video"]["cover"]["url_list"][0])
+    name = "cover.webp" if cover[8:12] == b"WEBP" else "cover.jpg"
+    (Path(os.environ["SOYO_SEE"]) / name).write_bytes(cover)
+    return (f'{item["desc"]}\n作者：{item["author"]["nickname"]}\n'
+            f'点赞{stats["digg_count"]} 评论{stats["comment_count"]} '
+            f'收藏{stats["collect_count"]} 分享{stats["share_count"]}')
+
+
+try:
+    print(main(json.load(sys.stdin))[:4000])
+except Exception as exc:
+    sys.exit("执行失败：" + " ".join(str(exc).split()))

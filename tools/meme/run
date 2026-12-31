@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+import html
+import json
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+
+def get(url):
+    with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=12) as response:
+        return json.load(response)
+
+
+def wiki(q):
+    items = get("https://cnmeme.wiki/api/v1/public/memes?q=" + q + "&limit=6")["items"]
+    lines = []
+    for item in items:
+        lines.append(f'相关词条《{item["title"]}》：{item["summary"]}')
+        source = item.get("source_video")
+        if source:
+            lines.append(f'词条来源视频：{source["title"]} {source["bvid"]}')
+    return "\n".join(lines) or "没查到相关词条"
+
+
+def videos(q):
+    data = get("https://api.bilibili.com/x/web-interface/search/all/v2?keyword=" + q)
+    if data["code"]:
+        raise ValueError(data["message"])
+    lines = []
+    for group in data["data"]["result"]:
+        if group["result_type"] == "video":
+            for v in group["data"][:8]:
+                title = html.unescape(re.sub("<[^>]+>", "", v["title"]))
+                lines.append(f'{title} · {v["play"]}播放 · {v["bvid"]}')
+    return "\n".join(lines) or "没查到相关视频"
+
+
+def main(args):
+    q = quote(args["query"].strip(), safe="")
+    if not q:
+        raise ValueError("请提供要查的梗")
+    with ThreadPoolExecutor(2) as pool:
+        terms = pool.submit(wiki, q)
+        clips = pool.submit(videos, q)
+        return terms.result() + "\nB 站相关视频\n" + clips.result()
+
+
+try:
+    print(main(json.load(sys.stdin))[:4000])
+except Exception as exc:
+    sys.exit("执行失败：" + " ".join(str(exc).split()))

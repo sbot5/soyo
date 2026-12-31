@@ -1,0 +1,33 @@
+{
+  "name": "bili",
+  "description": "看 B 站热门、按关键词搜视频，或按 BV 号看视频简介、数据、公开字幕和热评。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "hot",
+          "search",
+          "video"
+        ],
+        "description": "hot 看热门，search 按 query 搜，video 按 bvid 看一个视频"
+      },
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "description": "搜索关键词，search 时必填"
+      },
+      "bvid": {
+        "type": "string",
+        "minLength": 1,
+        "description": "视频 BV 号，video 时必填"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

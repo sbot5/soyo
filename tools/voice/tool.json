@@ -1,0 +1,19 @@
+{
+  "name": "voice",
+  "description": "用月之森口音朗读给定原文，生成一条语音。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string",
+        "minLength": 1,
+        "description": "要原样念出的文字"
+      }
+    },
+    "required": [
+      "text"
+    ],
+    "additionalProperties": false
+  },
+  "audience": "owner"
+}

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+DIGITS = "零一二三四五六七八九"
+
+
+def integer(n):
+    if n < 10:
+        return DIGITS[n]
+    for scale, unit in [(100000000, "亿"), (10000, "万"), (1000, "千"), (100, "百"), (10, "十")]:
+        if n >= scale:
+            high, low = divmod(n, scale)
+            result = integer(high) + unit
+            if low:
+                result += ("零" if low < scale // 10 else "") + integer(low)
+            return result
+
+
+def pronounce(match):
+    digits = match[0]
+    if digits.startswith("0") or len(digits) > 10 or match.string[match.end():].startswith("年"):
+        return "".join(DIGITS[int(d)] for d in digits)
+    value = integer(int(digits))
+    return value[1:] if value.startswith("一十") else value
+
+
+SYNTHESIZE = """
+import sys
+from pathlib import Path
+from mlx_audio.audio_io import write
+from mlx_audio.tts.utils import load_model
+
+root, output = map(Path, sys.argv[1:])
+text = sys.stdin.read()
+# lesson 那段录音当参考时，会把自己的结尾也念出来。
+ref = root / "data" / "chat"
+# 模型偶尔停不下来。正常一个字不到六个 token。
+limit = 40 + 8 * len(text)
+model = load_model(root / "model")
+result, = model.generate(
+    text=text,
+    lang_code="Chinese",
+    ref_audio=str(ref.with_suffix(".wav")),
+    ref_text=ref.with_suffix(".txt").read_text().strip(),
+    max_tokens=limit,
+)
+if result.token_count >= limit:
+    sys.exit("念着念着停不下来，这条作废")
+write(output, result.audio, result.sample_rate)
+"""
+
+
+def main(args):
+    text = args["text"]
+    if not text.strip():
+        raise ValueError("朗读内容不能为空")
+    text = re.sub(r"(?<=[一-龥]) +(?=[0-9])|(?<=[0-9]) +(?=[一-龥])", "", text)
+    text = re.sub(r"(?<=[0-9])\.([0-9]+)", lambda m: "点" + "".join(DIGITS[int(d)] for d in m[1]), text)
+    text = re.sub(r"[0-9]+", pronounce, text)
+    root = Path(os.environ["SOYO_TTS"]).expanduser()
+    output = Path(os.environ["SOYO_OUT"]) / "voice.wav"
+    result = subprocess.run(
+        [root / ".venv/bin/python", "-c", SYNTHESIZE, root, output],
+        input=text, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    if result.returncode:
+        raise ValueError(result.stderr.strip().splitlines()[-1] if result.stderr else "配音进程异常退出")
+    return "已生成月之森口音语音"
+
+
+try:
+    print(main(json.load(sys.stdin))[:4000])
+except Exception as exc:
+    sys.exit("执行失败：" + " ".join(str(exc).split()))

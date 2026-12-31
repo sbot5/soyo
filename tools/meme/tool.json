@@ -1,0 +1,19 @@
+{
+  "name": "meme",
+  "description": "查一个梗的相关词条、释义和出处，同时看 B 站相关视频及播放量。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "description": "要查的梗"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

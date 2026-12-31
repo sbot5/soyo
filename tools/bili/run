@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+import html
+import json
+import re
+import sys
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+
+def read(url):
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
+    with urlopen(Request(url, headers=headers), timeout=12) as response:
+        return json.load(response)
+
+
+def api(path, **params):
+    result = read("https://api.bilibili.com/x/" + path + "?" + urlencode(params))
+    if result["code"]:
+        raise ValueError(result["message"])
+    return result["data"]
+
+
+def subtitles(aid, cid):
+    tracks = api("player/v2", aid=aid, cid=cid)["subtitle"]["subtitles"]
+    public = [t for t in tracks if t["subtitle_url"]]
+    if not public:
+        return "无公开字幕"
+    track = min(public, key=lambda t: "zh" not in t["lan"])
+    url = track["subtitle_url"]
+    data = read("https:" + url if url.startswith("//") else url)
+    return " ".join(line["content"] for line in data["body"])
+
+
+def video(bvid):
+    v = api("web-interface/view", bvid=bvid)
+    aid, s = v["aid"], v["stat"]
+    replies = api("v2/reply", type=1, oid=aid, sort=2)["replies"] or []
+    comments = [f'{r["like"]}赞 {r["content"]["message"][:240]}' for r in replies[:5]]
+    return "\n".join([
+        f'{v["title"]} · {v["owner"]["name"]} · {bvid}',
+        f'播放{s["view"]} 点赞{s["like"]} 投币{s["coin"]} 收藏{s["favorite"]} 评论{s["reply"]}',
+        "简介：" + v["desc"][:800],
+        "热评：" + ("\n".join(comments) or "暂无"),
+        "首P字幕：" + subtitles(aid, v["cid"]),
+    ])
+
+
+def main(args):
+    action = args["action"]
+    need = {"video": "bvid", "search": "query"}.get(action)
+    if need and not args.get(need):
+        raise ValueError(f"{action} 要给 {need}")
+    if action == "video":
+        return video(args["bvid"])
+    if action == "hot":
+        videos = api("web-interface/popular", ps=15)["list"]
+        return "\n".join(f'{v["title"]} · {v["owner"]["name"]} · {v["stat"]["view"]}播放 · {v["bvid"]}'
+                         for v in videos)
+    if action != "search":
+        raise ValueError("未知操作")
+    data = api("web-interface/search/all/v2", keyword=args["query"])
+    lines = []
+    for group in data["result"]:
+        if group["result_type"] == "video":
+            for v in group["data"][:12]:
+                title = html.unescape(re.sub("<[^>]+>", "", v["title"]))
+                lines.append(f'{title} · {v["author"]} · {v["play"]}播放 · {v["bvid"]}')
+    return "\n".join(lines) or "没查到视频"
+
+
+try:
+    print(main(json.load(sys.stdin))[:4000])
+except Exception as exc:
+    sys.exit("执行失败：" + " ".join(str(exc).split()))

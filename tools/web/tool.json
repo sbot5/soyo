@@ -1,0 +1,19 @@
+{
+  "name": "web",
+  "description": "读取公网 HTTP 或 HTTPS 网页的标题和正文。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "url": {
+        "type": "string",
+        "minLength": 1,
+        "description": "完整网页地址"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}
