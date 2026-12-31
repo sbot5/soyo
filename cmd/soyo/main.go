@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/sbot5/soyo/internal/capabilities"
 	"github.com/sbot5/soyo/internal/infra"
 	"github.com/sbot5/soyo/internal/memory"
 	"github.com/sbot5/soyo/internal/mind"
@@ -67,10 +68,15 @@ func run() error {
 	}
 	in := map[int64]*infra.Inbox{}
 	var wg sync.WaitGroup
-	for _, id := range append([]int64{0}, cfg.Groups...) {
+	ids := append([]int64{0}, cfg.Groups...)
+	mcp, err := capabilities.Listen(ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
 		ch := &infra.Inbox{Ready: make(chan struct{}, 1)}
 		in[id] = ch
-		c := mind.Chat{Config: cfg, Home: home, Group: id, QQ: qq, ACP: guest, Dir: guests, Sessions: sessions}
+		c := mind.Chat{Config: cfg, Notes: memory.Notes{Home: home, Group: id}, MCP: mcp[id], QQ: qq, ACP: guest, Dir: guests, Sessions: sessions}
 		if id == 0 {
 			c.ACP, c.Dir = owner, work
 		}
@@ -98,6 +104,11 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	}
 	if cfg.Owner <= 0 || cfg.Model == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
 		return cfg, errors.New("config.json 里的 owner、model、names 或 groups 不对")
+	}
+	for _, dir := range cfg.Tools {
+		if _, err := os.Stat(dir); err != nil {
+			return cfg, err
+		}
 	}
 	if talk {
 		cfg.Groups = nil

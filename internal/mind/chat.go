@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/sbot5/soyo/internal/capabilities"
 	"github.com/sbot5/soyo/internal/infra"
 	"github.com/sbot5/soyo/internal/memory"
 )
@@ -19,17 +20,19 @@ type Config struct {
 	Owner             int64
 	URL, Token, Model string
 	Groups            []int64
-	Names             []string
+	Names, Tools      []string
+	Env               map[string]string
 }
 
 // 一个聊天一个 Chat，在自己的 goroutine 里从头跑到尾，互不等待。
 type Chat struct {
 	Config
-	Home, Dir string
-	Group     int64 // 0 是主人私聊
-	QQ        *infra.QQ
-	ACP       *infra.ACP
-	Sessions  *Sessions
+	memory.Notes
+	Dir      string
+	MCP      *capabilities.MCP
+	QQ       *infra.QQ
+	ACP      *infra.ACP
+	Sessions *Sessions
 
 	history []memory.Line
 	state   Session
@@ -75,6 +78,7 @@ func (c *Chat) turn(batch []infra.Message) error {
 		c.state = Session{}
 	}
 	var partner int64
+	owner := false
 	var images []string
 	for _, m := range batch {
 		msg := c.QQ.Read(ctx, m)
@@ -84,16 +88,24 @@ func (c *Chat) turn(batch []infra.Message) error {
 		}
 		if called || m.User == c.partner && time.Now().Before(c.until) {
 			partner = m.User
+			owner = owner || m.User == c.Owner
 			images = append(images, msg.Images...)
 		}
 	}
 	if partner == 0 {
 		return nil
 	}
-	if err := c.prepare(ctx); err != nil {
+	if err := c.prepare(ctx, false); err != nil {
 		return err
 	}
-	blocks := []infra.Block{{Type: "text", Text: c.unread()}}
+	var index string
+	if c.state.Read.IsZero() {
+		var err error
+		if index, err = c.Index(); err != nil {
+			return err
+		}
+	}
+	blocks := []infra.Block{{Type: "text", Text: index + c.unread()}}
 	for _, url := range images {
 		b, err := infra.Image(ctx, url)
 		if err != nil {
@@ -102,7 +114,7 @@ func (c *Chat) turn(batch []infra.Message) error {
 		}
 		blocks = append(blocks, b)
 	}
-	reply, tokens, err := c.ACP.Prompt(ctx, c.state.ID, blocks)
+	reply, tokens, err := c.prompt(ctx, blocks, owner)
 	if err != nil {
 		return err
 	}
@@ -153,16 +165,16 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			// 像打字一样停一下
 			time.Sleep(min(3*time.Second, time.Duration(utf8.RuneCountInString(part))*100*time.Millisecond))
 		}
-		if err := c.send(ctx, part); err != nil {
+		if err := c.send(ctx, part, "", nil); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *Chat) send(ctx context.Context, text string) error {
+func (c *Chat) send(ctx context.Context, text, kind string, data []byte) error {
 	l := memory.Line{Name: c.Names[0], Text: text}
-	err := c.QQ.Send(ctx, c.Group, c.Owner, text)
+	err := c.QQ.Send(ctx, c.Group, c.Owner, text, kind, data)
 	if err != nil {
 		l.Status = "不确定"
 	}
@@ -187,8 +199,31 @@ func (c *Chat) fail(err error) {
 		log.Print(e)
 	}
 	if c.Group == 0 {
-		if e := c.send(context.Background(), "（这轮没跑成："+err.Error()+"）"); e != nil {
+		if e := c.send(context.Background(), "（这轮没跑成："+err.Error()+"）", "", nil); e != nil {
 			log.Print(e)
+		}
+	}
+}
+
+func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (reply string, tokens int, err error) {
+	done := make(chan struct{})
+	go func() {
+		reply, tokens, err = c.ACP.Prompt(ctx, c.state.ID, blocks)
+		close(done)
+	}()
+	menu := c.MCP.Load()
+	for {
+		select {
+		case <-done:
+			return
+		case call := <-menu.Calls:
+			start := time.Now()
+			content, e := call.Run(ctx, menu.Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, kind, data) })
+			log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), e)
+			if e != nil {
+				content = []infra.Block{{Type: "text", Text: e.Error()}}
+			}
+			call.Reply <- content
 		}
 	}
 }

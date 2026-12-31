@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/sbot5/soyo/internal/capabilities"
 )
 
 type Session struct {
@@ -77,26 +79,41 @@ func (c *Chat) warm() error {
 	if c.idle() {
 		c.state = Session{}
 	}
-	if c.state.ID != "" {
-		if err := c.ACP.Resume(ctx, c.state.ID, c.Dir, c.Model); err != nil {
-			log.Printf("聊天 %d 接不上原来的会话: %v", c.Group, err)
-			c.state = Session{}
-		}
-	}
-	return c.prepare(ctx)
+	return c.prepare(ctx, true)
 }
 
-// 平时一直续同一个会话。没有会话、人格改了、或者聊得太长，就新开一个，带上最近的原文。
-func (c *Chat) prepare(ctx context.Context) error {
+// 平时一直续同一个会话。没有会话、人格或工具变了、聊得太长、接不上，就新开一个，带上最近的原文。
+func (c *Chat) prepare(ctx context.Context, resume bool) error {
+	tools, err := capabilities.Discover(c.Tools, c.Group == 0)
+	if err != nil {
+		return err
+	}
+	c.MCP.Publish(ctx, tools)
 	persona, err := Persona(c.Home, c.Group == 0)
 	if err != nil {
 		return err
 	}
+	// AGY 不让群聊的模型看工具参数，写进系统提示才不用猜。
+	persona = append(persona, "\n# 你的工具\n\n参数照这里写：\n"...)
+	for _, t := range tools {
+		input, err := json.Marshal(t.Input)
+		if err != nil {
+			return err
+		}
+		persona = fmt.Appendf(persona, "- %s：%s%s\n", t.Name, t.Description, input)
+	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(persona))
 	if c.state.ID != "" && c.state.Hash == hash && c.state.Input <= 60000 {
-		return nil
+		if !resume {
+			return nil
+		}
+		if err := c.ACP.Resume(ctx, c.state.ID, c.Dir, c.Model, c.MCP.URL); err == nil {
+			return nil
+		} else {
+			log.Printf("聊天 %d 接不上原来的会话: %v", c.Group, err)
+		}
 	}
-	id, err := c.ACP.New(ctx, c.Dir, c.Model, persona)
+	id, err := c.ACP.New(ctx, c.Dir, c.Model, c.MCP.URL, persona)
 	if err != nil {
 		return err
 	}

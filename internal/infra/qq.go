@@ -3,6 +3,7 @@ package infra
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -32,7 +33,7 @@ type Message struct {
 
 type Segment struct {
 	Type string
-	Data struct{ Text, QQ, ID, URL, Summary string }
+	Data struct{ Text, QQ, ID, URL, Summary, Data string }
 }
 
 // 群聊等模型时，读桥的 goroutine 还要给别的聊天分发消息和发送回执。
@@ -126,12 +127,15 @@ func (q *QQ) action(ctx context.Context, name string, params object) (Message, e
 	return e.Data, nil
 }
 
-func (q *QQ) Send(ctx context.Context, group, owner int64, text string) error {
+func (q *QQ) Send(ctx context.Context, group, owner int64, text, kind string, data []byte) error {
 	if q == nil {
 		_, err := fmt.Println(text)
 		return err
 	}
 	params := object{"message": text, "auto_escape": true}
+	if kind != "" {
+		params["message"] = []object{{"type": kind, "data": object{"file": "base64://" + base64.StdEncoding.EncodeToString(data)}}}
+	}
 	method := "send_private_msg"
 	if group == 0 {
 		params["user_id"] = owner
@@ -154,7 +158,7 @@ type Content struct {
 }
 
 var labels = map[string]string{
-	"face": "[表情]", "record": "[语音]", "video": "[视频]", "file": "[文件]", "json": "[卡片]", "forward": "[聊天记录]",
+	"face": "[表情]", "record": "[语音]", "video": "[视频]", "file": "[文件]", "forward": "[聊天记录]",
 }
 
 func (m Message) content() (c Content, reply string) {
@@ -169,6 +173,16 @@ func (m Message) content() (c Content, reply string) {
 				c.Text += "@你 "
 			} else {
 				c.Text += "@" + s.Data.QQ + " "
+			}
+		case "json":
+			c.Text += "[卡片]"
+			var card struct {
+				Meta map[string]struct{ Title, Desc, QQDocURL, JumpURL string }
+			}
+			if json.Unmarshal([]byte(s.Data.Data), &card) == nil && len(card.Meta) == 1 {
+				for _, v := range card.Meta {
+					c.Text += fmt.Sprintf(" %s %s %s", v.Title, v.Desc, cmp.Or(v.QQDocURL, v.JumpURL))
+				}
 			}
 		case "reply":
 			reply = s.Data.ID

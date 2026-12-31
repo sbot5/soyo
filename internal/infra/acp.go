@@ -68,7 +68,8 @@ type packet struct {
 			SessionUpdate string
 			Content       json.RawMessage
 		}
-		Options []struct{ Kind, OptionID string }
+		ToolCall struct{ Name string }
+		Options  []struct{ Kind, OptionID string }
 	}
 }
 
@@ -163,7 +164,7 @@ func (a *ACP) read(d *json.Decoder) error {
 			}
 		case "session/request_permission":
 			kind := "reject_once"
-			if active && a.owner {
+			if active && (a.owner || p.Params.ToolCall.Name == "call_mcp_tool") {
 				kind = "allow_once"
 			}
 			outcome := object{"outcome": "cancelled"}
@@ -193,22 +194,26 @@ func (a *ACP) request(ctx context.Context, method string, params object) (packet
 	return p, nil
 }
 
-func (a *ACP) New(ctx context.Context, dir, model string, persona []byte) (string, error) {
+func servers(url string) []object {
+	return []object{{"type": "http", "name": "soyo", "url": url, "headers": []string{}}}
+}
+
+func (a *ACP) New(ctx context.Context, dir, model, url string, persona []byte) (string, error) {
 	// AGY 新开会话时重读人格文件，所以改人格不用重启，但写文件和开会话不能被别的聊天插进来。
 	a.opening.Lock()
 	defer a.opening.Unlock()
 	if err := a.profile(persona); err != nil {
 		return "", err
 	}
-	p, err := a.request(ctx, "session/new", object{"cwd": dir, "mcpServers": []string{}})
+	p, err := a.request(ctx, "session/new", object{"cwd": dir, "mcpServers": servers(url)})
 	if err != nil {
 		return "", err
 	}
 	return p.Result.SessionID, a.model(ctx, p.Result.SessionID, model)
 }
 
-func (a *ACP) Resume(ctx context.Context, id, dir, model string) error {
-	if _, err := a.request(ctx, "session/resume", object{"sessionId": id, "cwd": dir, "mcpServers": []string{}}); err != nil {
+func (a *ACP) Resume(ctx context.Context, id, dir, model, url string) error {
+	if _, err := a.request(ctx, "session/resume", object{"sessionId": id, "cwd": dir, "mcpServers": servers(url)}); err != nil {
 		return err
 	}
 	return a.model(ctx, id, model)
