@@ -24,12 +24,12 @@ type Call struct {
 // HTTP 只读这一轮公布的清单，调用交回聊天处理。
 type Menu struct {
 	Tools []Tool
-	Calls chan Call
 	Done  <-chan struct{}
 }
 
 type MCP struct {
-	URL string
+	URL   string
+	Calls chan Call
 	atomic.Pointer[Menu]
 }
 
@@ -42,7 +42,7 @@ func Listen(groups []int64) (map[int64]*MCP, error) {
 	chats := map[int64]*MCP{}
 	for _, id := range groups {
 		path := fmt.Sprintf("/%s/%d", rand.Text(), id)
-		chats[id] = &MCP{URL: "http://" + l.Addr().String() + path}
+		chats[id] = &MCP{URL: "http://" + l.Addr().String() + path, Calls: make(chan Call)}
 		mux.Handle("POST "+path, chats[id])
 	}
 	go func() { log.Fatal(http.Serve(l, mux)) }()
@@ -50,7 +50,7 @@ func Listen(groups []int64) (map[int64]*MCP, error) {
 }
 
 func (m *MCP) Publish(ctx context.Context, tools []Tool) {
-	m.Store(&Menu{tools, make(chan Call), ctx.Done()})
+	m.Store(&Menu{tools, ctx.Done()})
 }
 
 func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +85,7 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		call := req.Params.Call
 		call.Reply = make(chan []infra.Block, 1)
 		select {
-		case menu.Calls <- call:
+		case m.Calls <- call:
 		case <-menu.Done:
 			return
 		case <-r.Context().Done():

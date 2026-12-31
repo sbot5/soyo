@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -68,6 +69,12 @@ func (in *Inbox) Push(m Message) {
 	if len(in.queue) == 1 {
 		in.Ready <- struct{}{}
 	}
+}
+
+func (in *Inbox) Has(user int64) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return slices.ContainsFunc(in.queue, func(m Message) bool { return m.User == user })
 }
 
 func (in *Inbox) Take() []Message {

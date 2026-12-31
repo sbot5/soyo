@@ -74,8 +74,15 @@ type packet struct {
 }
 
 type reply struct {
-	strings.Builder
-	step func(string)
+	text        strings.Builder
+	doing, said func(string)
+}
+
+func (r *reply) flush() {
+	if text := strings.TrimSpace(r.text.String()); text != "" {
+		r.said(text)
+	}
+	r.text.Reset()
 }
 
 type ACP struct {
@@ -160,14 +167,22 @@ func (a *ACP) read(d *json.Decoder) error {
 			}
 			a.answer(id, p)
 		case "session/update":
-			if active && p.Params.Update.SessionUpdate == "agent_message_chunk" {
+			if !active {
+				break
+			}
+			r, u := b.(*reply), p.Params.Update
+			switch u.SessionUpdate {
+			case "agent_message_chunk":
 				var chunk Block
-				if err := json.Unmarshal(p.Params.Update.Content, &chunk); err != nil {
+				if err := json.Unmarshal(u.Content, &chunk); err != nil {
 					return err
 				}
-				b.(*reply).WriteString(chunk.Text)
-			} else if active && p.Params.Update.SessionUpdate == "tool_call" && b.(*reply).step != nil {
-				b.(*reply).step(p.Params.Update.Title)
+				r.text.WriteString(chunk.Text)
+			case "tool_call":
+				r.doing(u.Title)
+			case "usage_update":
+				// AGY 每想完一步报一次用量，这时她那句话刚好说完整。
+				r.flush()
 			}
 		case "session/request_permission":
 			kind := "reject_once"
@@ -234,10 +249,10 @@ func (a *ACP) model(ctx context.Context, id, model string) error {
 	return err
 }
 
-// Prompt 返回她说的话，和这一轮喂进去多少 token。
-func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, step func(string)) (string, int, error) {
-	b := reply{step: step}
-	a.replies.Store(id, &b)
+// Prompt 返回这一轮喂进去多少 token。每动一次手叫一声 doing，每说完一句叫一声 said。
+func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said func(string)) (int, error) {
+	r := &reply{doing: doing, said: said}
+	a.replies.Store(id, r)
 	defer a.replies.Delete(id)
 	stop := context.AfterFunc(ctx, func() {
 		if err := a.write(object{"method": "session/cancel", "params": object{"sessionId": id}}); err != nil {
@@ -251,12 +266,13 @@ func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, step func(s
 	defer finish()
 	p, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
 	if ctx.Err() != nil {
-		return "", 0, ctx.Err()
+		return 0, ctx.Err()
 	}
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
+	r.flush()
 	// AGY 把命中缓存的部分单独报，加起来才是会话真正的长度。
 	u := p.Result.Usage
-	return strings.TrimSpace(b.String()), u.InputTokens + u.CachedReadTokens, nil
+	return u.InputTokens + u.CachedReadTokens, nil
 }

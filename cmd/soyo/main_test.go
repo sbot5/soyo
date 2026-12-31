@@ -28,7 +28,7 @@ func TestMain(m *testing.M) {
 	case "agy":
 		model()
 	case "soyo":
-		mind.Pause, mind.MaxWait, mind.Quiet = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond
+		mind.Pause, mind.MaxWait, mind.Quiet, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond
 		if _, err := os.Stat("night"); err == nil {
 			at := time.Now().Add(500 * time.Millisecond)
 			mind.NextDream = func() time.Duration {
@@ -75,7 +75,7 @@ func mcp(url, method string, params fields) string {
 
 func model() {
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
-	var release func()
+	var release, wake func()
 	pending := map[string]int{}
 	urls, menus := map[string]string{}, map[string]string{}
 	agent := os.Args[len(os.Args)-1]
@@ -141,6 +141,14 @@ func model() {
 			}
 			text = strings.TrimSpace(text)
 			answer := id + " " + text
+			update := func(body fields) {
+				out.Encode(fields{"method": "session/update", "params": fields{"sessionId": id, "update": body}})
+			}
+			say := func(text string) {
+				update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": text}})
+				update(fields{"sessionUpdate": "usage_update"})
+			}
+			act := func() { update(fields{"sessionUpdate": "tool_call", "title": "统计中"}) }
 			call := func(name string, args fields) string {
 				return mcp(urls[id], "tools/call", fields{"name": name, "arguments": args})
 			}
@@ -151,17 +159,39 @@ func model() {
 					if pending[id] != -1 {
 						panic("补话没打断原任务")
 					}
+					say("先看看")
+					act()
 					answer = "排序完成"
 				} else {
 					pending[id] = req.ID
-					out.Encode(fields{"method": "session/update", "params": fields{"sessionId": id, "update": fields{"sessionUpdate": "tool_call", "title": "统计中"}}})
+					act()
 					continue
 				}
 			case menus[id] == "remember,recall":
 				if strings.Contains(text, "蓝莓糖") {
+					say("翻翻看")
+					act()
 					call("remember", fields{"title": "夜里", "summary": "蓝莓糖"})
 				}
 				answer = "不发出去"
+			case strings.HasSuffix(text, "查一下"):
+				say("我看看")
+				act()
+				answer = "查到了"
+			case strings.HasSuffix(text, "慢活"):
+				say("在做了")
+				wake = func() {
+					call("paint", fields{"color": "red"})
+					say("画好了")
+					out.Encode(fields{"id": req.ID, "result": fields{}})
+				}
+				continue
+			case strings.HasSuffix(text, "做完吧"):
+				say(answer)
+				out.Encode(fields{"id": req.ID, "result": fields{}})
+				time.Sleep(100 * time.Millisecond)
+				wake()
+				continue
 			case strings.HasSuffix(text, "开工"):
 				answer = call("work", fields{"task": "统计"})
 			case strings.HasSuffix(text, "进度"):
@@ -240,8 +270,7 @@ func model() {
 				answer += "[[split]]第二条"
 			}
 			finish := func() {
-				update := fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": answer}}
-				out.Encode(fields{"method": "session/update", "params": fields{"sessionId": id, "update": update}})
+				say(answer)
 				out.Encode(fields{"id": req.ID, "result": fields{"usage": fields{"inputTokens": 100, "cachedReadTokens": cached}}})
 			}
 			if strings.HasSuffix(text, "暂停") {
@@ -473,7 +502,7 @@ echo 红色
 		t.Fatal(pic)
 	}
 
-	send(2, 1, "小禾记一笔")
+	send(2, 1, "记一笔")
 	read(2, "记住了")
 	send(2, 6, "回溯青石")
 	send(3, 6, "回溯海蓝")
@@ -523,6 +552,8 @@ echo 红色
 	}
 	read(0, "后")
 	ask := func(q, want string) { t.Helper(); send(0, 1, q); read(0, want) }
+	ask("查一下", "我看看")
+	read(0, "查到了")
 	ask("开工", "1 号活")
 	ask("喜欢什么颜色", "喜欢什么颜色")
 	ask("进度", "统计中")
@@ -531,6 +562,11 @@ echo 红色
 	ask("开工", "2 号活")
 	ask("叫停", "停了")
 	ask("进度", "已停")
+	ask("慢活", "在做了")
+	ask("在吗", "后台：3 号活：「慢活」还没做完")
+	ask("做完吧", "做完吧")
+	receive(0, "base64://cmVk")
+	read(0, "后台：3 号活：画好了")
 	stop()
 	check(os.WriteFile("night", nil, 0600))
 	start()

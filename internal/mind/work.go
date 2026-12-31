@@ -3,6 +3,7 @@ package mind
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -16,14 +17,31 @@ import (
 	"github.com/sbot5/soyo/internal/memory"
 )
 
+// 一次 prompt。聊天的一轮和后台的活都是它。
+type run struct {
+	since  time.Time
+	cancel context.CancelFunc
+	step   atomic.Value  // 在做什么
+	said   chan string   // 每想完一步说的话
+	done   chan struct{} // 关上以后，下面三个才能读
+	took   time.Duration
+	tokens int
+	err    error
+}
+
+func (r *run) over() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
 type job struct {
 	session, first string
 	todo           string // 还没交给模型的要求
-	since          time.Time
-	elapsed        time.Duration
-	step           atomic.Value
-	cancel         context.CancelFunc
-	done           chan struct{}
+	*run
 }
 
 func (c *Chat) private(call capabilities.Call) (string, error) {
@@ -55,10 +73,8 @@ func (c *Chat) private(call capabilities.Call) (string, error) {
 			var b strings.Builder
 			for i, j := range c.jobs {
 				elapsed := time.Since(j.since)
-				select {
-				case <-j.done:
-					elapsed = j.elapsed
-				default:
+				if j.over() {
+					elapsed = j.took
 				}
 				fmt.Fprintf(&b, "%d. %s（%s）%s\n", i+1, j.first, elapsed.Round(time.Second), j.step.Load())
 			}
@@ -80,7 +96,7 @@ func (c *Chat) private(call capabilities.Call) (string, error) {
 		a.ID = len(c.jobs)
 	}
 	j := c.jobs[a.ID-1]
-	if j.cancel != nil {
+	if j.run != nil {
 		j.cancel()
 		<-j.done
 	}
@@ -88,46 +104,67 @@ func (c *Chat) private(call capabilities.Call) (string, error) {
 		return "停了", nil
 	}
 	j.todo += a.Task + "\n"
-	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-	j.cancel, j.done, j.since = cancel, make(chan struct{}), time.Now()
-	j.step.Store("开始")
-	go func() {
-		defer close(j.done)
-		defer cancel()
-		answer, err := c.work(ctx, j)
-		j.elapsed = time.Since(j.since)
-		if ctx.Err() == context.Canceled {
-			j.step.Store("已停")
-			return
-		}
-		if err != nil {
-			j.step.Store("失败")
-			answer = "失败：" + err.Error()
-		} else {
-			j.step.Store("完成")
-		}
-		c.in.Text(-1, "后台", capabilities.Clip(fmt.Sprintf("%d 号活：%s", a.ID, answer)))
-	}()
+	c.begin(j, time.Hour, []infra.Block{{Type: "text", Text: j.todo}})
+	go c.report(a.ID, j.run)
 	return fmt.Sprintf("%d 号活", a.ID), nil
 }
 
-func (c *Chat) work(ctx context.Context, j *job) (string, error) {
+// begin 让模型在 j 的会话里开工，不等它做完。
+func (c *Chat) begin(j *job, limit time.Duration, blocks []infra.Block) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	r := &run{since: time.Now(), cancel: cancel, said: make(chan string, 100), done: make(chan struct{})}
+	r.step.Store("开始")
+	j.run = r
+	go func() {
+		defer close(r.done)
+		defer cancel()
+		r.err = c.work(ctx, j, blocks)
+		r.took = time.Since(r.since)
+		switch {
+		case r.err == nil:
+			r.step.Store("完成")
+		case errors.Is(r.err, context.Canceled):
+			r.step.Store("已停")
+		default:
+			r.step.Store("失败")
+		}
+	}()
+}
+
+func (c *Chat) work(ctx context.Context, j *job, blocks []infra.Block) (err error) {
 	if j.session == "" {
 		persona, err := os.ReadFile(filepath.Join(c.Home, "mind/work.md"))
 		if err != nil {
-			return "", err
+			return err
 		}
-		j.session, err = c.ACP.New(ctx, c.Dir, c.Heavy, "", persona)
-		if err != nil {
-			return "", err
+		if j.session, err = c.ACP.New(ctx, c.Dir, c.Heavy, "", persona); err != nil {
+			return err
 		}
 	}
-	task := j.todo
 	j.todo = ""
-	reply, _, err := c.ACP.Prompt(ctx, j.session, []infra.Block{{Type: "text", Text: task}}, func(s string) {
-		s, _, _ = strings.Cut(s, "\n")
-		log.Printf("后台在做：%s", s)
-		j.step.Store(s)
-	})
-	return reply, err
+	j.tokens, err = c.ACP.Prompt(ctx, j.session, blocks, func(title string) {
+		title, _, _ = strings.Cut(title, "\n")
+		log.Printf("聊天 %d 在做：%s", c.Group, title)
+		j.step.Store(title)
+	}, func(text string) { j.said <- text })
+	return err
+}
+
+// report 等后台的活做完，把最后那句话交给她，由她转告。
+func (c *Chat) report(id int, r *run) {
+	answer := "做完了"
+	for done := false; !done; {
+		select {
+		case answer = <-r.said:
+		case <-r.done:
+			done = len(r.said) == 0
+		}
+	}
+	if errors.Is(r.err, context.Canceled) {
+		return
+	}
+	if r.err != nil {
+		answer = "失败：" + r.err.Error()
+	}
+	c.in.Text(-1, "后台", capabilities.Clip(fmt.Sprintf("%d 号活：%s", id, strings.ReplaceAll(answer, "[[split]]", "\n"))))
 }

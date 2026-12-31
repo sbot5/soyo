@@ -46,6 +46,6 @@ func (c Chat) dream() error {
 		return err
 	}
 	text, _ := c.unread()
-	_, _, err = c.prompt(ctx, []infra.Block{{Type: "text", Text: index + text}}, false)
+	_, _, err = c.prompt(ctx, []infra.Block{{Type: "text", Text: index + text}}, false, func(context.Context, string) error { return nil })
 	return err
 }

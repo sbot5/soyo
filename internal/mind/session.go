@@ -90,7 +90,11 @@ func (c *Chat) prepare(ctx context.Context, resume bool) error {
 	if err != nil {
 		return err
 	}
-	c.MCP.Publish(ctx, tools)
+	alive := ctx
+	if c.Group == 0 {
+		alive = context.Background() // 转到后台的活，过了这一轮还要用工具
+	}
+	c.MCP.Publish(alive, tools)
 	persona, err := Persona(c.Home, c.Group == 0)
 	if err != nil {
 		return err

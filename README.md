@@ -7,7 +7,7 @@ Being rewritten. You can now chat with her in the terminal, in QQ direct message
 - She remembers things, sends stickers and sees the images people post.
 - She looks up memes, watches bilibili and Douyin, reads web pages, and can say a line in her own voice.
 - When a busy group has just gone quiet, she sometimes chimes in on her own.
-- Big jobs from the owner's direct messages run in the background, so the chat goes on. That is also how she adds tools to herself.
+- In the owner's direct messages she is always reachable. Big jobs run in the background. If the owner speaks while she is in the middle of something, that work moves to the background too, and she answers first. That is also how she adds tools to herself.
 - At four every morning she goes through the day's chats and writes down what will be useful later.
 
 [VISION.md](VISION.md) describes what she should become and how the code is split. Rules for coding agents are in [CLAUDE.md](CLAUDE.md).

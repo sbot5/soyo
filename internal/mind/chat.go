@@ -41,7 +41,8 @@ type Chat struct {
 	jobs     []*job
 	stickers map[string]string
 	image    infra.Block // 她最近看到的一张图，存表情用
-	quiet    int
+	quiet    int         // 上次开口以后，攒了几条没叫她的话
+	spoke    bool        // 这一轮发过东西没有，语音和图也算
 	history  []memory.Line
 	state    Session
 	partner  int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
@@ -57,6 +58,10 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 	var chime <-chan time.Time
 	var next time.Time
 	night := time.After(NextDream())
+	var calls chan capabilities.Call
+	if c.Group == 0 {
+		calls = c.MCP.Calls // 转到后台的那一轮还会用工具
+	}
 	for {
 		var batch []infra.Message
 		select {
@@ -73,6 +78,9 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 			}
 			night = time.After(NextDream())
 			continue
+		case call := <-calls:
+			c.serve(context.Background(), call, true)
+			continue
 		}
 		chime = nil
 		if err := c.turn(batch); err != nil {
@@ -87,10 +95,15 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 // 叫到她以后停两秒再想，免得别人一句话分几条发，她每条都回。聊热了安静四十五秒才插话。
 var Pause, MaxWait, Quiet = 2 * time.Second, 6 * time.Second, 45 * time.Second
 
+// 私聊里她忙了这么久，对方又说话了，手上的活就带着会话转到后台，这边换个会话回他。
+var Busy = 15 * time.Second
+
+var errAway = errors.New("转到后台了")
+
 func (c *Chat) turn(batch []infra.Message) error {
 	limit := 3 * time.Minute
 	if c.Group == 0 {
-		limit = 10 * time.Minute
+		limit = time.Hour
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
@@ -164,17 +177,21 @@ collect:
 		blocks = append(blocks, infra.Block{Type: "text", Text: p.who + "那句里的图："}, b)
 	}
 	blocks = append(blocks, infra.Block{Type: "text", Text: index + text})
-	reply, tokens, err := c.prompt(ctx, blocks, owner)
+	c.spoke = false
+	heard, tokens, err := c.prompt(ctx, blocks, owner, c.say)
+	if err == errAway {
+		c.state = Session{}
+		n := len(c.jobs)
+		text := fmt.Sprintf("%d 号活：「%s」还没做完，接着做，做完来报", n, c.jobs[n-1].first)
+		return errors.Join(c.record(memory.Line{User: -1, Name: "后台", Text: text, Called: true}), c.Sessions.Save(c.Group, c.state))
+	}
 	if err != nil {
 		return err
 	}
-	if reply == "" {
+	if !heard && !c.spoke {
 		return errors.New("模型什么都没说")
 	}
-	if !strings.Contains(reply, "[[noreply]]") {
-		if err := c.say(ctx, reply); err != nil {
-			return err
-		}
+	if c.spoke {
 		c.partner, c.until = partner, time.Now().Add(time.Minute)
 	}
 	c.state.Read, c.state.Input = time.Now(), tokens
@@ -219,6 +236,9 @@ func (c *Chat) unread() (string, []picture) {
 var sticker = regexp.MustCompile(`\[\[表情[:：]([^\]]+)\]\]`)
 
 func (c *Chat) say(ctx context.Context, reply string) error {
+	if strings.Contains(reply, "[[noreply]]") {
+		return nil
+	}
 	reply = sticker.ReplaceAllString(reply, "[[split]]$0[[split]]")
 	for i, part := range strings.Split(reply, "[[split]]") {
 		if part = strings.TrimSpace(part); part == "" {
@@ -252,6 +272,7 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 }
 
 func (c *Chat) send(ctx context.Context, text, kind string, data []byte) error {
+	c.spoke = true
 	l := memory.Line{Name: c.Names[0], Text: text}
 	err := c.QQ.Send(ctx, c.Group, c.Owner, text, kind, data)
 	if err != nil {
@@ -284,33 +305,52 @@ func (c *Chat) fail(err error) {
 	}
 }
 
-func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (reply string, tokens int, err error) {
-	done := make(chan struct{})
-	go func() {
-		reply, tokens, err = c.ACP.Prompt(ctx, c.state.ID, blocks, nil)
-		close(done)
-	}()
-	menu := c.MCP.Load()
+// prompt 跑一轮：她说一句就发一句，要用工具就当场给，直到她说完。
+func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say func(context.Context, string) error) (heard bool, tokens int, err error) {
+	first, _, _ := strings.Cut(c.history[len(c.history)-1].Text, "\n")
+	j := &job{session: c.state.ID, first: first}
+	deadline, _ := ctx.Deadline()
+	c.begin(j, time.Until(deadline), blocks)
+	var busy <-chan time.Time
+	if c.Group == 0 && owner {
+		busy = time.After(Busy)
+	}
 	for {
 		select {
-		case <-done:
-			return
-		case call := <-menu.Calls:
-			start := time.Now()
-			var content []infra.Block
-			var e error
-			if c.Group == 0 && owner && (call.Name == "keep" || call.Name == "work" || call.Name == "jobs") {
-				var text string
-				text, e = c.private(call)
-				content = []infra.Block{{Type: "text", Text: text}}
-			} else {
-				content, e = call.Run(ctx, menu.Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, kind, data) })
+		case text := <-j.said:
+			heard = true
+			err = errors.Join(err, say(ctx, text))
+		case call := <-c.MCP.Calls:
+			c.serve(ctx, call, owner)
+		case <-j.done:
+			if len(j.said) == 0 {
+				return heard, j.tokens, errors.Join(j.err, err)
 			}
-			log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), e)
-			if e != nil {
-				content = []infra.Block{{Type: "text", Text: e.Error()}}
+		case <-busy:
+			if !j.over() && c.in.Has(c.Owner) {
+				c.jobs = append(c.jobs, j)
+				go c.report(len(c.jobs), j.run)
+				return heard, 0, errAway
 			}
-			call.Reply <- content
+			busy = time.After(Busy / 15)
 		}
 	}
+}
+
+func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
+	start := time.Now()
+	var content []infra.Block
+	var err error
+	if c.Group == 0 && owner && (call.Name == "keep" || call.Name == "work" || call.Name == "jobs") {
+		var text string
+		text, err = c.private(call)
+		content = []infra.Block{{Type: "text", Text: text}}
+	} else {
+		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, func(text, kind string, data []byte) error { return c.send(ctx, text, kind, data) })
+	}
+	log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), err)
+	if err != nil {
+		content = []infra.Block{{Type: "text", Text: err.Error()}}
+	}
+	call.Reply <- content
 }
