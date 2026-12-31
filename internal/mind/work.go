@@ -131,14 +131,12 @@ func (c *Chat) hire(o order) (string, error) {
 	first, _, _ := strings.Cut(o.Task, "\n")
 	j := &job{first: first}
 	j.do = func(ctx context.Context, blocks []infra.Block) error {
-		if j.session == "" {
-			persona, err := os.ReadFile(filepath.Join(c.Home, "mind/work.md"))
-			if err != nil {
-				return err
-			}
-			if err = c.open(ctx, j, c.Worker, infra.Work, "work", string(persona)); err != nil {
-				return err
-			}
+		persona, err := os.ReadFile(filepath.Join(c.Home, "mind/work.md"))
+		if err != nil {
+			return err
+		}
+		if err = c.open(ctx, j, c.Worker, infra.Work, "work", string(persona)); err != nil {
+			return err
 		}
 		return c.speak(ctx, j, blocks)
 	}
@@ -161,7 +159,7 @@ func (c *Chat) assign(j *job, task string) string {
 	j.todo += task + "\n"
 	c.begin(j, time.Hour, []infra.Block{{Type: "text", Text: j.todo}})
 	go c.report(id, j.run)
-	return fmt.Sprintf("%d 号活", id)
+	return fmt.Sprintf("%d 号活开工了，做完会来报，别守着等，也别去查", id)
 }
 
 // begin 让模型在 j 的会话里开工，不等它做完。
@@ -186,12 +184,14 @@ func (c *Chat) begin(j *job, limit time.Duration, blocks []infra.Block) {
 	}()
 }
 
-// open 给 j 新开一个会话，在 Home 下的 dir 里干活。
-func (c *Chat) open(ctx context.Context, j *job, model, role, dir, persona string) (err error) {
-	if j.acp, err = c.Agents.Get(model, role); err != nil {
+// open 给 j 开一个会话，在 Home 下的 dir 里干活。那家的进程断过，就在新起的里面接回来。
+func (c *Chat) open(ctx context.Context, j *job, model, role, dir, persona string) error {
+	acp, err := c.Agents.Get(model, role)
+	if err != nil || acp == j.acp && j.session != "" {
 		return err
 	}
-	j.session, err = j.acp.Open(ctx, "", filepath.Join(c.Home, dir), model, "", []byte(persona))
+	j.acp = acp
+	j.session, err = acp.Open(ctx, j.session, filepath.Join(c.Home, dir), model, "", []byte(persona))
 	return err
 }
 

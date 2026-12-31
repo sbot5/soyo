@@ -80,9 +80,9 @@ func (c *Chat) plan(j *job, o order) func(context.Context, []infra.Block) error 
 			if _, err := c.git(ctx, "pull", "--ff-only"); err != nil {
 				return err
 			}
-			if err := c.open(ctx, j, c.Planner, infra.Plan, "repo", planner); err != nil {
-				return err
-			}
+		}
+		if err := c.open(ctx, j, c.Planner, infra.Plan, "repo", planner); err != nil {
+			return err
 		}
 		if err := c.speak(ctx, j, blocks); err != nil {
 			return err
@@ -128,9 +128,9 @@ func (c *Chat) build(j *job, hold bool) {
 			if _, err = c.git(ctx, "worktree", "add", "--force", "-B", "upgrade", room, "main"); err != nil {
 				return err
 			}
-			if err = c.open(ctx, j, c.Worker, infra.Work, "upgrade", builder); err != nil {
-				return err
-			}
+		}
+		if err = c.open(ctx, j, c.Worker, infra.Work, "upgrade", builder); err != nil {
+			return err
 		}
 		if err = c.speak(ctx, j, blocks); err != nil {
 			return err
