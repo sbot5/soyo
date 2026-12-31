@@ -56,8 +56,17 @@ Tools have no test files. Run it once by hand and look at what comes out.
 | `github` | Search public repositories or read an overview, README, tree or source lines on the default branch. Uses the anonymous GitHub API. |
 | `web` | Read a public page or use `render: true` for a static image of up to three pages. Rendering skips JavaScript and uses the same public-address checks for resources. Install the headless browser with `uv run --with playwright python -m playwright install --only-shell chromium`. |
 | `reverse` | For explicit reverse searches, send the image attached to that message to Baidu via PicImageSearch. Results are possible sources. |
-| `draw` | GPT by default via the local Codex CLI bundled with the ACP install. For an explicit Nano Banana request use `model: nanobanana`. This calls [Nano Banana 3](https://ai.google.dev/gemini-api/docs/image-generation) with `GEMINI_API_KEY` and may incur API charges. |
+| `draw` | GPT by default via the local Codex CLI bundled with the ACP install. For an explicit Nano Banana request use `model: nanobanana`. This uses the signed-in [Antigravity image generator](https://antigravity.google/blog/nano-banana-3/). AGY chooses the image model. |
 | [`cs`](cs/README.md) | Look up CS2 positions, plants and grenade examples in a local noncommercial dataset. Set `SOYO_CS` to the directory containing `raw`. |
 | [`wanmei`](wanmei/README.md) | Public Perfect World profiles and Valve matchmaking stats. Recent platform matches need a local login and a public match list. |
+
+For Nano Banana, sign in to `agy` with a personal Google account and install the image-only profile from the repository root:
+
+```sh
+mkdir -p ~/.gemini/config/agents/soyo-draw
+install -m 600 tools/draw/agent.md ~/.gemini/config/agents/soyo-draw/agent.md
+```
+
+This uses Antigravity quota without a separate Gemini Developer API key. The CLI model selects the agent that requests the image. AGY controls which image model revision runs.
 
 Install `uv` on the Mac for Python script dependencies. Keep credentials out of chat, prompts and Git. External searches and drawing send the query, image or prompt to their respective providers.

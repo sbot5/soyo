@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-from http.client import HTTPSConnection
-import base64
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 from uuid import UUID
+
+
+def environment():
+    return {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "LANG") if k in os.environ}
 
 
 def gpt(prompt, out):
@@ -18,7 +22,7 @@ def gpt(prompt, out):
            "-c", 'web_search="disabled"', "--enable", "image_generation"]
     for flag in disabled.split():
         cmd.extend(["--disable", flag])
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "LANG") if k in os.environ}
+    env = environment()
     env["CODEX_HOME"] = str(home / "codex")
     task = "只调用一次 image_generation 生成一幅图，不做别的事。画面要求为以下 JSON 字符串：\n"
     run = subprocess.run(cmd + ["-"], cwd=out, env=env, input=task + json.dumps(prompt, ensure_ascii=False),
@@ -28,32 +32,31 @@ def gpt(prompt, out):
     events = [json.loads(line) for line in run.stdout.splitlines()]
     thread = next(e["thread_id"] for e in events if e["type"] == "thread.started")
     folder = home / "codex/generated_images" / str(UUID(thread))
-    images = list(folder.glob("*.png"))
-    if len(images) != 1:
-        sys.exit("本次 GPT 没有生成单张 PNG")
-    return images[0].read_bytes()
+    return folder
 
 
 def nano(prompt):
-    key = os.getenv("GEMINI_API_KEY")
-    if not key:
-        sys.exit("本机尚未配置 Nano Banana 3 的 Gemini API 密钥，请勿在聊天里发送密钥")
-    conn = HTTPSConnection("generativelanguage.googleapis.com", timeout=85)
-    try:
-        body = {"model": "gemini-nano-banana-3", "input": [{"type": "text", "text": prompt}], "store": False}
-        conn.request("POST", "/v1beta/interactions", json.dumps(body).encode(), {
-            "Content-Type": "application/json", "x-goog-api-key": key, "Api-Revision": "2026-05-20"})
-        response = conn.getresponse()
-        if response.status != 200:
-            sys.exit(f"Nano Banana 3 画图失败，HTTP {response.status}")
-        for step in json.load(response)["steps"]:
-            if step["type"] == "model_output":
-                for item in step["content"]:
-                    if item["type"] == "image":
-                        return base64.b64decode(item["data"], validate=True)
-        sys.exit("Nano Banana 3 未返回图片")
-    finally:
-        conn.close()
+    task = "Generate one image with generate_image. The subject is the following JSON string: "
+    deny = ["command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)", "mcp(*)",
+            "read_url(*)", "execute_url(*)"]
+    cmd = ["agy", "--settings", json.dumps({"permissions": {"deny": deny}}),
+           "--agent", "soyo-draw", "--model", "gemini-4-hydrogen-low", "--sandbox",
+           "--disable-slash-commands", "--output-format", "stream-json",
+           "--print", task + json.dumps(prompt, ensure_ascii=False)]
+    env = environment()
+    # 远程登录时，AGY 依据 SSH_CONNECTION 选择已有登录态。
+    if "SSH_CONNECTION" in os.environ:
+        env["SSH_CONNECTION"] = os.environ["SSH_CONNECTION"]
+    with tempfile.TemporaryDirectory() as room:
+        run = subprocess.run(cmd, cwd=room, env=env, stdin=subprocess.DEVNULL,
+                             text=True, capture_output=True)
+    if run.returncode:
+        sys.exit("AGY 画图失败，请检查本机登录、soyo-draw 档案和订阅额度")
+    events = [json.loads(line) for line in run.stdout.splitlines()]
+    result = next(e["result"] for e in events if e["event"] == "result")
+    if result["status"] != "SUCCESS":
+        sys.exit("AGY 没有完成画图")
+    return Path.home() / ".gemini/antigravity-cli/brain" / str(UUID(result["conversation_id"]))
 
 
 args = json.load(sys.stdin)
@@ -62,6 +65,10 @@ model = args.get("model", "gpt")
 if not 1 <= len(prompt) <= 3000 or model not in ("gpt", "nanobanana"):
     sys.exit("请给出画面要求，模型可用 gpt 或 nanobanana")
 out = Path(os.environ["SOYO_OUT"])
-image = gpt(prompt, out) if model == "gpt" else nano(prompt)
-(out / "draw.png").write_bytes(image)
-print("GPT 画图" if model == "gpt" else "Nano Banana 3 画图")
+folder = gpt(prompt, out) if model == "gpt" else nano(prompt)
+images = [f for f in folder.iterdir() if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+          and not f.is_symlink() and f.is_file()]
+if len(images) != 1:
+    sys.exit("本次没有得到唯一一张图片")
+shutil.copyfile(images[0], out / ("draw" + images[0].suffix.lower()))
+print("GPT 画图" if model == "gpt" else "Nano Banana 画图（AGY）")

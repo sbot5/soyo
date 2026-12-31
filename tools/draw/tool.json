@@ -16,7 +16,7 @@
           "gpt",
           "nanobanana"
         ],
-        "description": "默认 gpt，nanobanana 对应 Nano Banana 3"
+        "description": "默认 gpt，nanobanana 调用 Google Antigravity 内置画图"
       }
     },
     "required": [
