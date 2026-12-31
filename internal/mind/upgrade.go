@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sbot5/soyo/internal/infra"
@@ -62,13 +63,10 @@ func (c *Chat) upgrade(o order) (string, error) {
 		j.do = c.plan(j, o)
 		return c.assign(j, o.Task), nil
 	}
-	j, err := c.halt(o.ID)
-	if err != nil {
-		return "", err
+	if o.ID < 1 || o.ID > len(c.jobs) || !c.jobs[o.ID-1].over() || c.jobs[o.ID-1].plan == "" {
+		return "", fmt.Errorf("%d 号活没有等着点头的方案。还在写就等它来报，要接着改就用 work 补话", o.ID)
 	}
-	if j.plan == "" {
-		return "", fmt.Errorf("%d 号活没有等着点头的方案。要接着改就用 work 补话", o.ID)
-	}
+	j := c.jobs[o.ID-1]
 	ask := j.plan + o.Task
 	c.build(j, o.Hold)
 	return c.assign(j, ask), nil
@@ -98,12 +96,19 @@ func (c *Chat) plan(j *job, o order) func(context.Context, []infra.Block) error 
 	}
 }
 
+// 工作区只有一份，一次只改一处。
+var building sync.Mutex
+
 // build 让 j 换成动手的：第一次开一份干净的工作区，以后补话接着改，每次改完都重新验收。
 func (c *Chat) build(j *job, hold bool) {
 	j.session, j.plan = "", ""
 	r := release{Group: c.Group, Hold: hold}
 	room := filepath.Join(c.Home, "upgrade")
 	j.do = func(ctx context.Context, blocks []infra.Block) (err error) {
+		if !building.TryLock() {
+			return errors.New("正在改另一处，等那处换上了再来")
+		}
+		defer building.Unlock()
 		if j.session == "" {
 			if old, e := last(c.Home); e == nil && !old.Merged {
 				return errors.New("上次换的新版还没站稳，过十分钟再来")
