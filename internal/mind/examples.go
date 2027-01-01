@@ -194,7 +194,7 @@ func (c *Chat) checkExamples(ctx context.Context, dir string, d *development) (s
 		}
 		var got []attachment
 		call := capabilities.Call{Name: d.Tool, Arguments: x.Input}
-		blocks, err := call.Run(ctx, tools, d.Source == "本人", memory.Notes{Home: c.Home}, c.Env, ref.Bytes(), func(_, kind string, data []byte) error {
+		blocks, err := call.Run(ctx, tools, d.Source == "本人", memory.Notes{Home: c.Home}, c.Env, ref.Bytes(), c.drawTimeout(), func(_, kind string, data []byte) error {
 			got = append(got, attachment{kind, data})
 			return nil
 		})

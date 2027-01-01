@@ -94,8 +94,12 @@ func Clip(text string) string {
 	return string(r[:min(4000, len(r))])
 }
 
-func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.Notes, env map[string]string, image []byte, send func(string, string, []byte) error) ([]infra.Block, error) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.Notes, env map[string]string, image []byte, drawTimeout time.Duration, send func(string, string, []byte) error) ([]infra.Block, error) {
+	limit := 90 * time.Second
+	if c.Name == "draw" {
+		limit = drawTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	i := slices.IndexFunc(tools, func(t Tool) bool { return t.Name == c.Name })
 	if i < 0 {
@@ -164,6 +168,9 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 		log.Printf("%s: %s", t.Name, reason)
 	}
 	if err != nil {
+		if c.Name == "draw" && context.Cause(ctx) == context.DeadlineExceeded {
+			return nil, errors.New("画图超时，已停止，未发送图片。不要自动重试")
+		}
 		if reason != "" {
 			err = errors.New(reason[strings.LastIndex(reason, "\n")+1:])
 		}

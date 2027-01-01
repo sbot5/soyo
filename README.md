@@ -55,6 +55,7 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | `chimeMessages` | Group messages needed before a chime (default 15, minimum 1) |
 | `quietSeconds` | Silence before a chime (default 45 seconds, minimum 1) |
 | `followupSeconds` | Time after a reply when the same person can continue without calling her (default 60 seconds, zero disables it) |
+| `drawTimeoutSeconds` | Seconds per drawing call (default 300, range 1 to 3600). Applies to both image providers |
 | `groupOverrides` | Optional settings by QQ group ID, for example `{"123":{"chime":0}}`. Unset fields follow the global values |
 | `tools` | Absolute paths of one or more tool folders |
 | `env` | Local resources assigned to specific tools by the [core policy](tools/README.md#permissions) |
@@ -75,7 +76,7 @@ The owner can send these in any chat. The program answers them itself, so they w
 | `/claude`, `/codex`, or any other name from `models` | Switches this chat. She keeps her memory and the last 30 messages. Add `all` to switch every chat |
 | `/back` | Goes back to the build that ran before her last upgrade |
 
-### Group reply settings
+### Reply and drawing settings
 
 Only the owner's direct plain text in private can run these commands. They work without a model. Group numbers in commands start at 1 in the order of `groups`. The file stores overrides by group ID.
 
@@ -85,10 +86,11 @@ Only the owner's direct plain text in private can run these commands. They work 
 | `/config chime 180` | Set the global interval to three hours |
 | `/config chimeMessages 30` and `/config quietSeconds 90` | Require 30 messages and 90 seconds of silence |
 | `/config followupSeconds 20` | Shorten follow-ups to 20 seconds |
+| `/config drawTimeoutSeconds 300` | Give new drawing calls five minutes. Use `/config 2 drawTimeoutSeconds 420` for just the second group |
 | `/config 2 chime 0` or `/config 2 chime default` | Disable chimes in the second group or restore inheritance |
 | `/reload` | Apply manual changes to these settings from `config.json` |
 
-A successful edit replaces the file and updates the running chats, including pending timers. After editing the file by hand, reload before using a write command. Invalid values or changes to startup settings leave the current settings in effect. Connection details, identity, tools and model configuration require a restart. These controls do not change life shares, agreed follow-ups or direct mentions.
+A successful edit replaces the file and updates the running chats, including pending chime timers. A drawing already in progress keeps its limit. A group turn gets one extra drawing allowance at its first draw call. Additional calls do not extend the turn. Private turns still have a one-hour limit. After editing the file by hand, reload before using a write command. Invalid values or changes to startup settings leave the current settings in effect. Connection details, identity, tools and model configuration require a restart. These controls do not change life shares, agreed follow-ups or direct mentions.
 
 ### Gemini accounts
 

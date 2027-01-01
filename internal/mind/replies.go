@@ -18,7 +18,9 @@ import (
 // 只有主人私聊主会话能换整份配置，其他聊天只读。关闭旧通知会让正在等待的群重算插话时间。
 type pace map[string]int
 
-var replyDefaults = pace{"chime": 0, "chimeMessages": 15, "quietSeconds": 45, "followupSeconds": 60}
+const maxDrawWait = time.Hour
+
+var replyDefaults = pace{"chime": 0, "chimeMessages": 15, "quietSeconds": 45, "followupSeconds": 60, "drawTimeoutSeconds": 300}
 
 type replies struct {
 	source, fixed []byte
@@ -34,15 +36,19 @@ func (r *replies) value(id int64, key string) int {
 	return r.global[key]
 }
 
+func (c *Chat) drawTimeout() time.Duration {
+	return time.Duration(c.replies.Load().value(c.Group, "drawTimeoutSeconds")) * time.Second
+}
+
 func (r *replies) show(id int64) string {
-	return fmt.Sprintf("chime=%d 分钟，chimeMessages=%d 条，quietSeconds=%d 秒，followupSeconds=%d 秒", r.value(id, "chime"), r.value(id, "chimeMessages"), r.value(id, "quietSeconds"), r.value(id, "followupSeconds"))
+	return fmt.Sprintf("chime=%d 分钟，chimeMessages=%d 条，quietSeconds=%d 秒，followupSeconds=%d 秒，drawTimeoutSeconds=%d 秒", r.value(id, "chime"), r.value(id, "chimeMessages"), r.value(id, "quietSeconds"), r.value(id, "followupSeconds"), r.value(id, "drawTimeoutSeconds"))
 }
 
 type rawFields = map[string]json.RawMessage
 
 func replyNumber(key, text string) (int, error) {
 	if _, ok := replyDefaults[key]; !ok {
-		return 0, errors.New("只可设置 chime、chimeMessages、quietSeconds 和 followupSeconds")
+		return 0, errors.New("只可设置 chime、chimeMessages、quietSeconds、followupSeconds 和 drawTimeoutSeconds")
 	}
 	min, max := 0, math.MaxInt64/int(time.Second)
 	if key == "chime" {
@@ -50,6 +56,9 @@ func replyNumber(key, text string) (int, error) {
 	}
 	if key == "chimeMessages" || key == "quietSeconds" {
 		min = 1
+	}
+	if key == "drawTimeoutSeconds" {
+		min, max = 1, int(maxDrawWait/time.Second)
 	}
 	n, err := strconv.Atoi(text)
 	if err != nil || n < min || n > max {
@@ -196,7 +205,7 @@ func (c *Chat) configure(cmd []string) (string, error) {
 		return "未生效，" + err.Error(), nil
 	}
 	if !bytes.Equal(old.fixed, next.fixed) {
-		return "未生效，回复频率以外的配置有改动，需要重启", nil
+		return "未生效，回复和绘图设置以外的配置有改动，需要重启", nil
 	}
 	answer := "已重载"
 	if !reload {

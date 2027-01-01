@@ -73,6 +73,8 @@ type Chat struct {
 	met      time.Time              // 名单什么时候拉的
 	self     int64                  // 她自己的号
 	target   int64                  // 贴表情贴在哪条上
+
+	drawWait func(time.Duration) // 群聊这一轮只加一次绘图时间
 }
 
 func (c *Chat) Run(in *infra.Inbox, history memory.History) {
@@ -198,16 +200,37 @@ func (c *Chat) forget() bool {
 	return c.void
 }
 
-func (c *Chat) turn(batch []infra.Message) error {
+func (c *Chat) turn(batch []infra.Message) (err error) {
 	defer func() { c.calls, c.media, c.void = nil, attachments{}, false }()
 	c.Agents.Busy.Add(1)
 	defer c.Agents.Busy.Add(-1)
-	limit := 3 * time.Minute
+	const normal = 3 * time.Minute
+	limit := normal + maxDrawWait
 	if c.Group == 0 {
 		limit = time.Hour
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
+	if c.Group != 0 {
+		// 模型和工具共用同一个取消信号，首次开画时才按本次时限推迟截止时间。
+		var expire context.CancelCauseFunc
+		ctx, expire = context.WithCancelCause(ctx)
+		defer expire(nil)
+		end := time.Now().Add(normal)
+		timer := time.AfterFunc(normal, func() { expire(context.DeadlineExceeded) })
+		c.drawWait = func(extra time.Duration) {
+			if timer.Stop() {
+				timer.Reset(time.Until(end.Add(extra)))
+			}
+		}
+		defer func() {
+			timer.Stop()
+			if errors.Is(err, context.Canceled) && context.Cause(ctx) == context.DeadlineExceeded {
+				err = context.DeadlineExceeded
+			}
+			c.drawWait = nil
+		}()
+	}
 	if len(batch) > 0 {
 		m := batch[0]
 		switch m.Notice {
@@ -967,12 +990,18 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 	var content []infra.Block
 	var err error
 	var drawer int64
+	var drawTimeout time.Duration
 	if call.Name == "draw" {
+		drawTimeout = c.drawTimeout()
 		drawer = p.request.User
 		input, err = c.drawInput(ctx, p, call.Arguments)
+		if err == nil && c.drawWait != nil {
+			c.drawWait(drawTimeout)
+			c.drawWait = nil
+		}
 	}
 	if err == nil {
-		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, input, func(text, kind string, data []byte) error {
+		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, input, drawTimeout, func(text, kind string, data []byte) error {
 			line := memory.Line{Text: text}
 			if kind == "image" {
 				line.ImageFor = drawer

@@ -36,7 +36,7 @@ She decides whether to use a tool from `description` alone, so say clearly what 
 - Parameters arrive as JSON on standard input.
 - Write the result as text to standard output. Anything past 4,000 characters is cut off.
 - If it cannot be done, exit with a non-zero status and put the reason on the last line of standard error, where she will see it. All of standard error goes to the log.
-- A run is stopped after 90 seconds, along with any child processes it started.
+- A run is stopped after 90 seconds, including its child processes. Drawing uses [`drawTimeoutSeconds`](../README.md#reply-and-drawing-settings), five minutes by default. A group turn that calls `draw` gets that allowance once on top of its usual three minutes.
 
 | Environment variable | Purpose |
 | --- | --- |
