@@ -1,6 +1,6 @@
 {
   "name": "draw",
-  "description": "按对方明确要求画一张图并直接发送。要基于当前消息或引用消息里的图片改图、换人、换画风或垫图时，把 edit 设为 true。默认用 GPT。只有对方明确点名 Nano Banana、nanobanana 或香蕉时才填 nanobanana。只传画面要求，不传聊天记录。",
+  "description": "按对方明确要求画图并直接发送。要基于当前消息或引用消息里的图片改图、换人、换画风或垫图时，把 edit 设为 true。多帧 GIF 默认改成循环动图。默认用 GPT。只有对方明确点名 Nano Banana、nanobanana 或香蕉时才填 nanobanana。只传画面要求，不传聊天记录。",
   "input": {
     "type": "object",
     "properties": {
@@ -14,6 +14,11 @@
         "type": "boolean",
         "default": false,
         "description": "是否使用当前消息或引用消息里的图片作为参考图"
+      },
+      "static": {
+        "type": "boolean",
+        "default": false,
+        "description": "仅当对方明确只要静图时设为 true，改多帧 GIF 时只用第一帧"
       },
       "model": {
         "type": "string",
