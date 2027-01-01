@@ -453,6 +453,7 @@ type Content struct {
 	Name, Text     string
 	Quote          string // 引用的那条，不算他这次说的
 	Images         []string
+	Mentions       []int64
 	At             bool // @ 了她，或者回复她
 	Other          bool // 这条消息里还 @ 了别人
 }
@@ -480,6 +481,9 @@ func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, le
 				name, c.At = "你", true
 			} else {
 				c.Other = true
+				if id > 0 && !slices.Contains(c.Mentions, id) {
+					c.Mentions = append(c.Mentions, id)
+				}
 				if p, ok := people[id]; ok {
 					name = p.Name()
 				}

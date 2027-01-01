@@ -43,6 +43,11 @@ She decides whether to use a tool from `description` alone, so say clearly what 
 | `SOYO_IMAGE` | Temporary input path for the last image attached to the triggering message. Only an explicit draw edit can also use a quoted or recent reference. |
 | `SOYO_OUT` | A temporary folder. Images, `.wav` and `.mp3` files put here are sent straight to the chat |
 | `SOYO_SEE` | A temporary folder. Images put here are shown only to her. Each can be at most 10,000 bytes, but there can be several |
+| `SOYO_DATA` | Absolute path to the tool's persistent directory under `$SOYO_HOME/tool-data/<name>`. Example runs share a temporary directory for one batch. |
+| `SOYO_CHAT_TYPE` | `private` or `group`. Empty outside chat. |
+| `SOYO_GROUP_ID` | Decimal group ID. Empty outside a group. |
+| `SOYO_USER_ID` | Decimal QQ ID of the sender who triggered the turn. Empty for unsolicited replies, background reports and example runs. |
+| `SOYO_MENTION_IDS` | Comma-separated QQ IDs directly mentioned by that sender, in order without duplicates. Excludes the bot, `@all`, quotes and forwards. Empty if none. |
 
 ## Permissions
 
@@ -55,6 +60,7 @@ Each invocation runs in a macOS sandbox. A new tool can read its own directory a
 | `cs` | Read-only samples in `$SOYO_CS/raw`. Local lineup images stay under `cs/assets`. |
 | `voice` | Read the virtual environment, model and `data/chat.wav` and `data/chat.txt` under `SOYO_TTS`. Use the local Python runtime, Metal and IOSurface shared events, offline. |
 | `github`, `meme`, `x` | Outbound web requests. |
+| `haidou` | Web requests to fixed public data sources only. Never accept a user-supplied URL. Read and write its own `SOYO_DATA` directory, with no execute grant or access to the parent. No chat context. |
 | `wanmei` | Web requests and the configured `SOYO_WANMEI_TOKEN` and `SOYO_WANMEI_STEAMID`. |
 | `bili`, `douyin` | Web requests, the parent directory listing, `frames.py`, Homebrew ffmpeg and its CA bundle. |
 | `reverse`, `web`, `xiaoheihe` | Web requests, Homebrew uv and its managed Python. Each tool has a separate writable dependency cache under `~/Library/Caches/soyo/uv/<name>`. Only `web` and `xiaoheihe` can launch the installed Playwright browser and register or look up its Chromium process ports. |
@@ -62,9 +68,20 @@ Each invocation runs in a macOS sandbox. A new tool can read its own directory a
 
 The network grant allows outbound TCP and DNS resolution. It blocks outbound connections to localhost but does not isolate the entire LAN. Check public addresses in tools that fetch user-supplied URLs.
 
-Set the named resource variables under `env` in `config.json`. Keep local paths and secrets out of the tool. Updates to existing networked tools and `voice` require a full review before trial calls. A new tool cannot claim one of those names or the read-only sample grant for `cs`. Changing any grant requires a core change.
+Storage and chat context require separate grants. No tool currently receives the four chat variables. The core derives them from QQ events and refuses calls to context-enabled tools when multiple senders trigger one turn. Never take identity from prompts, arguments or configuration. A tool with both network and chat access must never send QQ identities, group IDs or mentions to external services.
+
+The sandbox isolates tools. All chats using a tool share its directory. Keep group data separate by chat type and group ID. Scope personal data to the verified sender. Bind and unbind accounts only for `SOYO_USER_ID`. Refuse personal reads and writes when it is empty.
+
+Set the named resource variables under `env` in `config.json`. Keep local paths and secrets out of the tool. Tools with network, storage or chat access and `voice` require a full review before trial calls. A new tool cannot claim one of those names or the read-only sample grant for `cs`. Changing any grant requires a core change.
 
 Tools have no test files. Run it once by hand and look at what comes out.
+
+## ARAM Mayhem
+
+`haidou` uses [AramHex](https://github.com/czgreat/aramhex-data) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Credit the source and use it only for noncommercial purposes. The tool reads the normal ruleset for mainland China, checks each file against the published SHA-256 and checks for a new snapshot hourly on demand. Group members share public statistics only. It has no player lookup or account binding.
+
+- Use `{}` for the top ten champions by win rate. Set `hero` to a Chinese name, title or supported nickname for the rank, options by rarity and three-item builds.
+- For up to three choices, pass their names in `augments` alongside `hero`. The chat model reads the screenshot. The tool receives names only. It ranks choices by historical outcomes with that champion, excludes small samples and reports sample sizes. Compare playstyles and team needs. End-of-game holdings alone cannot show what caused a win.
 
 ## Lookups and images
 

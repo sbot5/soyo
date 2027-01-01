@@ -1,0 +1,24 @@
+{
+  "name": "haidou",
+  "description": "国服英雄联盟海克斯大乱斗（海斗）。空参数看英雄胜率前十；hero 填中文英雄名或称号，查强度、各档海克斯和三件套。三选一从消息或截图按原顺序读出原名填 augments，保留标点，结合阵容、已有海克斯和装备说明取舍。注明版本和来源 aramhex-data。只查公开统计，不能查个人战绩。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "hero": {
+        "type": "string",
+        "description": "英雄名，如亚索、石头人、EZ"
+      },
+      "augments": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 3,
+        "description": "该英雄本次备选的海克斯原名"
+      }
+    },
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

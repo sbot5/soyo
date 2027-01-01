@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from http.client import HTTPSConnection, HTTPException
+from pathlib import Path
+
+
+def fetch(path):
+    conn = HTTPSConnection("raw.githubusercontent.com", timeout=10)
+    try:
+        conn.request("GET", "/czgreat/aramhex-data/main/" + path)
+        response = conn.getresponse()
+        if response.status != 200:
+            sys.exit(f"海斗数据源返回 HTTP {response.status}")
+        return response.read()
+    finally:
+        conn.close()
+
+
+def data():
+    folder = Path(os.environ["SOYO_DATA"]) / "cache"
+    folder.mkdir(exist_ok=True)
+    current = folder / "normal.json"
+    # 同时查多个群也只更新一次。所有表须来自同一期，避免切版本时串表。
+    with (folder / "update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cached = json.loads(current.read_bytes()) if current.exists() else None
+        if cached and time.time() - current.stat().st_mtime < 3600:
+            return cached
+        meta = json.loads(fetch("latest.json"))
+        if meta["mode"] != "normal" or not re.fullmatch(r"patches/[0-9]+\.[0-9]+/normal", meta["path"]):
+            sys.exit("数据源未提供海斗常规模式")
+        if cached and cached["meta"]["seq"] == meta["seq"]:
+            current.touch()
+            return cached
+        tables = {"meta": meta}
+        for name in ("heroes", "augments", "hero_augments", "core_builds", "item_metadata"):
+            file = name + ".json"
+            raw = fetch(meta["path"] + "/" + file)
+            if hashlib.sha256(raw).hexdigest() != meta["files"][file]["sha256"]:
+                sys.exit(f"海斗 {file} 校验不一致，未更新")
+            tables[name] = json.loads(raw)
+        tmp = folder / "normal.tmp"
+        tmp.write_text(json.dumps(tables, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(current)
+        return tables
+
+
+aliases = {
+    "ez": "伊泽瑞尔", "石头人": "墨菲特", "龙王": "铸星龙王", "卡牌": "崔斯特",
+    "小法": "维迦", "小鱼人": "菲兹", "剑圣": "无极剑圣", "金克斯": "金克丝",
+    "vn": "薇恩", "盲僧": "李青", "女警": "凯特琳", "男枪": "格雷福斯",
+    "剑姬": "菲奥娜", "寒冰": "艾希", "轮子妈": "希维尔", "蛮王": "泰达米尔",
+}
+tiers = {"prismatic": "棱彩", "gold": "黄金", "silver": "白银"}
+
+
+def key(s):
+    return re.sub(r"[·・\s]", "", s.casefold()).replace("！", "!").replace("，", ",")
+
+
+def guide(tables, hero, choices):
+    meta, heroes = tables["meta"], tables["heroes"]
+    header = (f"国服海克斯大乱斗 · 常规 {meta['patch']} · 截至 {meta['snapshot_at'][:16].replace('T', ' ')} "
+              f"· 有效 {meta['matches']:,} 局\n来源 github.com/czgreat/aramhex-data（CC BY-NC 4.0）")
+    def strength(h):
+        return f"#{h['rank']} {h['name']}（{h['title']}） 胜率 {h['win_rate']:.2%}，{h['games']:,} 场"
+    if not hero:
+        top = sorted(heroes.values(), key=lambda h: h["rank"])[:10]
+        return [header, "英雄胜率前十", *map(strength, top)]
+    target = aliases.get(key(hero), key(hero))
+    ident = next((i for i, h in heroes.items() if target in (key(h["name"]), key(h["title"]))), None)
+    if not ident:
+        sys.exit("没认出这位英雄，请用英雄全名或称号。")
+    stats = tables["hero_augments"][ident]
+    augments = tables["augments"]
+    rows = [header, strength(heroes[ident])]
+    # 海克斯按结束时持有统计，低样本不参与比较，不展示单项胜率。
+    ranked = sorted((i for i in stats if not stats[i]["low_sample"]), key=lambda i: -stats[i]["win_rate"])
+    def option(i):
+        return f"{augments[i]['name']}（{stats[i]['games']:,} 场）"
+    if choices:
+        lookup = {key(v["name"]): i for i, v in augments.items()}
+        ids = [lookup.get(key(x)) for x in choices]
+        picked = [option(i) for i in ranked if i in ids]
+        rows.append("候选参考顺序：" + ("、".join(picked) if picked else "无可靠样本"))
+        for pos, i in enumerate(ids, 1):
+            if not i:
+                rows.append(f"候选 {pos} 未识别，请核对原名")
+            elif i not in ranked:
+                rows.append(f"{augments[i]['name']} 与该英雄的样本不足，不参与排序")
+    else:
+        for tier, title in tiers.items():
+            picks = [i for i in ranked if augments[i]["rarity"] == tier][:3]
+            if picks:
+                rows.append(title + "：" + "、".join(map(option, picks)))
+    rows.append("海克斯按结算时持有统计，结合现有搭配和阵容取舍。")
+    builds = tables["core_builds"].get(ident, [])
+    rows.append("核心三件套（仅统计成型对局）" if builds else "暂无三件套样本")
+    for path in builds:
+        order = " → " if path["ordered"] else " + "
+        names = [tables["item_metadata"][i]["name"] for i in path["items"]]
+        approx = "约" if path.get("estimated_games") else ""
+        rows.append(f"{order.join(names)}（{approx}{path['games']:,} 场）")
+    return rows
+
+
+request = json.load(sys.stdin)
+if not isinstance(request, dict) or request.keys() - {"hero", "augments"}:
+    sys.exit("只查海斗英雄和海克斯，暂不支持个人战绩与绑定。")
+hero, choices = request.get("hero", ""), request.get("augments", [])
+if not isinstance(hero, str) or not isinstance(choices, list) or len(choices) > 3 or not all(
+        isinstance(x, str) and key(x) for x in choices):
+    sys.exit("请提供英雄名和至多三个海克斯名称。")
+if choices and not hero.strip():
+    sys.exit("比较海克斯还需要当前英雄名。")
+try:
+    print("\n".join(guide(data(), hero.strip(), choices)))
+except (OSError, HTTPException, ValueError, KeyError, TypeError) as e:
+    print(e, file=sys.stderr)
+    sys.exit("这次没能读取海斗统计，无法核实。")

@@ -450,7 +450,7 @@ again:
 		}
 		pictures = pictures[n:]
 	}
-	c.media = attachments{request: m}
+	c.media = attachments{request: m, chat: ToolContext(c.Group, c.calls)}
 	for _, p := range pictures {
 		b, err := infra.Image(ctx, p.url)
 		if err != nil {
@@ -930,9 +930,34 @@ func (c *Chat) endpoint() string {
 }
 
 type attachments struct {
+	chat             capabilities.Context
 	request          infra.Content
 	input, ref       []byte
 	original, result memory.Line
+}
+
+// ToolContext 只认本轮触发消息。插话不能借用上一轮的说话人。
+func ToolContext(group int64, calls []infra.Content) capabilities.Context {
+	chat := capabilities.Context{Chat: "private"}
+	if group != 0 {
+		chat.Chat, chat.Group = "group", group
+	}
+	for _, m := range calls {
+		if m.User <= 0 {
+			continue
+		}
+		if chat.User != 0 && chat.User != m.User {
+			chat.User, chat.Mentions, chat.Ambiguous = 0, nil, true
+			break
+		}
+		chat.User = m.User
+		for _, id := range m.Mentions {
+			if !slices.Contains(chat.Mentions, id) {
+				chat.Mentions = append(chat.Mentions, id)
+			}
+		}
+	}
+	return chat
 }
 
 func (c *Chat) drawInput(ctx context.Context, p attachments, raw json.RawMessage) ([]byte, error) {
@@ -985,6 +1010,8 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 			return
 		}
 		p = saved.(attachments)
+	} else if c.in != nil {
+		p.chat = ToolContext(c.Group, c.calls)
 	}
 	input := p.input
 	var content []infra.Block
@@ -1001,7 +1028,7 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 		}
 	}
 	if err == nil {
-		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, input, drawTimeout, func(text, kind string, data []byte) error {
+		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, p.chat, input, drawTimeout, func(text, kind string, data []byte) error {
 			line := memory.Line{Text: text}
 			if kind == "image" {
 				line.ImageFor = drawer

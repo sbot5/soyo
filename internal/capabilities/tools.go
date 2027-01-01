@@ -94,7 +94,16 @@ func Clip(text string) string {
 	return string(r[:min(4000, len(r))])
 }
 
-func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.Notes, env map[string]string, image []byte, drawTimeout time.Duration, send func(string, string, []byte) error) ([]infra.Block, error) {
+type Context struct {
+	Chat      string
+	Group     int64
+	User      int64
+	Mentions  []int64
+	Ambiguous bool
+	DataHome  string // 同一次样例试跑共用一个临时目录
+}
+
+func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.Notes, env map[string]string, chat Context, image []byte, drawTimeout time.Duration, send func(string, string, []byte) error) ([]infra.Block, error) {
 	limit := 90 * time.Second
 	if c.Name == "draw" {
 		limit = drawTimeout
@@ -144,7 +153,7 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 			return nil, err
 		}
 	}
-	cmd, err := t.command(ctx, dir, notes.Home, env, c.Arguments)
+	cmd, err := t.command(ctx, dir, notes.Home, env, chat, c.Arguments)
 	if err != nil {
 		return nil, err
 	}

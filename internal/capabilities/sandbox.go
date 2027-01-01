@@ -1,13 +1,16 @@
 package capabilities
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -47,14 +50,73 @@ func readRegular(path string) ([]byte, error) {
 
 func online(name string) bool {
 	switch name {
-	case "bili", "douyin", "draw", "github", "meme", "reverse", "wanmei", "web", "x", "xiaoheihe":
+	case "bili", "douyin", "draw", "github", "haidou", "meme", "reverse", "wanmei", "web", "x", "xiaoheihe":
 		return true
 	}
 	return false
 }
 
+func persistent(name string) bool { return name == "haidou" }
+
+func chatContext(name string) bool { return false }
+
 // Restricted identifies directories that require a separate permission review.
-func Restricted(name string) bool { return online(name) || name == "voice" }
+func Restricted(name string) bool {
+	return online(name) || persistent(name) || chatContext(name) || name == "voice"
+}
+
+func ensureDir(parent, name string) (string, error) {
+	path := filepath.Join(parent, name)
+	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	dir, err := os.OpenFile(path, os.O_RDONLY|noLinks|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return "", fmt.Errorf("%s 须为真实目录：%w", name, err)
+	}
+	return path, dir.Close()
+}
+
+func toolDataDir(home, name string) (string, error) {
+	if !filepath.IsLocal(name) || name == "." || filepath.Base(name) != name || strings.ContainsAny(name, "/\\") {
+		return "", errors.New("工具名无效")
+	}
+	root, err := filepath.Abs(home)
+	if err != nil {
+		return "", err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	parent, err := ensureDir(root, "tool-data")
+	if err != nil {
+		return "", err
+	}
+	return ensureDir(parent, name)
+}
+
+func (chat Context) Env() ([]string, error) {
+	if chat.Ambiguous {
+		return nil, errors.New("本轮有多位群友同时发言，无法唯一确认操作者身份，请分别单独提问")
+	}
+	id := func(n int64) string {
+		if n <= 0 {
+			return ""
+		}
+		return strconv.FormatInt(n, 10)
+	}
+	var mentions []string
+	for _, n := range chat.Mentions {
+		mentions = append(mentions, id(n))
+	}
+	return []string{
+		"SOYO_CHAT_TYPE=" + chat.Chat,
+		"SOYO_GROUP_ID=" + id(chat.Group),
+		"SOYO_USER_ID=" + id(chat.User),
+		"SOYO_MENTION_IDS=" + strings.Join(mentions, ","),
+	}, nil
+}
 
 const basePolicy = `(version 1)
 (deny default)
@@ -90,7 +152,7 @@ const brewLibs = runtimePolicy + `
 
 const ffmpeg = `(allow file-read* process-exec* (literal "/opt/homebrew/bin/ffmpeg") (regex #"^/opt/homebrew/Cellar/ffmpeg/[^/]+/bin/ffmpeg$"))`
 
-func (t Tool) command(ctx context.Context, tmp, home string, env map[string]string, input json.RawMessage) (*exec.Cmd, error) {
+func (t Tool) command(ctx context.Context, tmp, home string, env map[string]string, chat Context, input json.RawMessage) (*exec.Cmd, error) {
 	dir := filepath.Dir(t.run)
 	name := filepath.Base(dir)
 	entry, err := openRegular(t.run)
@@ -112,6 +174,23 @@ func (t Tool) command(ctx context.Context, tmp, home string, env map[string]stri
 	vars := []string{"LANG=en_US.UTF-8", "TMPDIR=" + tmp, "PYTHONDONTWRITEBYTECODE=1"}
 	if online(name) {
 		policy += networkPolicy
+	}
+	if chatContext(name) {
+		values, err := chat.Env()
+		if err != nil {
+			return nil, err
+		}
+		vars = append(vars, values...)
+	}
+	if persistent(name) {
+		data, err := toolDataDir(cmp.Or(chat.DataHome, home), name)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "-D", "DATA="+data)
+		vars = append(vars, "SOYO_DATA="+data)
+		policy += `(allow file-read* file-write* (subpath (param "DATA")))
+`
 	}
 	switch name {
 	case "cs", "voice":

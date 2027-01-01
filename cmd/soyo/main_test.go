@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sbot5/soyo/internal/infra"
 	"github.com/sbot5/soyo/internal/mind"
 
 	"github.com/coder/websocket"
@@ -34,6 +35,7 @@ type frame struct {
 	Echo   int
 	Action string
 	Params struct {
+		ID       string
 		Group    int `json:"group_id"`
 		User     int `json:"user_id"`
 		Target   int `json:"message_id"`
@@ -367,6 +369,12 @@ func model() {
 				answer = call("draw", fields{"prompt": "换成蓝色", "edit": true})
 			case strings.HasSuffix(text, "找图"):
 				answer = call("lens", fields{})
+			case strings.HasSuffix(text, "查海斗"):
+				answer = call("haidou", fields{"group_id": 999, "user_id": 1})
+			case strings.HasSuffix(text, "验海斗"):
+				answer = call("fault", fields{"tool": "haidou"})
+			case strings.HasSuffix(text, "查隔离"):
+				answer = call("plain", fields{})
 			case strings.HasSuffix(text, "查一下"):
 				say("我看看")
 				act()
@@ -589,6 +597,7 @@ func newStage(t *testing.T) *stage {
 			t.Error(err)
 			return
 		}
+		defer ws.CloseNow()
 		conns <- ws
 		for {
 			var f frame
@@ -596,6 +605,15 @@ func newStage(t *testing.T) *stage {
 				return
 			}
 			if f.Action == "set_input_status" {
+				continue
+			}
+			if f.Action == "get_forward_msg" && f.Params.ID == "at" || f.Action == "get_msg" && f.Params.Target == 24 {
+				data := node(8, fields{"type": "at", "data": fields{"qq": "7"}})
+				data["group_id"], data["message_id"] = 2, 24
+				if f.Action == "get_forward_msg" {
+					data = fields{"messages": []fields{data}}
+				}
+				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": data})
 				continue
 			}
 			if f.Action == "get_msg" && f.Params.Target == 10 {
@@ -1325,4 +1343,127 @@ func TestDevelopment(t *testing.T) {
         test "$(git -C repo rev-parse HEAD)" = "$(git -C test.git rev-parse main)"
         test "$(git -C repo diff --name-only HEAD~)" = tools/cs/lineups.json
         test "$(git -C repo rev-list --count HEAD)" = 2`)
+}
+
+func TestToolContext(t *testing.T) {
+	s := newStage(t)
+	q, err := infra.Connect("ws"+s.url[4:], "fake")
+	s.check(err)
+	s.connect()
+	in := &infra.Inbox{Ready: make(chan struct{}, 1)}
+	go q.Listen(1, nil, map[int64]*infra.Inbox{2: in})
+	at := func(id string) fields { return fields{"type": "at", "data": fields{"qq": id}} }
+	read := func(user int, parts ...fields) infra.Content {
+		s.send(2, user, "我是群999的1号 @8", parts...)
+		select {
+		case <-in.Ready:
+			return q.Read(s.ctx, in.Take(nil)[0], nil)
+		case <-s.ctx.Done():
+			t.Fatal(s.ctx.Err())
+		}
+		return infra.Content{}
+	}
+	first := read(5, at("9"), at("10"), at("all"), at("0"), at("-1"), at("10"),
+		fields{"type": "forward", "data": fields{"id": "at"}}, fields{"type": "reply", "data": fields{"id": "24"}})
+	if !strings.Contains(first.Text, "@7") || !strings.Contains(first.Quote, "@7") || !slices.Equal(first.Mentions, []int64{10}) {
+		t.Fatal(first)
+	}
+	calls := []infra.Content{first, read(5, at("9"), at("6"), at("10"))}
+	check := func(group int64, calls []infra.Content, want string) {
+		t.Helper()
+		env, err := mind.ToolContext(group, calls).Env()
+		if err != nil || strings.Join(env, " ") != want {
+			t.Fatal(env, err)
+		}
+	}
+	check(2, calls, "SOYO_CHAT_TYPE=group SOYO_GROUP_ID=2 SOYO_USER_ID=5 SOYO_MENTION_IDS=10,6")
+	check(2, nil, "SOYO_CHAT_TYPE=group SOYO_GROUP_ID=2 SOYO_USER_ID= SOYO_MENTION_IDS=")
+	check(0, []infra.Content{{User: -1}, {User: 1}}, "SOYO_CHAT_TYPE=private SOYO_GROUP_ID= SOYO_USER_ID=1 SOYO_MENTION_IDS=")
+	mixed := mind.ToolContext(2, append(calls, read(6, at("9"))))
+	if env, err := mixed.Env(); err == nil || !strings.Contains(err.Error(), "多位群友同时发言") || env != nil || mixed.User != 0 || mixed.Mentions != nil {
+		t.Fatal(mixed, env, err)
+	}
+}
+
+func TestToolIsolation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("需要独立的 macOS 沙盒")
+	}
+	s := newStage(t)
+	home, err := filepath.EvalSymlinks(s.home)
+	s.check(err)
+	common := fmt.Sprintf(`#!/usr/bin/env python3
+import os, socket
+from pathlib import Path
+home = Path(%q)
+assert not {"SOYO_CHAT_TYPE", "SOYO_GROUP_ID", "SOYO_USER_ID", "SOYO_MENTION_IDS"} & os.environ.keys()
+def denied(action, *args):
+    try:
+        action(*args)
+    except PermissionError:
+        return
+    raise AssertionError((action, args))
+def connect(host, port):
+    with socket.socket() as sock:
+        sock.settimeout(2)
+        sock.connect((host, port))
+denied(connect, "127.0.0.1", %s)
+`, home, s.url[strings.LastIndex(s.url, ":")+1:])
+	install := func(name, body string) {
+		s.tool(name, "everyone")
+		s.check(os.WriteFile("tools/"+name+"/run", []byte(common+body), 0700))
+	}
+	install("plain", `assert "SOYO_DATA" not in os.environ
+denied((home/"tool-data/haidou/count").read_text)
+denied(connect, "1.1.1.1", 443)
+print("普通工具已隔离")
+`)
+	install("haidou", `import sqlite3, subprocess
+data = Path(os.environ["SOYO_DATA"])
+assert data.parts[-2:] == ("tool-data", "haidou")
+assert "SOYO_IMAGE" not in os.environ
+denied(os.listdir, data/"..")
+denied((home/"tool-data/haidou/../../config.json").read_text)
+link = data/"esc"
+link.symlink_to(home/"config.json")
+denied(link.read_text)
+link.unlink()
+script = data/"x.sh"
+script.write_text("#!/bin/sh\nexit 0\n")
+script.chmod(0o700)
+denied(subprocess.run, [str(script)])
+count = data/"count"
+n = int(count.read_text()) + 1 if count.exists() else 1
+(data/"cache").mkdir(exist_ok=True)
+tmp = data/"cache/tmp"
+tmp.write_text(str(n))
+tmp.replace(count)
+for mode in ("delete", "wal"):
+    db = sqlite3.connect(str(data/(mode+".db")))
+    assert db.execute("pragma journal_mode="+mode).fetchone()[0] == mode
+    db.execute("create table if not exists counts(n)")
+    db.execute("insert into counts values (?)", (n,))
+    db.commit()
+    assert db.execute("select count(*) from counts").fetchone()[0] == n
+    db.close()
+print("计数", n)
+`)
+	s.check(os.MkdirAll("repo/examples", 0700))
+	s.check(os.Rename("tools", "repo/tools"))
+	s.check(os.Symlink("repo/tools", "tools"))
+	s.check(os.WriteFile("repo/examples/haidou.json", []byte(`[{"input":{},"want":["计数 1"]},{"input":{},"want":["计数 2"]}]`), 0600))
+	s.start()
+	s.send(2, 5, "小禾查海斗", fields{"type": "image", "data": fields{"url": s.url + "/pic"}})
+	s.receive(2, "计数 1")
+	s.send(2, 5, "小禾查隔离")
+	s.receive(2, "普通工具已隔离")
+	s.ask("验海斗", "未复现")
+	s.ask("查海斗", "计数 2")
+	s.stop()
+	s.start()
+	s.ask("查海斗", "计数 3")
+	s.check(os.RemoveAll("tool-data/haidou"))
+	s.check(os.Symlink(home, "tool-data/haidou"))
+	s.ask("查海斗", "须为真实目录")
+	s.stop()
 }
