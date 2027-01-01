@@ -11,7 +11,7 @@ The reference is [madoka](https://github.com/majmadoka/madoka). Before making an
 | `infra` | Sends and receives QQ messages. Connects AGY, Codex and Claude over one protocol (ACP) |
 | `mind` | Persona, context, whether to speak and how. One main session per chat, with one extra session for a busy group. Runs one independent life session at a time and tidies memory at night |
 | `memory` | Markdown entries, their index and the chat log, searched with `rg` |
-| `capabilities` | Finds the tools under `tools/` and decides who may use them in the current turn |
+| `capabilities` | Finds tools, enforces who may call them and limits what each process can access |
 
 `cmd/soyo` only wires them together. There is no fifth module.
 
@@ -24,14 +24,14 @@ The reference is [madoka](https://github.com/majmadoka/madoka). Before making an
 - **Memory is Markdown files.** The index stays in the session, and the model looks up the details itself. People can open and edit the files directly. No database, no vector store.
 - **She is not an encyclopedia.** When she meets a meme she does not know, she plays along or asks back, then looks it up later and writes an entry. She looks it up on the spot only when someone asks.
 - **She can have time of her own.** When enabled, she chooses what to explore, make, publish or leave unfinished, and when to wake up. She keeps her core persona and can develop her own interests and habits.
-- **Adding a feature means adding a folder to `tools/`.** Drop it in and it works from the next message.
+- **Adding a feature means adding a folder to `tools/`.** Drop it in and it works from the next message. She can also develop tools in isolation, review and test them, then publish within existing grants. The owner can limit a specific job.
 - **Changing her core takes two models and a way back.** Gemini Neon (xhigh) plans, Codex (high) builds, the program checks, the owner approves the exact candidate in private, and `scripts/run.sh` restores the old build if the new one does not hold up. Neither model stands in for the other.
 - **The owner picks the model, per chat.** Switching never goes through a model and never happens on its own.
 - **Runs only on a Mac.**
 
 ## Two hard lines
 
-1. Only the owner can request shell commands or file changes through chat. The owner can separately enable an independent Codex session for her own work. This session can ask to prepare a core change. Only the owner can put it live. A session that reads a group never has a shell or file access itself. Only the owner can give it a task to hand to a background job. Its report goes to the owner in private. The owner's direct messages and their memories never reach a group.
+1. Only the owner can request shell commands or file changes through chat. The owner can separately enable an independent Codex session for her own work. This session can ask to prepare a core change. Only the owner can put it live. A session that reads a group never has a shell or file access itself. Only the owner can give it a task to hand to a background job. A member can flag a broken tool. A repair requires an independently reproduced failure on a public tool with known examples. New tools from her life session are public and offline. The development session receives no group messages or attachments. Its report goes to the owner in private. The owner's direct messages and their memories never reach a group.
 2. When it is unclear whether a message was sent, it is not sent again.
 
 ## Out of scope

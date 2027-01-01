@@ -376,10 +376,10 @@ func File(kind string, data []byte) Part {
 	return Part{kind, payload}
 }
 
-func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ...Part) error {
+func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ...Part) (int64, error) {
 	if q == nil {
 		_, err := fmt.Println(text)
-		return err
+		return 0, err
 	}
 	if group == 0 {
 		return q.deliver(ctx, "send_private_msg", object{"user_id": owner, "message": parts})
@@ -393,19 +393,24 @@ func (q *QQ) Fold(ctx context.Context, group, owner, self int64, name string, te
 	for _, text := range texts {
 		nodes = append(nodes, Part{"node", object{"user_id": self, "nickname": name, "content": []Part{Text(text)}}})
 	}
+	var err error
 	if group == 0 {
-		return q.deliver(ctx, "send_private_forward_msg", object{"user_id": owner, "messages": nodes})
-	}
-	return q.deliver(ctx, "send_group_forward_msg", object{"group_id": group, "messages": nodes})
-}
-
-func (q *QQ) deliver(ctx context.Context, method string, params object) error {
-	var ack Message
-	err := q.action(ctx, method, params, &ack)
-	if err == nil && ack.ID == 0 {
-		return fmt.Errorf("发送回执缺少 message_id")
+		_, err = q.deliver(ctx, "send_private_forward_msg", object{"user_id": owner, "messages": nodes})
+	} else {
+		_, err = q.deliver(ctx, "send_group_forward_msg", object{"group_id": group, "messages": nodes})
 	}
 	return err
+}
+
+func (q *QQ) deliver(ctx context.Context, method string, params object) (int64, error) {
+	var ack Message
+	if err := q.action(ctx, method, params, &ack); err != nil {
+		return 0, err
+	}
+	if ack.ID == 0 {
+		return 0, fmt.Errorf("发送回执缺少 message_id")
+	}
+	return ack.ID, nil
 }
 
 // React 给一条群消息贴表情。
@@ -418,10 +423,13 @@ func (q *QQ) React(ctx context.Context, message int64, face string) error {
 }
 
 type Content struct {
-	Name, Text string
-	Quote      string // 引用的那条，不算他这次说的
-	Images     []string
-	At         bool // @ 了她，或者回复她
+	ID, User, Self int64
+	QuotedID       int64
+	Direct, Quoted string // 消息本身和明确引用的末张图，转发内的图只供阅读
+	Name, Text     string
+	Quote          string // 引用的那条，不算他这次说的
+	Images         []string
+	At             bool // @ 了她，或者回复她
 }
 
 var labels = map[string]string{"video": "[视频]", "file": "[文件]"}
@@ -431,6 +439,7 @@ const foldLimit = 50
 
 // content 把一条消息读成文字和图。转发和语音要再问桥，转发里还能套转发，left 是还能打开几份。
 func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, left *int) (c Content, reply string) {
+	c.ID, c.User, c.Self = m.ID, m.User, m.Self
 	m.Sender.ID = m.User
 	c.Name = m.Sender.Name()
 	for _, s := range m.Message {
@@ -463,6 +472,7 @@ func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, le
 			reply = s.Data.ID
 		case "image":
 			c.Text += cmp.Or(s.Data.Summary, "[图片]")
+			c.Direct = s.Data.URL
 			c.Images = append(c.Images, s.Data.URL)
 		case "record":
 			c.Text += "[语音]"
@@ -513,8 +523,11 @@ func (q *QQ) Read(ctx context.Context, m Message, people map[int64]Member) Conte
 	if reply == "" {
 		return c
 	}
-	var quoted Message
-	if err := q.action(ctx, "get_msg", object{"message_id": json.Number(reply)}, &quoted); err != nil || quoted.Group != m.Group {
+	quoted, err := q.lookup(ctx, m.Group, json.Number(reply))
+	if err == nil && m.Group == 0 && quoted.User != m.User && quoted.User != m.Self {
+		err = fmt.Errorf("引用不属于当前私聊")
+	}
+	if err != nil {
 		log.Printf("引用的消息没取到: %v", err)
 		c.Quote = "（引用了一条看不到的消息）"
 		return c
@@ -525,9 +538,40 @@ func (q *QQ) Read(ctx context.Context, m Message, people map[int64]Member) Conte
 		ref.Name = "你"
 		c.At = true
 	}
+	if quoted.User == m.User || quoted.User == m.Self {
+		c.Quoted, c.QuotedID = ref.Direct, quoted.ID
+	}
 	c.Quote = fmt.Sprintf("（引用%s：%s）", ref.Name, ref.Text)
 	c.Images = append(ref.Images, c.Images...)
 	return c
+}
+
+func (q *QQ) lookup(ctx context.Context, group int64, id json.Number) (Message, error) {
+	var m Message
+	if err := q.action(ctx, "get_msg", object{"message_id": id}, &m); err != nil {
+		return m, err
+	}
+	if m.Group != group || strconv.FormatInt(m.ID, 10) != id.String() {
+		return Message{}, fmt.Errorf("消息不在当前聊天")
+	}
+	return m, nil
+}
+
+// 旧图的网址会过期。只按本地记录的消息号取原件，不展开转发或引用链。
+func (q *QQ) Picture(ctx context.Context, group, user, id int64) ([]byte, error) {
+	m, err := q.lookup(ctx, group, json.Number(strconv.FormatInt(id, 10)))
+	if err != nil {
+		return nil, err
+	}
+	if m.User == user {
+		for _, s := range slices.Backward(m.Message) {
+			if s.Type == "image" {
+				b, err := Image(ctx, s.Data.URL)
+				return b.Data, err
+			}
+		}
+	}
+	return nil, fmt.Errorf("原消息里没有这张图")
 }
 
 func Image(ctx context.Context, url string) (Block, error) {

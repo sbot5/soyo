@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -51,13 +53,15 @@ type Chat struct {
 	acp      *infra.ACP
 	failed   string // 上一轮没跑成的原因
 	stickers map[string]string
-	input    []byte          // 只取这一轮调用者直接附上的图片，不能把旁人的图送出去
+	media    attachments
+	route    string          // 私聊转后台时，下一轮换一个工具地址
+	away     *sync.Map       // 只在私聊里，任务结束即释放
 	image    infra.Block     // 她最近看到的一张图，存表情用
 	quiet    int             // 上次开口以后，攒了几条没叫她的话
 	spoke    bool            // 这一轮发过东西没有，语音和图也算
-	calls    []infra.Message // 这一轮叫她的
+	calls    []infra.Content // 这一轮叫她的
 	void     bool            // 这一轮作废了
-	history  []memory.Line
+	history  memory.History
 	pending  map[string]infra.Request
 	state    Session
 	partner  int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
@@ -68,16 +72,20 @@ type Chat struct {
 	target   int64                  // 贴表情贴在哪条上
 }
 
-func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
+func (c *Chat) Run(in *infra.Inbox, history memory.History) {
 	c.history, c.in = history, in
 	if c.Primary != nil {
 		for range in.Ready {
 			if err := c.turn(in.Take(nil)); err != nil && !errors.Is(err, context.Canceled) {
 				c.fail(err)
 			}
-			c.state, c.calls = Session{}, nil
+			c.state = Session{}
 		}
 		return
+	}
+	if c.Group == 0 {
+		c.away = new(sync.Map)
+		c.route = rand.Text()
 	}
 	if err := c.warm(); err != nil {
 		log.Printf("聊天 %d 没准备好: %v", c.Group, err)
@@ -134,23 +142,38 @@ var errAway = errors.New("转到后台了")
 
 // forget 抹掉对方撤回的话，聊天记录里也抹。这一轮她还没开口就作废，照剩下的重想。
 func (c *Chat) forget() bool {
-	c.history = slices.DeleteFunc(c.history, func(l memory.Line) bool {
+	erase := func(l memory.Line) bool {
 		if _, gone := c.in.Gone.LoadAndDelete(l.ID); !gone {
 			return false
 		}
 		if err := l.Erase(filepath.Join(c.Home, "journal")); err != nil {
 			log.Printf("撤回的没抹掉: %v", err)
 		}
-		c.calls = slices.DeleteFunc(c.calls, func(m infra.Message) bool { return m.ID == l.ID })
+		if c.away != nil {
+			c.away.Range(func(key, v any) bool {
+				p := v.(attachments)
+				if l.ID == p.request.ID || l.ID == p.request.QuotedID || l.ID == p.original.ID || l.ID == p.result.ID {
+					c.away.Delete(key)
+				}
+				return true
+			})
+		}
+		c.calls = slices.DeleteFunc(c.calls, func(m infra.Content) bool { return m.ID == l.ID })
+		for i, m := range c.calls {
+			if m.QuotedID == l.ID {
+				c.calls[i].Quoted = ""
+			}
+		}
 		c.state, c.void = Session{}, !c.spoke
 		return true
-	})
+	}
+	c.history.Lines = slices.DeleteFunc(c.history.Lines, erase)
+	c.history.Older = slices.DeleteFunc(c.history.Older, erase)
 	return c.void
 }
 
 func (c *Chat) turn(batch []infra.Message) error {
-	c.calls = nil
-	defer func() { c.input = nil }()
+	defer func() { c.calls, c.media, c.void = nil, attachments{}, false }()
 	c.Agents.Busy.Add(1)
 	defer c.Agents.Busy.Add(-1)
 	limit := 3 * time.Minute
@@ -183,7 +206,7 @@ collect:
 				continue
 			}
 			if m.Outgoing != "" {
-				if err := c.deliver(ctx, m.Outgoing, infra.Text(m.Outgoing)); err != nil {
+				if err := c.deliver(ctx, memory.Line{Text: m.Outgoing}, infra.Text(m.Outgoing)); err != nil {
 					return err
 				}
 				continue
@@ -197,7 +220,7 @@ collect:
 			if answer, err := c.command(m.User, msg.Text); err != nil {
 				return err
 			} else if answer != "" {
-				if err = c.QQ.Send(ctx, c.Group, c.Owner, answer, infra.Text(answer)); err != nil {
+				if _, err = c.QQ.Send(ctx, c.Group, c.Owner, answer, infra.Text(answer)); err != nil {
 					return err
 				}
 				// 换了模型就先把会话备好，下一句不用等
@@ -212,7 +235,11 @@ collect:
 			if hit && m.User > 0 && m.User != c.Owner && (msg.At || !called) && room.Repeating(m.User) {
 				continue
 			}
-			if err := c.record(memory.Line{ID: m.ID, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}); err != nil {
+			line := memory.Line{ID: m.ID, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}
+			if msg.Direct != "" {
+				line.ImageFor = m.User
+			}
+			if err := c.record(line); err != nil {
 				return err
 			}
 			if m.User > 0 {
@@ -224,7 +251,7 @@ collect:
 					deadline = time.After(MaxWait)
 				}
 				partner = m.User
-				c.calls = append(c.calls, m)
+				c.calls = append(c.calls, msg)
 			}
 		}
 		if partner == 0 {
@@ -246,7 +273,7 @@ collect:
 		}
 	}
 again:
-	if c.forget(); len(c.history) == 0 || partner != 0 && len(c.calls) == 0 {
+	if c.forget(); len(c.history.Lines) == 0 || partner != 0 && len(c.calls) == 0 {
 		return nil
 	}
 	c.void = false
@@ -274,6 +301,7 @@ again:
 			return err
 		}
 	}
+	m := c.drawRequest()
 	text, pictures := c.unread()
 	if c.Group != 0 {
 		p := c.people[c.Owner]
@@ -285,7 +313,18 @@ again:
 		text += "（没人叫你。有想接的就接一句，没有就 [[noreply]]）"
 	}
 	var blocks []infra.Block
-	c.input = nil
+	// 只给模型看四张图，不能让后来的闲聊挤掉这次指定的参考图。
+	if len(pictures) > 4 {
+		n := len(pictures) - 4
+		for _, p := range pictures[:n] {
+			if p.id == m.ID && p.url == cmp.Or(m.Direct, m.Quoted) {
+				pictures[n] = p
+				break
+			}
+		}
+		pictures = pictures[n:]
+	}
+	c.media = attachments{request: m}
 	for _, p := range pictures {
 		b, err := infra.Image(ctx, p.url)
 		if err != nil {
@@ -293,15 +332,35 @@ again:
 			b = infra.Block{Type: "text", Text: "（没取到）"}
 		} else {
 			c.image = b
-			if n := len(c.calls); n > 0 && p.id == c.target {
-				for _, part := range c.calls[n-1].Message {
-					if part.Type == "image" && part.Data.URL == p.url {
-						c.input = b.Data
-					}
+			if p.id == m.ID && p.url == cmp.Or(m.Direct, m.Quoted) {
+				c.media.ref = b.Data
+				if p.id == c.target && p.url == m.Direct {
+					c.media.input = b.Data
 				}
 			}
 		}
 		blocks = append(blocks, infra.Block{Type: "text", Text: p.who + "那句里的图："}, b)
+	}
+	if m.User > 0 {
+		var refs string
+		switch {
+		case c.media.ref != nil && m.Direct != "":
+			refs = "这条消息的附图"
+		case c.media.ref != nil:
+			refs = "这条消息引用的图"
+		case m.Quote == "" && m.Direct == "":
+			original, result := c.history.Drawings(m.User)
+			c.media.original, c.media.result = original, result
+			if original.ID != 0 {
+				refs += " original 对方发的图 " + original.Time.Format("15:04")
+			}
+			if result.ID != 0 {
+				refs += " result 你给对方画的图 " + result.Time.Format("15:04")
+			}
+		}
+		if refs != "" {
+			text = "（对方明确要求改图时可直接用 draw，edit=true，不用让对方重发或引用。可用参考：" + refs + "）\n" + text
+		}
 	}
 	blocks = append(blocks, infra.Block{Type: "text", Text: index + text})
 	c.spoke = false
@@ -362,7 +421,7 @@ func (c *Chat) review(ctx context.Context, m infra.Message) (bool, error) {
 			if err != nil {
 				return true, err
 			}
-			return true, c.deliver(ctx, answer, infra.Text(answer))
+			return true, c.deliver(ctx, memory.Line{Text: answer}, infra.Text(answer))
 		}
 		if len(cmd) != 2 || (cmd[0] != "/approve" && cmd[0] != "/reject") {
 			return false, nil
@@ -377,7 +436,8 @@ func (c *Chat) review(ctx context.Context, m infra.Message) (bool, error) {
 			answer = fmt.Sprintf("群 %d 的请求已处理", r.Group)
 		}
 	}
-	return true, c.QQ.Send(ctx, 0, c.Owner, answer, infra.Text(answer))
+	_, err := c.QQ.Send(ctx, 0, c.Owner, answer, infra.Text(answer))
+	return true, err
 }
 
 // command 办本人的斜杠命令。不经过模型，哪家的额度用完了都换得动。
@@ -444,7 +504,7 @@ func (c *Chat) unread() (string, []picture) {
 	var pictures []picture
 	var last time.Time
 	seen := map[int64]bool{}
-	for _, l := range c.history {
+	for _, l := range c.history.Lines {
 		if l.Time.After(c.state.Read) {
 			if l.Time.Sub(last) > 30*time.Minute {
 				fmt.Fprintf(&b, "（%s）\n", l.Time.Format("1月2日 15:04"))
@@ -471,7 +531,7 @@ func (c *Chat) unread() (string, []picture) {
 		}
 		last = l.Time
 	}
-	return b.String(), pictures[max(0, len(pictures)-4):]
+	return b.String(), pictures
 }
 
 // tags 是跟在名字后面的身份。群里的职位和头衔，一批里只在头一次写。
@@ -534,7 +594,7 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			if err != nil {
 				return err
 			}
-			if err = c.send(ctx, "[表情] "+name, infra.File("sticker", data)); err != nil {
+			if err = c.send(ctx, memory.Line{Text: "[表情] " + name}, infra.File("sticker", data)); err != nil {
 				return err
 			}
 			continue
@@ -543,7 +603,7 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			// 像打字一样停一下
 			time.Sleep(min(3*time.Second, time.Duration(utf8.RuneCountInString(part))*100*time.Millisecond))
 		}
-		if err := c.send(ctx, part); err != nil {
+		if err := c.send(ctx, memory.Line{Text: part}); err != nil {
 			return err
 		}
 	}
@@ -554,16 +614,17 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 const long = 300
 
 // send 发一条。不给 parts 就发 text 本身。
-func (c *Chat) send(ctx context.Context, text string, parts ...infra.Part) (err error) {
+func (c *Chat) send(ctx context.Context, line memory.Line, parts ...infra.Part) (err error) {
 	if c.forget() {
 		return errors.New("有话被撤回，没发")
 	}
 	c.spoke = true
-	return c.deliver(ctx, text, parts...)
+	return c.deliver(ctx, line, parts...)
 }
 
 // 主动分享和上线回执独立于聊天回复，保留禁言取消和发送记录。
-func (c *Chat) deliver(ctx context.Context, text string, parts ...infra.Part) (err error) {
+func (c *Chat) deliver(ctx context.Context, line memory.Line, parts ...infra.Part) (err error) {
+	text := line.Text
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -576,13 +637,17 @@ func (c *Chat) deliver(ctx context.Context, text string, parts ...infra.Part) (e
 		if c.Primary != nil && c.target != 0 {
 			parts = append([]infra.Part{infra.Reply(c.target)}, parts...)
 		}
-		err = c.QQ.Send(ctx, c.Group, c.Owner, text, parts...)
+		var id int64
+		id, err = c.QQ.Send(ctx, c.Group, c.Owner, text, parts...)
+		if line.ImageFor != 0 {
+			line.ID = id
+		}
 	}
-	return c.sent(text, err)
+	return c.sent(line, err)
 }
 
-func (c *Chat) sent(text string, err error) error {
-	l := memory.Line{Name: c.Names[0], Text: text}
+func (c *Chat) sent(l memory.Line, err error) error {
+	l.Name = c.Names[0]
 	if err != nil {
 		l.Status = "不确定"
 	}
@@ -615,8 +680,7 @@ func (c *Chat) record(l memory.Line) error {
 	if err := l.Append(filepath.Join(c.Home, "journal")); err != nil {
 		return err
 	}
-	c.history = append(c.history, l)
-	c.history = c.history[max(0, len(c.history)-30):]
+	c.history.Add(l, 30)
 	return nil
 }
 
@@ -637,15 +701,15 @@ func (c *Chat) fail(err error) {
 		where = fmt.Sprintf("群 %d 那轮", c.Group)
 	}
 	text := fmt.Sprintf("（%s%s：%v。现在用的是 %s，能换 %s）", where, lost, err, c.using(), c.others())
-	if e := c.QQ.Send(context.Background(), 0, c.Owner, text, infra.Text(text)); e != nil {
+	if _, e := c.QQ.Send(context.Background(), 0, c.Owner, text, infra.Text(text)); e != nil {
 		log.Print(e)
 	}
 }
 
 // prompt 跑一轮：她说一句就发一句，要用工具就当场给，直到她说完。
 func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say func(context.Context, string) error) (heard bool, tokens int, err error) {
-	first, _, _ := strings.Cut(c.history[len(c.history)-1].Text, "\n")
-	j := &job{acp: c.acp, session: c.state.ID, first: first}
+	first, _, _ := strings.Cut(c.history.Lines[len(c.history.Lines)-1].Text, "\n")
+	j := &job{acp: c.acp, route: c.route, ticket: ticket{Chat: true, Session: c.state.ID, First: first, Task: first}}
 	j.do = func(ctx context.Context, blocks []infra.Block) error { return c.speak(ctx, j, blocks) }
 	deadline, _ := ctx.Deadline()
 	c.begin(j, time.Until(deadline), blocks)
@@ -662,15 +726,20 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 			heard = true
 			err = errors.Join(err, say(ctx, text))
 		case call := <-c.MCP.Calls:
-			c.serve(ctx, call, owner && !c.forget())
+			c.serve(ctx, call, owner)
 		case <-j.done:
 			if len(j.said) == 0 {
 				return heard, j.tokens, errors.Join(j.err, err)
 			}
 		case <-busy:
-			if !j.over() && c.in.Has(c.Owner) && !c.forget() {
-				c.track(j)
-				text := fmt.Sprintf("%d 号活：「%s」还没做完，接着做，做完来报", j.id, j.first)
+			if !j.over() && c.in.Has(c.Owner) && !c.forget() && c.state.ID != "" {
+				if err := c.register(j); err != nil {
+					return heard, 0, err
+				}
+				c.away.Store(j.route, c.media)
+				c.route = rand.Text()
+				go c.report(j, j.run)
+				text := fmt.Sprintf("%d 号活：「%s」还没做完，接着做，做完来报", j.ID, j.First)
 				if err := c.record(memory.Line{User: -1, Name: "后台", Text: text, Called: true}); err != nil {
 					return heard, 0, err
 				}
@@ -681,9 +750,114 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 	}
 }
 
+// 同一个人的图和要求可以分两条发。后台通知不替换正在说话的人。
+func (c *Chat) drawRequest() (req infra.Content) {
+	if c.QQ == nil {
+		return
+	}
+	for _, m := range slices.Backward(c.calls) {
+		if m.User <= 0 {
+			continue
+		}
+		if req.User != 0 && req.User != m.User {
+			break
+		}
+		req = m
+		if m.Direct != "" || m.Quote != "" {
+			break
+		}
+	}
+	return
+}
+
+func (c *Chat) endpoint() string {
+	if c.Group != 0 {
+		return c.MCP.URL
+	}
+	return c.MCP.URL + "?" + c.route
+}
+
+type attachments struct {
+	request          infra.Content
+	input, ref       []byte
+	original, result memory.Line
+}
+
+func (c *Chat) drawInput(ctx context.Context, p attachments, raw json.RawMessage) ([]byte, error) {
+	m := p.request
+	var req struct {
+		Edit      bool
+		Reference string
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	if !req.Edit || m.User == 0 {
+		return nil, nil
+	}
+	if m.Direct != "" || m.Quote != "" {
+		if _, gone := c.in.Gone.Load(m.QuotedID); m.Direct == "" && gone {
+			return nil, errors.New("引用的消息已撤回")
+		}
+		return p.ref, nil
+	}
+	if req.Reference != "" && req.Reference != "original" && req.Reference != "result" {
+		return nil, errors.New("改图参考只能选 original 或 result")
+	}
+	original, result := p.original, p.result
+	ref := original
+	if req.Reference == "result" || req.Reference == "" && result.Time.After(original.Time) {
+		ref = result
+	}
+	if !ref.Available() {
+		return nil, nil
+	}
+	return c.QQ.Picture(ctx, c.Group, cmp.Or(ref.User, m.Self), ref.ID)
+}
+
 func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 	start := time.Now()
-	content, err := call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, c.input, func(text, kind string, data []byte) error { return c.send(ctx, text, infra.File(kind, data)) })
+	p := c.media
+	away := c.away != nil && call.Route != c.route
+	if c.in != nil {
+		c.forget()
+	}
+	if c.in != nil && !away && (c.void || c.state.ID == "") {
+		call.Reply <- []infra.Block{{Type: "text", Text: "消息已撤回，停止处理。"}}
+		return
+	}
+	if away {
+		saved, ok := c.away.Load(call.Route)
+		if !ok {
+			call.Reply <- []infra.Block{{Type: "text", Text: "原来的任务已结束或消息已撤回。"}}
+			return
+		}
+		p = saved.(attachments)
+	}
+	input := p.input
+	var content []infra.Block
+	var err error
+	var drawer int64
+	if call.Name == "draw" {
+		drawer = p.request.User
+		input, err = c.drawInput(ctx, p, call.Arguments)
+	}
+	if err == nil {
+		content, err = call.Run(ctx, c.MCP.Load().Tools, owner, c.Notes, c.Env, input, func(text, kind string, data []byte) error {
+			line := memory.Line{Text: text}
+			if kind == "image" {
+				line.ImageFor = drawer
+			}
+			if away {
+				c.forget()
+				if _, ok := c.away.Load(call.Route); !ok {
+					return errors.New("消息已撤回，没发")
+				}
+				return c.deliver(ctx, line, infra.File(kind, data))
+			}
+			return c.send(ctx, line, infra.File(kind, data))
+		})
+	}
 	log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), err)
 	if err != nil {
 		content = []infra.Block{{Type: "text", Text: err.Error()}}

@@ -12,7 +12,7 @@ Being rewritten. You can now chat with her in the terminal, in QQ direct message
 - She can talk through Gemini, Claude or Codex, and the owner switches between them with one message.
 - She does real work for her owner, asked for in direct messages or in a group. Big jobs run in the background and she reports back when they finish. In direct messages she is always reachable: if the owner speaks while she is in the middle of something, that work moves to the background too, and she answers first.
 - She can spend time on interests and projects of her own, and choose when to share them.
-- She can add tools and test a new core. The owner decides whether to run it.
+- She can develop, check and publish tools. She can prepare a new core for the owner to approve in private.
 - At four every morning she goes through the day's chats and writes down what will be useful later.
 
 [VISION.md](VISION.md) describes what she should become and how the code is split. Rules for coding agents are in [CLAUDE.md](CLAUDE.md).
@@ -53,7 +53,7 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | `bots` | QQ numbers of known bots to ignore in groups. The owner is exempt. |
 | `chime` | Minimum number of minutes between two unprompted messages in a group. Leave it out and she never chimes in |
 | `tools` | Absolute paths of one or more tool folders |
-| `env` | Environment variables passed to the tools |
+| `env` | Local resources assigned to specific tools by the [core policy](tools/README.md#permissions) |
 
 ```sh
 mkdir -p ~/soyo/bin && go build -o ~/soyo/bin/soyo ./cmd/soyo && cp scripts/run.sh ~/soyo/bin/
@@ -81,7 +81,7 @@ The owner can mention her in a group to start a background job. The owner's mess
 
 For a group job, the owner receives the result as a single private forwarded message. The group gets a short status. Long reports are split into nodes inside the same card. A failed delivery is logged separately from the conversation. Details, failure reasons and candidate instructions stay out of the group session. Jobs started in private keep their normal replies.
 
-Job numbers are unique across the running service. The owner can follow up on a group job, approve its plan or stop it in private with the same number. The report keeps its original delivery route. A group can only see or manage its own jobs. Restarting the service ends the jobs and clears their numbers.
+Job numbers and outcomes persist under `jobs/`. The owner can follow up on a group job, approve its plan or stop it in private with the same number. The report keeps its original delivery route. A group can only see or manage its own jobs. Use `jobs.id` in private for the original request and outcome. Group queries only return status. Tool work resumes after a restart. Interrupted general jobs and core edits remain in the history for the owner to follow up. A completed core plan still needs the usual approval.
 
 A person can follow up without another mention for a minute. To break loops, after three rapid mentions, quotes or automatic follow-ups across separate replies, she pauses those triggers for that person for the rest of the minute. A rapid follow-up arrives within 12 seconds of her reply. The owner, other people and direct calls by name stay available.
 
@@ -97,7 +97,26 @@ She gets her core persona and her own `life/plans.md`. Her diary, reading, inter
 
 ## How she develops a tool
 
-When the owner asks for a new tool or a change to one, she passes the tool name in `work.tool` and the request, example and acceptance criteria in `work.task`. Codex (high) works from the repository root using [the project guide](CLAUDE.md) and [the tool contract](tools/README.md). She checks the result against the request and can send corrections back to the same job by ID. Using an existing tool does not start a development job.
+The owner supplies the goal through `work.task` and the name through `work.tool`. She can also start a new public offline tool with `develop` in her life session, record an idea or a reason to drop it in `life/plans.md`, and check the outcome next time. Owner jobs take priority over autonomous work at development, review and publication boundaries. Follow up with the same job ID. Set `plan` for advice only or `hold` to keep the work local. To release an approved tree or finish an interrupted installation, send the job ID and `hold=false` alone. Adding instructions is a separate edit. A hold or plan blocks autonomous changes to that tool until the owner releases it or installs a newer approved version.
+
+Use at least two cases covering the original question and a nearby use. For example, a tool converting seconds to ticks could take this `examples` array.
+
+```json
+[
+  {"input": {"seconds": 1.5}, "want": ["96 tick"]},
+  {"input": {"seconds": 2}, "want": ["128 tick"]}
+]
+```
+
+`want` lists required text fragments. Use `files` for ordered attachments, with `image` or `record` for a media type. A [registered case](examples/cs.json) can name exact JPEG originals under the tool's local `assets/` folder. Checks compare delivery type and file contents. Image edits and reverse lookups get a synthetic reference. A video lookup must return a decodable frame. Keep all examples free of private data.
+
+Members can flag a fault by tool name. The program runs the registered examples from `examples/<name>.json` or the last accepted examples for the tool. A reproducible mismatch on a public tool can start one repair at a time. For network and voice tools, automatic checks use only examples registered in the repository. Missing resources and inconclusive calls stop the check. A new request from a member still requires the owner's approval.
+
+1. Codex (high) edits a detached `tool-*` worktree. Chat keeps using `repo/tools`. The core checks the proposed tree, including new files, rejects changes outside the named tool and protects audiences and privileged names.
+2. A checkout of the tools and `scripts/check.sh` runs the public repository scans without the Go suite. The core runs the examples in the sandbox and collects attachments locally. A fresh read-only Codex session reviews the full diff and results. Network and voice tools also need approval before any trial calls. Only an approved tree that passed the examples can be published.
+3. The core serializes publication with core upgrades, commits the checked tree, pushes that commit to `origin/main`, fast-forwards the installation and runs the cases there. It keeps ignored assets local. The remote check and push use the same push URL and Git configuration. A restart checks both Git tips before continuing. If unrelated changes landed first, a temporary Git index combines the trees for a fresh check and review. Conflicts stop publication. Results are recorded before delivery so an uncertain receipt cannot trigger a second report.
+
+This requires a clean `main` in `~/soyo/repo`, a local Git author, push access to `origin`, and the absolute path to `repo/tools` in `tools`. Keep the installation and job history private. Use a separate home, fake agents and a disposable local remote for tests.
 
 ## How she changes her own core
 

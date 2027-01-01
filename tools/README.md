@@ -5,7 +5,7 @@ A tool is a folder. Put it in any directory listed under `tools` in `config.json
 ```
 dice/
   tool.json   its name, when to use it, its parameters and who may use it
-  run         an executable, written in any language
+  run         an executable that can run inside the sandbox
 ```
 
 ## tool.json
@@ -40,11 +40,29 @@ She decides whether to use a tool from `description` alone, so say clearly what 
 
 | Environment variable | Purpose |
 | --- | --- |
-| `SOYO_IMAGE` | Temporary input path for the last image attached directly to the triggering message, when present |
+| `SOYO_IMAGE` | Temporary input path for the last image attached to the triggering message. Only an explicit draw edit can also use a quoted or recent reference. |
 | `SOYO_OUT` | A temporary folder. Images, `.wav` and `.mp3` files put here are sent straight to the chat |
 | `SOYO_SEE` | A temporary folder. Images put here are shown only to her. Each can be at most 10,000 bytes, but there can be several |
 
-Variables under `env` in `config.json` are passed in as well. Keep local paths and secrets there, never in the tool.
+## Permissions
+
+The core assigns access by directory under a trusted tool root. The folder name must match `name`. A manifest cannot grant permissions. Use real directories and regular files for `tool.json`, `run` and the files returned through `SOYO_OUT` and `SOYO_SEE`. Links and special files are rejected. The core reads up to 8 MiB per manifest or output file. Larger files fail the call or prevent discovery.
+
+Each invocation runs in a macOS sandbox. A new tool can read its own directory and use system commands, libraries and the Command Line Tools Python. Its working directory, home and temporary storage are private to the call. It has no network access and inherits neither the service environment nor arbitrary `config.json` variables. Use paths relative to the script for bundled data. Only ordinary tools, `draw` and `reverse` get the current attachment.
+
+| Directory | Extra access |
+| --- | --- |
+| `cs` | Read-only samples in `$SOYO_CS/raw`. Local lineup images stay under `cs/assets`. |
+| `voice` | Read the virtual environment, model and `data/chat.wav` and `data/chat.txt` under `SOYO_TTS`. Use the local Python runtime, Metal and IOSurface shared events, offline. |
+| `github`, `meme`, `x` | Outbound web requests. |
+| `wanmei` | Web requests and the configured `SOYO_WANMEI_TOKEN` and `SOYO_WANMEI_STEAMID`. |
+| `bili`, `douyin` | Web requests, the parent directory listing, `frames.py`, Homebrew ffmpeg and its CA bundle. |
+| `reverse`, `web`, `xiaoheihe` | Web requests, Homebrew uv and its managed Python. Each tool has a separate writable dependency cache under `~/Library/Caches/soyo/uv/<name>`. Only `web` and `xiaoheihe` can launch the installed Playwright browser and register or look up its Chromium process ports. |
+| `draw` | Web requests. Reference edits also have ffmpeg and ffprobe for animated GIFs. GPT uses Node, the ACP installation and the Codex login in a fresh session directory. Nano Banana uses `~/.local/bin/agy` and its resolved executable, the image profile, `~/.gemini/antigravity-cli` state and the SSH connection hint when present. |
+
+The network grant allows outbound TCP and DNS resolution. It blocks localhost connections but does not isolate the entire LAN. Check public addresses in tools that fetch user-supplied URLs.
+
+Set the named resource variables under `env` in `config.json`. Keep local paths and secrets out of the tool. Updates to existing networked tools and `voice` require a full review before trial calls. A new tool cannot claim one of those names or the read-only sample grant for `cs`. Changing any grant requires a core change.
 
 Tools have no test files. Run it once by hand and look at what comes out.
 
@@ -61,6 +79,8 @@ Tools have no test files. Run it once by hand and look at what comes out.
 | [`cs`](cs/README.md) | Send local CS2 lineup images and look up pro positions, plants and throws. Set `SOYO_CS` to the directory containing `raw`. |
 | [`wanmei`](wanmei/README.md) | Public Perfect World profiles and Valve matchmaking stats. Recent platform matches need a local login and a public match list. |
 
+For edits, `draw` uses the attached image first, then a direct image in a reply to the requester or soyo in this chat. A failed or ineligible reply never selects another image. Without either, `reference` can select the requester's latest upload (`original`) or the latest drawing returned to that person (`result`). The more recent one is the default. Every chat tracks these references for three hours, beyond the 30-message text window. The journal stores message IDs and who requested the image. The bridge retrieves the original file on demand. Forwarded images and other people's uploads are excluded.
+
 For Nano Banana, sign in to `agy` with a personal Google account and install the image-only profile from the repository root:
 
 ```sh
@@ -70,4 +90,4 @@ install -m 600 tools/draw/agent.md ~/.gemini/config/agents/soyo-draw/agent.md
 
 This uses Antigravity quota without a separate Gemini Developer API key. The CLI model selects the agent that requests the image. AGY controls which image model revision runs.
 
-Install `uv` on the Mac for Python script dependencies. Keep credentials out of chat, prompts and Git. External searches and drawing send the query, image or prompt to their respective providers.
+Install `uv` on the Mac for Python script dependencies. For `reverse`, install Python 3.12 with `uv python install 3.12` so that `lxml` can use a prebuilt wheel inside the sandbox. Keep credentials out of chat, prompts and Git. External searches and drawing send the query, image or prompt to their respective providers.

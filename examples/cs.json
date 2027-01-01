@@ -1,0 +1,12 @@
+[
+  {
+    "input": {"map": "米垃圾", "to": "VIP慢烟"},
+    "want": ["垃圾桶左侧", "阳台门右框与铁栏花纹相交处", "原地纯跳投，起跳松左键，不按 W"],
+    "files": ["cards/mirage/smoke/window-smoke-from-t-spawn-trash-can.jpg", "mirage/smoke/window/window-smoke-from-t-spawn-trash-can-lineup.jpg"]
+  },
+  {
+    "input": {"map": "迷城", "to": "VIP快烟", "spawn": 1},
+    "want": ["1号位", "墙裂纹", "W 和跳同时按，起跳松左键，不助跑"],
+    "files": ["cards/mirage/smoke/fast-window-smoke-from-t-spawn.jpg", "mirage/smoke/window/fast-window-smoke-from-t-spawn-lineup.jpg"]
+  }
+]

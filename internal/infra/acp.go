@@ -90,12 +90,13 @@ func (r *reply) flush() {
 
 // 一个会话能动什么。
 const (
-	Guest = "guest" // 上网查，用她自己的工具，碰不到这台机器
-	Owner = "owner" // 跑命令、改文件，都不再问，也用她自己的工具
-	Life  = "life"  // 她自己的生活和项目，独立于聊天与后台工单
-	Work  = "work"  // 跟 Owner 一样放开，但没有她的工具，后台干活用
-	Core  = "core"  // 只写这次核心改动的工作区
-	Plan  = "plan"  // 只读眼前这份代码，给 Neon 出方案
+	Guest  = "guest"  // 上网查，用她自己的工具，碰不到这台机器
+	Owner  = "owner"  // 跑命令、改文件，都不再问，也用她自己的工具
+	Life   = "life"   // 她自己的生活和项目，独立于聊天与后台工单
+	Work   = "work"   // 跟 Owner 一样放开，但没有她的工具，后台干活用
+	Core   = "core"   // 只写这次核心改动的工作区
+	Review = "review" // 只读交付的差异和实跑记录
+	Plan   = "plan"   // 只读眼前这份代码，给 Neon 出方案
 )
 
 // ACP 是一家模型的一个进程，一家一种权限一个。
@@ -162,7 +163,7 @@ func (a *ACP) start(home string) error {
 		cmd = exec.Command(filepath.Join(bin, "claude-agent-acp"))
 	case "codex":
 		dir := filepath.Join(home, "codex")
-		if a.role == Life || a.role == Core {
+		if a.role == Life || a.role == Core || a.role == Review {
 			dir = filepath.Join(home, "codex-"+a.role)
 		}
 		config, err := a.codex(dir)
@@ -272,20 +273,26 @@ func (a *ACP) codex(dir string) ([]byte, error) {
 		}
 	}
 	config := object{"web_search": "live", "project_doc_fallback_filenames": []string{"CLAUDE.md"}}
+	if a.role == Core || a.role == Review {
+		config["web_search"] = "disabled"
+	}
 	if a.role == Guest {
 		// 底子换成一句话，不然它总当自己在写代码。能碰到本机的开关全关，越界一律不问直接拒。
 		base := filepath.Join(dir, "guest.md")
 		if err = os.WriteFile(base, []byte("你在 QQ 群里聊天，照给你的人格来。\n"), 0600); err != nil {
 			return nil, err
 		}
+		config["model_instructions_file"] = base
+	}
+	if a.role == Guest || a.role == Review {
 		off := object{}
 		for name := range strings.FieldsSeq("shell_tool unified_exec apps plugins browser_use computer_use multi_agent hooks image_generation view_image goals sleep_tool model_catalog_lookup") {
 			off[name] = false
 		}
-		config["model_instructions_file"], config["features"] = base, off
+		config["features"] = off
 		config["sandbox_mode"], config["approval_policy"] = "read-only", "never"
 	}
-	if a.role != Work && a.role != Core {
+	if a.role != Work && a.role != Core && a.role != Review {
 		// 不然每次用她自己的工具都要先审一遍，群里干脆用不了。没有工具服务的会话带上这条会起不来。
 		config["mcp_servers"] = object{"soyo": object{"default_tools_approval_mode": "approve"}}
 	}
@@ -464,16 +471,16 @@ func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said
 	r := &reply{doing: doing, said: said}
 	a.replies.Store(id, r)
 	defer a.replies.Delete(id)
+	// 同一会话再开工前，给模型五秒确认取消。
+	wait, finish := context.WithCancel(context.WithoutCancel(ctx))
+	defer finish()
 	stop := context.AfterFunc(ctx, func() {
+		time.AfterFunc(5*time.Second, finish)
 		if err := a.write(object{"method": "session/cancel", "params": object{"sessionId": id}}); err != nil {
 			log.Print(err)
 		}
 	})
 	defer stop()
-	// 叫停以后要等那边认了，同一个会话才能接着用，所以比 ctx 多等几秒。
-	deadline, _ := ctx.Deadline()
-	wait, finish := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(5*time.Second))
-	defer finish()
 	p, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
 	if ctx.Err() != nil {
 		return 0, ctx.Err()

@@ -9,10 +9,10 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,9 +23,19 @@ import (
 type Tool struct {
 	Name, Description, Audience string
 	Input                       json.RawMessage
-	Do                          func(json.RawMessage) (string, error) // 程序自带的，没有 run
+	Do                          func(context.Context, json.RawMessage) (string, error) // 程序自带的，没有 run
 	run                         string
 }
+
+// 只挡住正在替换的那一个工具。别的群照常调用各自的工具。
+var inUse sync.Map
+
+func Access(name string) *sync.RWMutex {
+	lock, _ := inUse.LoadOrStore(name, new(sync.RWMutex))
+	return lock.(*sync.RWMutex)
+}
+
+func (t Tool) Root() string { return filepath.Dir(filepath.Dir(t.run)) }
 
 func Memory(private bool) []Tool {
 	props := `"title":{"type":"string","description":"词条名，别带斜杠"},"summary":{"type":"string","description":"一行概括"},"note":{"type":"string","description":"要追加的细节，记录日期会自动加"}`
@@ -41,17 +51,32 @@ func Memory(private bool) []Tool {
 func Discover(dirs []string, private bool) ([]Tool, error) {
 	tools := Memory(private)
 	for _, dir := range dirs {
-		files, err := filepath.Glob(filepath.Join(dir, "*", "tool.json"))
+		root, err := filepath.Abs(dir)
 		if err != nil {
 			return nil, err
 		}
-		for _, file := range files {
+		root, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			file := filepath.Join(root, entry.Name(), "tool.json")
 			var t Tool
-			data, err := os.ReadFile(file)
+			data, err := readRegular(file)
+			if os.IsNotExist(err) {
+				continue
+			}
 			if err == nil {
 				err = json.Unmarshal(data, &t)
 			}
-			if err != nil || t.Name == "" || t.Description == "" || len(t.Input) == 0 || t.Input[0] != '{' || !slices.Contains([]string{"everyone", "owner", "private"}, t.Audience) {
+			if err != nil || t.Name != entry.Name() || t.Description == "" || len(t.Input) == 0 || t.Input[0] != '{' || !slices.Contains([]string{"everyone", "owner", "private"}, t.Audience) {
 				log.Printf("跳过无效工具 %s: %v", file, err)
 				continue
 			}
@@ -91,31 +116,37 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 		return nil, errors.New("这个只给你最熟的那位用。随口推掉就行，别提权限")
 	}
 	if t.Do != nil {
-		text, err := t.Do(c.Arguments)
+		text, err := t.Do(ctx, c.Arguments)
 		return []infra.Block{{Type: "text", Text: text}}, err
 	}
+	lock := Access(t.Name)
+	lock.RLock()
+	defer lock.RUnlock()
 	dir, err := os.MkdirTemp("", "soyo-tool")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
 	out, see := filepath.Join(dir, "out"), filepath.Join(dir, "see")
 	for _, path := range []string{out, see} {
 		if err = os.Mkdir(path, 0700); err != nil {
 			return nil, err
 		}
 	}
-	cmd := exec.CommandContext(ctx, t.run)
+	cmd, err := t.command(ctx, dir, notes.Home, env, c.Arguments)
+	if err != nil {
+		return nil, err
+	}
 	// 工具自己会再起进程（ffmpeg、配音），超时要一起停掉。
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.Stdin = strings.NewReader(string(c.Arguments))
-	cmd.Env = os.Environ()
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
 	cmd.Env = append(cmd.Env, "SOYO_OUT="+out, "SOYO_SEE="+see)
-	if image != nil {
+	if image != nil && (!Restricted(t.Name) || t.Name == "reverse" || t.Name == "draw") {
 		path := filepath.Join(dir, "input")
 		if err = os.WriteFile(path, image, 0600); err != nil {
 			return nil, err
@@ -138,18 +169,24 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 	text := Clip(string(data))
 	blocks := []infra.Block{{Type: "text", Text: text}}
 	for _, dir := range []string{out, see} {
-		files, err := os.ReadDir(dir)
+		folder, err := os.OpenFile(dir, os.O_RDONLY|noLinks|syscall.O_DIRECTORY, 0)
 		if err != nil {
 			return nil, err
 		}
-		for _, f := range files {
-			data, err := os.ReadFile(filepath.Join(dir, f.Name()))
+		files, err := folder.Readdirnames(-1)
+		folder.Close()
+		if err != nil {
+			return nil, err
+		}
+		slices.Sort(files)
+		for _, name := range files {
+			data, err := readRegular(filepath.Join(dir, name))
 			if err != nil {
 				return nil, err
 			}
 			// 再大 AGY 就只给一个文件路径，群里的她打不开。
 			if dir == see && len(data) > 10000 {
-				blocks[0].Text += "\n" + f.Name() + " 超过 10000 字节，你看不到，得让工具把图缩小"
+				blocks[0].Text += "\n" + name + " 超过 10000 字节，你看不到，得让工具把图缩小"
 				continue
 			}
 			if dir == see {
@@ -157,7 +194,7 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 				continue
 			}
 			kind, label := "image", "[图片] "
-			if ext := filepath.Ext(f.Name()); ext == ".wav" || ext == ".mp3" {
+			if ext := filepath.Ext(name); ext == ".wav" || ext == ".mp3" {
 				kind, label = "record", "[语音] "
 			}
 			line, _, _ := strings.Cut(text, "\n")

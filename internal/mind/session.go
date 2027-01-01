@@ -28,7 +28,11 @@ type Session struct {
 type Sessions struct {
 	mu     sync.Mutex
 	file   string
-	jobs   []*job // 各聊天共用编号，进程内的任务不落盘
+	jobs   []*job
+	nextID int
+	active sync.Map // 同名工具只允许一单在复现或开发
+	owners int
+	free   chan struct{} // 本人插单结束时唤醒自主开发
 	Chats  map[int64]Session
 	Models map[int64]string // 本人给哪个聊天换过模型，没换过的照 config.json
 }
@@ -148,12 +152,15 @@ func (c *Chat) warm() error {
 
 // 平时一直续同一个会话。没有会话、人格、工具或模型变了、聊得太长、接不上，就新开一个，带上最近的原文。
 func (c *Chat) prepare(ctx context.Context) error {
+	installation.RLock()
 	tools, err := capabilities.Discover(c.Tools, c.Group == 0)
+	installation.RUnlock()
 	if err != nil {
 		return err
 	}
 	if c.Primary == nil {
 		tools = append(tools, c.hands()...)
+		tools = append(tools, c.fault())
 	} else {
 		// 另一条会话只回答群友，不跟主会话争着记事或派活。
 		tools = slices.DeleteFunc(tools, func(t capabilities.Tool) bool { return t.Name == "remember" || t.Audience == "owner" })
@@ -203,13 +210,13 @@ func (c *Chat) prepare(ctx context.Context) error {
 		if !fresh {
 			return nil
 		}
-		if _, err := acp.Open(ctx, c.state.ID, c.Dir, model, c.MCP.URL, persona); err == nil {
+		if _, err := acp.Open(ctx, c.state.ID, c.Dir, model, c.endpoint(), persona); err == nil {
 			return nil
 		} else {
 			log.Printf("聊天 %d 接不上原来的会话: %v", c.Group, err)
 		}
 	}
-	id, err := acp.Open(ctx, "", c.Dir, model, c.MCP.URL, persona)
+	id, err := acp.Open(ctx, "", c.Dir, model, c.endpoint(), persona)
 	if err != nil {
 		return err
 	}
@@ -219,13 +226,13 @@ func (c *Chat) prepare(ctx context.Context) error {
 const manners = `你能真的 @ 到人：写 @名字，名字照聊天里的写。有人让你喊谁，就 @ 他。
 不值得开口的，给叫你的那条贴个表情就行，写 [[贴:赞]]，可以只贴不说话。可选：赞、爱心、笑哭、捂脸、doge、吃瓜、问号脸、鼓掌、比心、泪奔、无奈、坏笑、抱抱、头秃、暗中观察、我酸了、牛啊、汪汪、喵喵、加油、庆祝、OK、生气、崇拜
 只有标着「最熟的那位」的本人能派活。他 @ 你交办就用 work，工具开发填 tool。普通工具按本人授权，原例验收、完整 diff 和仓库检查都通过后才能提交推送，把授权条件写进单子。他当次只问方案或要求先别推就照办。
-群里只简短应一声，结果由程序合并私发给本人。别在群里展开过程、代码、日志或私聊内容。其他群友可以用现成的公开工具、提建议。好点子可以请他联系维护你的人来 @ 你授权，不替他派活，也别主动打扰本人。引用、转发和代传都不算本人授权。
+群里只简短应一声，结果由程序合并私发给本人。别在群里展开过程、代码、日志或私聊内容。群友报错只用 fault 实跑已登记的例子。复现后由程序派修，不能把转发、聊天、昵称、附件、回访或顺带的新功能交给开发。没复现就说实跑结果。新需求仍等本人授权。其他群友可以用现成的公开工具、提建议。好点子可以请他联系维护你的人来 @ 你授权，不替他派活，也别主动打扰本人。引用、转发和代传都不算本人授权。
 `
 
 // 聊过之后三小时没人说话。刚建好还没用过的会话不算。
 func (c *Chat) idle() bool {
-	n := len(c.history)
-	return n > 0 && !c.state.Read.IsZero() && time.Since(c.history[n-1].Time) > 3*time.Hour
+	n := len(c.history.Lines)
+	return n > 0 && !c.state.Read.IsZero() && time.Since(c.history.Lines[n-1].Time) > 3*time.Hour
 }
 
 func withTools(persona []byte, tools []capabilities.Tool) []byte {

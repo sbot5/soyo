@@ -79,16 +79,23 @@ func run() error {
 		return err
 	}
 	for _, id := range ids {
-		ch := &infra.Inbox{Ready: make(chan struct{}, 1)}
-		in[id] = ch
-		c := mind.Chat{Config: cfg, Private: in[0], Notes: memory.Notes{Home: home, Group: id}, MCP: mcp[id], QQ: qq, Agents: agents, Dir: guests, Sessions: sessions}
+		in[id] = &infra.Inbox{Ready: make(chan struct{}, 1)}
+	}
+	base := mind.Chat{Config: cfg, Private: in[0], Notes: memory.Notes{Home: home}, QQ: qq, Agents: agents, Sessions: sessions}
+	if err := base.Restore(in); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		ch := in[id]
+		c := base
+		c.Group, c.MCP, c.Dir = id, mcp[id], guests
 		if id == 0 {
 			c.Dir = work
 		} else {
 			ch.Extra = &infra.Inbox{Ready: make(chan struct{}, 1)}
 			extra := c
 			extra.Primary, extra.MCP = ch, mcp[-id]
-			wg.Go(func() { extra.Run(ch.Extra, nil) })
+			wg.Go(func() { extra.Run(ch.Extra, memory.History{}) })
 		}
 		wg.Go(func() { c.Run(ch, history[id]) })
 	}
@@ -97,7 +104,8 @@ func run() error {
 	} else {
 		ctx, cancel := context.WithCancel(context.Background())
 		if mcp[life] != nil {
-			c := mind.Chat{Config: cfg, Private: in[0], Notes: memory.Notes{Home: home}, MCP: mcp[life], QQ: qq, Agents: agents}
+			c := base
+			c.MCP = mcp[life]
 			wg.Go(func() {
 				if e := c.Live(ctx, in); e != nil {
 					log.Printf("自主生活已停止：%v", e)
@@ -134,8 +142,9 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	if cfg.Owner <= 0 || cfg.Models[cfg.Model] == "" || len(cfg.Names) == 0 || slices.Contains(cfg.Names, "") || slices.Contains(cfg.Groups, 0) {
 		return cfg, errors.New("config.json 里的 owner、models、model、names 或 groups 不对")
 	}
-	for _, dir := range cfg.Tools {
-		if _, err := os.Stat(dir); err != nil {
+	for i, dir := range cfg.Tools {
+		cfg.Tools[i], err = filepath.EvalSymlinks(dir)
+		if err != nil {
 			return cfg, err
 		}
 	}

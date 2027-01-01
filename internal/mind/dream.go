@@ -26,7 +26,7 @@ func (c Chat) dream() error {
 	defer cancel()
 	history, err := memory.Recent(filepath.Join(c.Home, "journal"), 2000, time.Now().Add(-24*time.Hour))
 	c.history = history[c.Group]
-	if err != nil || len(c.history) == 0 {
+	if err != nil || len(c.history.Lines) == 0 {
 		return err
 	}
 	persona, err := os.ReadFile(filepath.Join(c.Home, "mind/dream.md"))
@@ -44,7 +44,7 @@ func (c Chat) dream() error {
 		return err
 	}
 	c.state = Session{}
-	if c.state.ID, err = c.acp.Open(ctx, "", c.Dir, c.Heavy, c.MCP.URL, persona); err != nil {
+	if c.state.ID, err = c.acp.Open(ctx, "", c.Dir, c.Heavy, c.endpoint(), persona); err != nil {
 		return err
 	}
 	text, _ := c.unread()

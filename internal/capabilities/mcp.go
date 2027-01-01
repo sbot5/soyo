@@ -18,6 +18,7 @@ type object map[string]any
 type Call struct {
 	Name      string
 	Arguments json.RawMessage
+	Route     string             `json:"-"`
 	Reply     chan []infra.Block `json:"-"`
 }
 
@@ -83,6 +84,7 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result["tools"] = list
 	case "tools/call":
 		call := req.Params.Call
+		call.Route = r.URL.RawQuery
 		call.Reply = make(chan []infra.Block, 1)
 		select {
 		case m.Calls <- call:

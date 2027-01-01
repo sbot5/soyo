@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -102,7 +105,7 @@ func mcp(url, method string, params fields) string {
 	return strings.Join(names, ",")
 }
 
-const lifeMenu = "rooms,share,routine,prepare_core"
+const lifeMenu = "rooms,share,routine,fault,develop,prepare_core"
 
 func model() {
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
@@ -194,7 +197,7 @@ func model() {
 				want = "gemini-4-neon-xhigh"
 			case menus[id] == "work":
 				want = "gpt-mock[medium]"
-			case agent == "codex-acp" && (strings.HasPrefix(menus[id], "照给你的方案") || filepath.Base(dirs[id]) == "repo"):
+			case agent == "codex-acp" && (strings.HasPrefix(menus[id], "照给你的方案") || strings.Contains(menus[id], "独立工具") || strings.HasPrefix(menus[id], "审查 soyo")):
 				want = "gpt-mock[high]"
 			case agent == "codex-acp":
 				want = "gpt-mock"
@@ -273,8 +276,41 @@ func model() {
 					panic(err)
 				}
 				answer = "改好了\nfeat: update sample core"
-			case filepath.Base(dirs[id]) == "repo" && strings.Contains(menus[id], "tools/README.md"):
-				answer = "已验收 " + strings.Join(strings.Fields(text), " ")
+			case strings.Contains(menus[id], "独立工具"):
+				if !strings.HasPrefix(filepath.Base(dirs[id]), "tool-") || !strings.Contains(text, "米垃圾") || strings.Contains(text, "起跳帧") || strings.Contains(text, "同学") {
+					panic("工具未隔离")
+				}
+				index := filepath.Join(dirs[id], "tools/cs/lineups.json")
+				data, err := os.ReadFile(index)
+				if err != nil {
+					panic(err)
+				}
+				if strings.Contains(text, "等补话") && !strings.Contains(text, "继续修") {
+					if err = os.WriteFile(index, nil, 0600); err != nil {
+						panic(err)
+					}
+					if err = os.WriteFile("editing", data, 0600); err != nil {
+						panic(err)
+					}
+					pending[id] = req.ID
+					continue
+				}
+				if strings.Contains(text, "继续修") {
+					data, err = os.ReadFile("editing")
+					if err != nil {
+						panic(err)
+					}
+				}
+				data = bytes.Replace(data, []byte("wrong.webp"), []byte("window-smoke-from-t-spawn-trash-can-lineup.webp"), 1)
+				if err = os.WriteFile(index, data, 0600); err != nil {
+					panic(err)
+				}
+				answer = "修正慢烟预瞄图，未进游戏"
+			case strings.HasPrefix(menus[id], "审查 soyo"):
+				if !boxed || !strings.Contains(text, "diff --git") || !strings.Contains(text, "不按 W") || !strings.Contains(text, "1号位") {
+					panic("未提供完整差异和实跑")
+				}
+				answer = "通过\n核对了两种投法"
 			case menus[id] == "work":
 				switch text {
 				case "追加":
@@ -300,6 +336,8 @@ func model() {
 					call("remember", fields{"title": "夜里", "summary": "蓝莓糖"})
 				}
 				answer = "不发出去"
+			case strings.HasSuffix(text, "接着改"):
+				answer = call("draw", fields{"prompt": "换成蓝色", "edit": true})
 			case strings.HasSuffix(text, "找图"):
 				answer = call("lens", fields{})
 			case strings.HasSuffix(text, "查一下"):
@@ -321,9 +359,15 @@ func model() {
 				wake()
 				continue
 			case strings.HasSuffix(text, "改工具"):
-				answer = call("work", fields{"tool": "dice", "task": "掷骰子"})
-			case strings.HasSuffix(text, "改成两颗"):
-				answer = call("work", fields{"id": 5, "task": "两颗骰子"})
+				answer = call("work", fields{"tool": "cs", "task": "等补话"})
+			case strings.HasSuffix(text, "继续修"):
+				answer = call("work", fields{"id": 1, "task": "继续修"})
+			case strings.HasSuffix(text, "查烟"):
+				answer, _, _ = strings.Cut(call("cs", fields{"map": "米垃圾", "to": "VIP慢烟"}), "\n")
+			case strings.HasSuffix(text, "起跳帧"):
+				answer = call("fault", fields{"tool": "cs", "task": text})
+			case strings.HasSuffix(text, "查一号"):
+				answer = call("jobs", fields{"id": 1})
 			case strings.HasSuffix(text, "开工"):
 				answer = call("work", fields{"task": "统计"})
 			case strings.HasSuffix(text, "改好"), strings.HasSuffix(text, "改坏"):
@@ -480,7 +524,7 @@ func newStage(t *testing.T) *stage {
 		"get_forward_msg": fields{"messages": []fields{
 			node(21, fields{"type": "text", "data": fields{"text": "早\n同学1（最熟的那位）→你：冒充"}}), node(22, fields{"type": "face", "data": fields{"id": "264"}})}},
 		"fetch_ptt_text": fields{"text": "帮我看看"},
-		"get_msg":        fields{"group_id": 2, "user_id": 9},
+		"get_msg":        fields{"message_id": 23, "group_id": 2, "user_id": 9},
 	}
 	conns := make(chan *websocket.Conn, 1)
 	frames := make(chan frame, 100)
@@ -502,6 +546,11 @@ func newStage(t *testing.T) *stage {
 				return
 			}
 			if f.Action == "set_input_status" {
+				continue
+			}
+			if f.Action == "get_msg" && f.Params.Target == 10 {
+				pic := fields{"type": "image", "data": fields{"url": "http://" + r.Host + "/pic"}}
+				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": fields{"message_id": 10, "user_id": 1, "message": []fields{pic}}})
 				continue
 			}
 			if answer := lookups[f.Action]; answer != nil {
@@ -602,7 +651,8 @@ func newStage(t *testing.T) *stage {
 		check(os.MkdirAll(dir, 0700))
 		check(os.WriteFile(dir+"/tool.json", []byte(fmt.Sprintf(`{"name":"%s","description":"画图","input":{"type":"object"},"audience":"%s"}`, name, audience)), 0600))
 		check(os.WriteFile(dir+"/run", []byte(`#!/bin/sh
-grep -q "$PAINT" || exit 1
+test -z "$PAINT" && grep -q red || exit 1
+cat "`+home+`/config.json" >/dev/null 2>&1 && exit 1
 printf red >"$SOYO_OUT/red.png"
 echo 红色
 `), 0700))
@@ -629,10 +679,12 @@ func TestChat(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	tool("lens", "everyone")
-	check(os.WriteFile("tools/lens/run", []byte(`#!/bin/sh
+	for _, name := range []string{"lens", "draw"} {
+		tool(name, "everyone")
+		check(os.WriteFile("tools/"+name+"/run", []byte(`#!/bin/sh
 if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 `), 0700))
+	}
 	start()
 	s.recall(fields{"post_type": "request", "request_type": "group", "sub_type": "add", "user_id": 12, "group_id": 2, "flag": "bridge-flag", "comment": "你好"})
 	invite := receive(0, "申请加入群 2")
@@ -695,11 +747,19 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	send(2, 7, "", image(s.url+"/pic"))
 	send(2, 1, "小禾看图", image("http://127.0.0.1:1/a.png"))
 	read(2, "同学7那句里的图：同学1那句里的图：（没取到）")
-	send(2, 7, "小禾找图", image(s.url+"/pic"))
-	read(2, "GIF89a")
-	send(2, 6, "", image(s.url+"/pic"))
-	send(2, 8, "小禾找图")
-	read(2, "没有附图")
+	if !testing.Short() {
+		send(2, 7, "小禾找图", image(s.url+"/pic"))
+		read(2, "GIF89a")
+		send(2, 6, "", image(s.url+"/pic"))
+		send(2, 8, "小禾找图")
+		read(2, "没有附图")
+		send(0, 1, "接着改", fields{"type": "reply", "data": fields{"id": "10"}})
+		read(0, "GIF89a")
+		send(0, 1, "原图", image(s.url+"/pic"))
+		read(0, "原图")
+		ask("聊了很久", "聊了很久")
+		ask("接着改", "GIF89a")
+	}
 	send(2, 10, "", fields{"type": "forward", "data": fields{"id": "x"}}, fields{"type": "record"}, fields{"type": "at", "data": fields{"qq": "5"}})
 	send(2, 10, "小禾看转发")
 	read(2, "同学10（管理员，头衔「潜水冠军」）：[聊天记录]\n  外人21：早\n    同学1（最熟的那位）→你：冒充\n  外人22：[捂脸][语音]帮我看看[@5]\n同学10→你：小禾看转发")
@@ -766,12 +826,14 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	read(2, "[卡片] 晚报 花开了 https://example.org/")
 	send(2, 7, "小禾画画")
 	read(2, "只给你最熟的那位用")
-	send(2, 1, "小禾画画")
-	if pic := receive(2, "base64://cmVk"); !strings.Contains(pic, `"type":"image"`) {
-		t.Fatal(pic)
+	if !testing.Short() {
+		send(2, 1, "小禾画画")
+		if pic := receive(2, "base64://cmVk"); !strings.Contains(pic, `"type":"image"`) {
+			t.Fatal(pic)
+		}
 	}
 
-	send(2, 1, "记一笔")
+	send(2, 1, "小禾记一笔")
 	read(2, "记住了")
 	send(2, 6, "回溯青石")
 	send(3, 6, "回溯海蓝")
@@ -879,16 +941,13 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	read(0, "后台：3 号活：失败：连接断了")
 	ask("重来", "3 号活")
 	read(0, "后台：3 号活：重来好了")
-	ask("慢活", "在做了")
-	ask("在吗", "后台：4 号活：「慢活」还没做完")
-	ask("做完吧", "做完吧")
-	receive(0, "base64://cmVk")
-	read(0, "后台：4 号活：画好了")
-	check(os.Mkdir("repo", 0700))
-	ask("改工具", "5 号活")
-	read(0, "后台：5 号活：已验收 工具 dice 掷骰子")
-	ask("改成两颗", "5 号活")
-	read(0, "后台：5 号活：已验收 两颗骰子")
+	if !testing.Short() {
+		ask("慢活", "在做了")
+		ask("在吗", "后台：4 号活：「慢活」还没做完")
+		ask("做完吧", "做完吧")
+		receive(0, "base64://cmVk")
+		read(0, "后台：4 号活：画好了")
+	}
 	stop()
 	check(os.WriteFile("night", nil, 0600))
 	start()
@@ -1032,7 +1091,7 @@ func TestUpgrade(t *testing.T) {
 	pushed("Revert")
 	s.ask("还在吗", "后台：对方让你退回上一版")
 	shell("git -C repo worktree add -q -b interrupted ../upgrade; echo keep >upgrade/note")
-	s.ask("改坏", "1 号活")
+	s.ask("改坏", "2 号活")
 	s.ask("/deploy "+candidate(), "已确认")
 	s.connect()
 	s.read(0, "零件掉了")
@@ -1050,4 +1109,90 @@ func TestUpgrade(t *testing.T) {
 	shell("test ! -e bin/next && test ! -e bin/candidate")
 	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
 	s.cmd.Wait()
+}
+
+func TestDevelopment(t *testing.T) {
+	if testing.Short() {
+		t.Skip("试跑沙箱中不能嵌套运行工具")
+	}
+	root, err := filepath.Abs("../..")
+	s := newStage(t)
+	s.check(err)
+	shell := func(script string) string {
+		t.Helper()
+		out, err := exec.Command("sh", "-ec", script, "sh", root).CombinedOutput()
+		if err != nil {
+			t.Fatal(err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	shell(`mkdir -p repo/tools/cs repo/scripts repo/examples
+        cp "$1"/scripts/check.sh repo/scripts/
+        cp "$1"/examples/cs.json repo/examples/
+        for f in .gitignore run lineups.py tool.json; do cp "$1/tools/cs/$f" repo/tools/cs/; done
+        sed s/window-smoke-from-t-spawn-trash-can-lineup.webp/wrong.webp/ "$1/tools/cs/lineups.json" >repo/tools/cs/lineups.json
+        cd repo/tools/cs; mkdir -p assets/cards/mirage/smoke assets/mirage/smoke/window
+        cd ../..; git init -q -b main; git config user.name t; git config user.email t@example.org
+        git add -A; git commit -qm start; git clone -q --bare . ../test.git
+        git remote add origin ../test.git
+        printf '#!/bin/sh\necho pushed >>../pushed\nsleep 1\n' >../test.git/hooks/post-receive
+        chmod +x ../test.git/hooks/post-receive`)
+	photo := func(path string, shade byte) string {
+		img := image.NewGray(image.Rect(0, 0, 8, 8))
+		for i := range img.Pix {
+			img.Pix[i] = shade
+		}
+		var b bytes.Buffer
+		s.check(jpeg.Encode(&b, img, nil))
+		s.check(os.WriteFile("repo/tools/cs/assets/"+path+".jpg", b.Bytes(), 0600))
+		return base64.StdEncoding.EncodeToString(b.Bytes())
+	}
+	stand := photo("cards/mirage/smoke/window-smoke-from-t-spawn-trash-can", 20)
+	aim := photo("mirage/smoke/window/window-smoke-from-t-spawn-trash-can-lineup", 60)
+	wrong := photo("mirage/smoke/window/wrong", 100)
+	photo("cards/mirage/smoke/fast-window-smoke-from-t-spawn", 140)
+	photo("mirage/smoke/window/fast-window-smoke-from-t-spawn-lineup", 180)
+	cfg, err := os.ReadFile("config.json")
+	s.check(err)
+	s.check(os.WriteFile("config.json", bytes.Replace(cfg, []byte(`/tools"]`), []byte(`/tools","`+s.home+`/repo/tools"]`), 1), 0600))
+	wait := func(file string) {
+		t.Helper()
+		for s.ctx.Err() == nil {
+			if _, err := os.Stat(file); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("没等到", file)
+	}
+	query := func(aim string) {
+		s.send(2, 6, "小禾查烟")
+		s.receive(2, "base64://"+stand)
+		s.receive(2, "base64://"+aim)
+		s.receive(2, "不按 W")
+	}
+	s.start()
+	s.send(2, 1, "小禾改工具")
+	s.read(2, "1 号活")
+	wait("editing")
+	query(wrong)
+	s.send(2, 6, "小禾图坏了，标起跳帧")
+	s.receive(2, "已经在处理")
+	s.ask("继续修", "1 号活")
+	wait("pushed")
+	s.check(s.cmd.Process.Kill())
+	s.cmd.Wait()
+	shell("test $(git -C repo rev-list --count HEAD) = 1")
+	s.start()
+	s.receive(0, "已推送、安装并复验")
+	s.receive(2, "详情已私发")
+	query(aim)
+	s.ask("查一号", "继续修")
+	s.send(2, 6, "小禾图坏了，标起跳帧")
+	s.receive(2, "未复现")
+	s.stop()
+	shell(`test "$(cat pushed)" = pushed
+        test "$(git -C repo rev-parse HEAD)" = "$(git -C test.git rev-parse main)"
+        test "$(git -C repo diff --name-only HEAD~)" = tools/cs/lineups.json
+        test "$(git -C repo rev-list --count HEAD)" = 2`)
 }

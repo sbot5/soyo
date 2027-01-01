@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -17,6 +18,7 @@ type Line struct {
 	Called      bool     `json:",omitempty"` // 是对她说的
 	Status      string   `json:",omitempty"`
 	ID          int64    `json:",omitempty"` // QQ 的消息号，对方撤回时靠它找
+	ImageFor    int64    `json:",omitempty"` // 直接附图的人，或这张绘图的请求人。原图不落盘
 	Images      []string `json:"-"`          // 图的网址很快失效，不落盘
 }
 
@@ -56,13 +58,56 @@ func (l Line) Erase(dir string) error {
 	return err
 }
 
+const referenceAge = 3 * time.Hour
+
+func (l Line) Available() bool { return l.ID != 0 && time.Since(l.Time) <= referenceAge }
+
+type History struct {
+	Lines, Older []Line
+}
+
+// 超出原文窗口时，只为每人保留最近的原图和成图记录，不留链接。
+func (h *History) Add(l Line, limit int) {
+	h.Lines = append(h.Lines, l)
+	if len(h.Lines) <= limit {
+		return
+	}
+	old := h.Lines[0]
+	h.Lines = h.Lines[1:]
+	if old.ImageFor == 0 || !old.Available() {
+		return
+	}
+	h.Older = slices.DeleteFunc(h.Older, func(x Line) bool {
+		return time.Since(x.Time) > referenceAge || x.ImageFor == old.ImageFor && x.User == old.User
+	})
+	old.Images = nil
+	h.Older = append(h.Older, old)
+}
+
+// 聊天里只认请求人自己的直接附图和给他画的图。
+func (h History) Drawings(user int64) (original, result Line) {
+	for _, rows := range [][]Line{h.Older, h.Lines} {
+		for _, l := range rows {
+			if l.ImageFor != user || !l.Available() {
+				continue
+			}
+			if l.User == 0 {
+				result = l
+			} else {
+				original = l
+			}
+		}
+	}
+	return
+}
+
 // Recent 取每个聊天最近 limit 条，只翻最近七个有记录的日子。
-func Recent(dir string, limit int, since time.Time) (map[int64][]Line, error) {
+func Recent(dir string, limit int, since time.Time) (map[int64]History, error) {
 	files, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 	if err != nil {
 		return nil, err
 	}
-	history := map[int64][]Line{}
+	history := map[int64]History{}
 	for _, file := range files[max(0, len(files)-7):] {
 		if err := read(file, history, limit, since); err != nil {
 			return nil, err
@@ -71,7 +116,7 @@ func Recent(dir string, limit int, since time.Time) (map[int64][]Line, error) {
 	return history, nil
 }
 
-func read(file string, history map[int64][]Line, limit int, since time.Time) error {
+func read(file string, history map[int64]History, limit int, since time.Time) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
@@ -87,8 +132,9 @@ func read(file string, history map[int64][]Line, limit int, since time.Time) err
 		if l.Time.IsZero() || l.Time.Before(since) {
 			continue
 		}
-		lines := append(history[l.Group], l)
-		history[l.Group] = lines[max(0, len(lines)-limit):]
+		h := history[l.Group]
+		h.Add(l, limit)
+		history[l.Group] = h
 	}
 	return s.Err()
 }

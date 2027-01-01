@@ -1,6 +1,7 @@
 package mind
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -80,7 +81,7 @@ func (c *Chat) upgrade(o order) (string, error) {
 		}
 		j.mu.Lock()
 		defer j.mu.Unlock()
-		if !j.over() || j.plan == "" {
+		if !j.over() || j.Plan == "" {
 			return "", fmt.Errorf("%d 号活没有等着点头的方案。还在写就等它来报，要接着改就用 work 补话", o.ID)
 		}
 	}
@@ -90,13 +91,16 @@ func (c *Chat) upgrade(o order) (string, error) {
 	}
 	if o.ID == 0 {
 		first, _, _ := strings.Cut(o.Task, "\n")
-		j := &job{core: true, first: "改自己：" + first}
+		j := &job{ticket: ticket{Core: true, Hold: o.Hold != nil && *o.Hold, First: "改自己：" + first}}
 		j.do = c.plan(j, o)
-		return c.assign(j, o.Task), nil
+		return c.assign(j, o.Task)
 	}
-	ask := j.plan + o.Task
-	c.build(j, o.Hold)
-	return c.assign(j, ask), nil
+	ask := j.Plan + o.Task
+	if o.Hold != nil {
+		j.Hold = *o.Hold
+	}
+	c.build(j)
+	return c.assign(j, ask)
 }
 
 // plan 让 Neon 出方案，等本人点头。一开始就说了直接做的，接着就动手。
@@ -108,53 +112,68 @@ func (c *Chat) plan(j *job, o order) func(context.Context, []infra.Block) error 
 		if err := c.speak(ctx, j, blocks); err != nil {
 			return err
 		}
-		j.plan = j.words
+		j.Plan = j.words
 		if !o.Go {
 			return nil
 		}
-		ask := []infra.Block{{Type: "text", Text: j.plan}}
-		c.build(j, o.Hold)
+		ask := []infra.Block{{Type: "text", Text: j.Plan}}
+		c.build(j)
 		return j.do(ctx, ask)
 	}
 }
 
 // 出方案前就占住名额，自动开发一直持有到试跑结束。本人只问方案则在方案写完时释放。
-var building sync.Mutex
-var switching sync.Mutex // 退版可以等一次合并完成，不能等整轮模型开发
+var building = make(chan struct{}, 1)
+var coreChanged chan struct{} // switching 锁下通知暂缓发布的工具
+var switching sync.Mutex      // 退版可以等一次合并完成，不能等整轮模型开发
 
 func (c *Chat) reserveCore() (err error) {
-	if !building.TryLock() {
+	select {
+	case building <- struct{}{}:
+	default:
 		return errors.New("正在准备另一处核心改动")
 	}
 	defer func() {
 		if err != nil {
-			building.Unlock()
+			<-building
 		}
 	}()
+	pending, err := c.pendingCore()
+	if pending {
+		return errors.New("已有候选版在等确认、切换或观察")
+	}
+	return err
+}
+
+func (c *Chat) pendingCore() (bool, error) {
 	for _, name := range []string{"candidate", "next"} {
-		if _, e := os.Lstat(filepath.Join(c.Home, "bin", name)); e == nil {
-			return errors.New("已有候选版在等确认或切换")
-		} else if !os.IsNotExist(e) {
-			return e
+		if _, err := os.Lstat(filepath.Join(c.Home, "bin", name)); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, err
 		}
 	}
-	old, e := last(c.Home)
-	if e != nil && !os.IsNotExist(e) {
-		return e
+	r, err := last(c.Home)
+	if os.IsNotExist(err) {
+		return false, nil
 	}
-	if e == nil && !old.Merged {
-		return errors.New("上次换的新版还没站稳")
+	return err == nil && !r.Merged, err
+}
+
+func releaseTools() {
+	if coreChanged != nil {
+		close(coreChanged)
+		coreChanged = nil
 	}
-	return nil
 }
 
 // build 让 j 换成动手的：第一次开一份干净的工作区，以后补话接着改，每次改完都重新验收。
-func (c *Chat) build(j *job, hold bool) {
-	j.session, j.plan = "", ""
-	r := release{Hold: hold}
+func (c *Chat) build(j *job) {
+	j.Session, j.Plan = "", ""
+	var r release
 	var room string
 	j.do = func(ctx context.Context, blocks []infra.Block) (err error) {
-		if j.session == "" {
+		if j.Session == "" {
 			if r.From, err = c.git(ctx, "rev-parse", "HEAD"); err != nil {
 				return err
 			}
@@ -206,6 +225,7 @@ func (c *Chat) build(j *job, hold bool) {
 		if r.Binary, err = fingerprint(program); err != nil {
 			return err
 		}
+		r.Hold = j.Hold
 		if err = r.save(version); err != nil {
 			return err
 		}
@@ -223,10 +243,12 @@ func (c *Chat) build(j *job, hold bool) {
 
 // decide 的入口只接本人在 QQ 私聊直接发的文字。候选文件跨重启保留，run.sh 看不见它。
 func (c *Chat) decide(ctx context.Context, id string, deploy bool) (string, error) {
-	if !building.TryLock() {
+	select {
+	case building <- struct{}{}:
+	default:
 		return "还在检查候选版", nil
 	}
-	defer building.Unlock()
+	defer func() { <-building }()
 	switching.Lock()
 	defer switching.Unlock()
 	bin := filepath.Join(c.Home, "bin")
@@ -246,7 +268,11 @@ func (c *Chat) decide(ctx context.Context, id string, deploy bool) (string, erro
 		return fmt.Sprintf("版本号不符，当前候选版 %.12s", r.To), nil
 	}
 	if !deploy {
-		return "已放弃候选版 " + id, os.Remove(candidate)
+		if err = os.Remove(candidate); err != nil {
+			return "", err
+		}
+		releaseTools()
+		return "已放弃候选版 " + id, nil
 	}
 	head, err := c.git(ctx, "rev-parse", "HEAD")
 	if err != nil {
@@ -304,7 +330,9 @@ func (c *Chat) back() string {
 	// 这句不经过模型，记一笔她才知道自己退了
 	err = c.record(memory.Line{User: -1, Name: "后台", Text: "对方让你退回上一版，上次改核心的那处已经撤掉了"})
 	if r.Merged {
+		installation.Lock()
 		_, e := c.git(context.Background(), "revert", "--no-edit", r.From+".."+r.To)
+		installation.Unlock()
 		if e == nil && !r.Hold {
 			_, e = c.git(context.Background(), "push")
 		}
@@ -363,12 +391,15 @@ func (c *Chat) settle() error {
 	time.AfterFunc(Stable, func() {
 		switching.Lock()
 		defer switching.Unlock()
+		defer releaseTools()
 		active, err := last(c.Home)
 		if os.IsNotExist(err) || err == nil && active.To != r.To {
 			return
 		} // 已退版
 		if err == nil {
-			_, err = c.git(context.Background(), "merge", "--ff-only", r.To)
+			installation.Lock()
+			_, err = c.git(context.Background(), "merge", "--ff-only", "--no-overwrite-ignore", r.To)
+			installation.Unlock()
 		}
 		if err == nil {
 			r.Merged = true
@@ -393,7 +424,7 @@ func (c *Chat) git(ctx context.Context, args ...string) (string, error) {
 func output(ctx context.Context, dir, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	if name == "git" && args[0] != "push" {
+	if name == "git" && args[0] != "push" && args[0] != "ls-remote" && args[0] != "remote" {
 		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	}
 	return commandOutput(cmd)
@@ -401,10 +432,12 @@ func output(ctx context.Context, dir, name string, args ...string) (string, erro
 
 func commandOutput(cmd *exec.Cmd) (string, error) {
 	cmd.WaitDelay = time.Second
-	data, err := cmd.CombinedOutput()
-	text := strings.TrimSpace(string(data))
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	data, err := cmd.Output()
+	text := strings.TrimSuffix(string(data), "\n")
 	if err != nil {
-		lines := strings.Split(text, "\n")
+		lines := strings.Split(strings.TrimSpace(text+"\n"+stderr.String()), "\n")
 		err = fmt.Errorf("%s：%v\n%s", filepath.Base(cmd.Path), err, strings.Join(lines[max(0, len(lines)-15):], "\n"))
 	}
 	return text, err
