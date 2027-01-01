@@ -61,6 +61,7 @@ Each invocation runs in a macOS sandbox. A new tool can read its own directory a
 | `voice` | Read the virtual environment, model and `data/chat.wav` and `data/chat.txt` under `SOYO_TTS`. Use the local Python runtime, Metal and IOSurface shared events, offline. |
 | `github`, `meme`, `x` | Outbound web requests. |
 | `haidou` | Web requests to fixed public data sources only. Never accept a user-supplied URL. Read and write its own `SOYO_DATA` directory, with no execute grant or access to the parent. No chat context. |
+| `haidou_player` | Current chat identity and its own persistent directory. No network or attachments. |
 | `wanmei` | Web requests and the configured `SOYO_WANMEI_TOKEN` and `SOYO_WANMEI_STEAMID`. |
 | `bili`, `douyin` | Web requests, the parent directory listing, `frames.py`, Homebrew ffmpeg and its CA bundle. |
 | `reverse`, `web`, `xiaoheihe` | Web requests, Homebrew uv and its managed Python. Each tool has a separate writable dependency cache under `~/Library/Caches/soyo/uv/<name>`. Only `web` and `xiaoheihe` can launch the installed Playwright browser and register or look up its Chromium process ports. |
@@ -68,7 +69,7 @@ Each invocation runs in a macOS sandbox. A new tool can read its own directory a
 
 The network grant allows outbound TCP and DNS resolution. It blocks outbound connections to localhost but does not isolate the entire LAN. Check public addresses in tools that fetch user-supplied URLs.
 
-Storage and chat context require separate grants. No tool currently receives the four chat variables. The core derives them from QQ events and refuses calls to context-enabled tools when multiple senders trigger one turn. Never take identity from prompts, arguments or configuration. A tool with both network and chat access must never send QQ identities, group IDs or mentions to external services.
+Storage and chat context require separate grants. Only `haidou_player` receives the four chat variables. The core derives them from QQ events and refuses calls to context-enabled tools when multiple senders trigger one turn. Never take identity from prompts, arguments or configuration. A tool with both network and chat access must never send QQ identities, group IDs or mentions to external services.
 
 The sandbox isolates tools. All chats using a tool share its directory. Keep group data separate by chat type and group ID. Scope personal data to the verified sender. Bind and unbind accounts only for `SOYO_USER_ID`. Refuse personal reads and writes when it is empty.
 
@@ -78,10 +79,22 @@ Tools have no test files. Run it once by hand and look at what comes out.
 
 ## ARAM Mayhem
 
-`haidou` uses [AramHex](https://github.com/czgreat/aramhex-data) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Credit the source and use it only for noncommercial purposes. The tool reads the normal ruleset for mainland China, checks each file against the published SHA-256 and checks for a new snapshot hourly on demand. Group members share public statistics only. It has no player lookup or account binding.
+`haidou` uses [AramHex](https://github.com/czgreat/aramhex-data) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Credit the source and use it only for noncommercial purposes. The tool reads the normal ruleset for mainland China, checks each file against the published SHA-256 and checks for a new snapshot hourly on demand. It receives neither player bindings nor QQ identity.
 
 - Use `{}` for the top ten champions by win rate. Set `hero` to a Chinese name, title or supported nickname for the rank, options by rarity and three-item builds.
 - For up to three choices, pass their names in `augments` alongside `hero`. The chat model reads the screenshot. The tool receives names only. It ranks choices by historical outcomes with that champion, excludes small samples and reports sample sizes. Compare playstyles and team needs. End-of-game holdings alone cannot show what caused a win.
+
+### Player links and group bindings
+
+`haidou_player` builds a direct [ARAMKit link](https://aramkit.cn/zh-CN/rating) for a mainland China game name and five-digit tag. It never fetches a record. Opening the link sends the game name and tag to ARAMKit. Keep the link intact and do not infer results from it. For screenshots, the chat model reads only the requested player's visible Mayhem results. It sends one win or loss per distinct game to `summary`, adding kills/deaths/assists only for complete rows. The win rate covers visible results only. Totals state how many rows had all three numbers. Neither links nor summaries write a binding.
+
+- `{"action":"player","game_id":"Test Dummy#00001"}` works without a binding, including in private. It never changes a binding.
+- `bind` with `game_id` sets or replaces the sender's one ID in this group. This is a self-declared ID. It becomes visible to group members who mention the sender. `unbind` removes only that binding.
+- `self` uses the sender's binding. `mention` requires one directly mentioned member. Mention soyo as well to trigger the request. Do not supply a QQ number or a group ID.
+
+For `bind` and `unbind`, pass the signed message number as `source`. The core checks the current sender's direct request, the requested operation, and the full game ID against the message text. Use the explicit phrasing in the tool description. Quotes, forwards and other speakers' unread lines cannot authorize changes. The tool gets no message body. Names can contain spaces and punctuation, subject to display safety checks.
+
+Only a triggered group turn with one sender can use stored bindings. They live in `$SOYO_HOME/tool-data/haidou_player/bindings.db`, keyed by group and sender. The online statistics tool cannot read them.
 
 ## Lookups and images
 

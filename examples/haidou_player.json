@@ -1,0 +1,4 @@
+[
+  {"input": {"action": "player", "game_id": "Test Dummy's+#00001"}, "want": ["https://aramkit.cn/zh-CN/rating?gameName=Test+Dummy%27s%2B&tagLine=00001"]},
+  {"input": {"action": "summary", "games": ["胜 8/3/12", "负 4/6/9", "胜"]}, "want": ["3 局，2 胜 1 负", "66.7%", "2 局可读", "12/9/21"]}
+]

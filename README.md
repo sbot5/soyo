@@ -173,7 +173,7 @@ This requires a clean `main` in `~/soyo/repo`, a local Git author, push access t
 
 This needs a clone at `~/soyo/repo`, a repository-local Git author, Python 3, cached Go dependencies and the matching `scripts/run.sh` installed at `~/soyo/bin/run.sh`. Install the launcher with this core. Older launchers expect a single binary at `next`. Before switching launchers, finish any pending upgrade and set aside old release files in `bin/` (including `last`, `next`, `release.json`, `candidate`, `candidate.json` and `broken`). The running program is `bin/current/soyo`, starting with `current` pointing at the initial `bin/` directory.
 
-For public lookups, [ARAM Mayhem statistics](tools/README.md#aram-mayhem), image tools and CS2 setup, see [tools/README.md](tools/README.md). Anyone in an enabled group can request a reading. The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
+For public lookups, [ARAM Mayhem statistics](tools/README.md#aram-mayhem), [player links and group bindings](tools/README.md#player-links-and-group-bindings), image tools and CS2 setup, see [tools/README.md](tools/README.md). Anyone in an enabled group can request a reading. The `voice` tool needs a separate local copy of Qwen3-TTS, with its path in `SOYO_TTS` under `env`. The voice sample is not in this repository.
 
 The owner can have her run commands and change files on this Mac without being asked again. Only set `owner` to someone you trust. Jobs given to Codex run in its own sandbox. When they need to leave it, Codex reviews the request itself and does not ask either.
 

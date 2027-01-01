@@ -333,7 +333,7 @@ collect:
 			if hit && m.User > 0 && m.User != c.Owner && (msg.At || !called) && room.Repeating(m.User) {
 				continue
 			}
-			line := memory.Line{ID: m.ID, Reply: msg.QuotedID, Sources: cited, Indirect: msg.Indirect || msg.Quote != "" && msg.QuotedID == 0, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}
+			line := memory.Line{ID: m.ID, Reply: msg.QuotedID, Sources: cited, Indirect: msg.Indirect || msg.Quote != "" && msg.QuotedID == 0, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: hit, Images: msg.Images}
 			if msg.Direct != "" {
 				line.ImageFor = m.User
 			}
@@ -1072,6 +1072,46 @@ func (c *Chat) drawInput(ctx context.Context, p attachments, raw json.RawMessage
 	return c.QQ.Picture(ctx, c.Group, cmp.Or(ref.User, m.Self), ref.ID)
 }
 
+var bindGame = regexp.MustCompile(`^(?:海斗(?:绑定|改绑)|(?:绑定|改绑)海斗)[ ：:]*([^#＃\r\n]+[#＃][0-9]{5})[。！!]?$`)
+
+// 未读消息里也有旁人的话。只有本轮直接请求的原文能授权修改绑定。
+func (c *Chat) checkBinding(raw json.RawMessage) error {
+	var a struct {
+		Action string
+		Source int64
+		GameID string `json:"game_id"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return err
+	}
+	if a.Action != "bind" && a.Action != "unbind" {
+		return nil
+	}
+	for _, m := range c.calls {
+		if a.Source == 0 || m.ID != a.Source || m.User <= 0 || m.Indirect || m.Quote != "" || m.QuotedID != 0 {
+			continue
+		}
+		text := strings.TrimSpace(m.Written)
+		var prefix string
+		for _, name := range c.Names {
+			if len(name) > len(prefix) && strings.HasPrefix(text, name) {
+				prefix = name
+			}
+		}
+		if prefix != "" {
+			text = strings.TrimLeft(text[len(prefix):], " ,，、:：")
+		}
+		if a.Action == "unbind" {
+			if t := strings.TrimRight(text, "。！!"); t == "解绑海斗" || t == "海斗解绑" {
+				return nil
+			}
+		} else if id := bindGame.FindStringSubmatch(text); id != nil && strings.ReplaceAll(id[1], "＃", "#") == strings.ReplaceAll(a.GameID, "＃", "#") {
+			return nil
+		}
+	}
+	return errors.New("请本人单独发「绑定海斗 游戏名#五位数字」或「解绑海斗」，不要引用或转发。")
+}
+
 func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) []infra.Block {
 	start := time.Now()
 	p := c.media
@@ -1096,6 +1136,9 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) []
 	var err error
 	var drawer int64
 	var drawTimeout time.Duration
+	if call.Name == "haidou_player" && c.Group != 0 && !p.chat.Ambiguous {
+		err = c.checkBinding(call.Arguments)
+	}
 	if call.Name == "draw" {
 		drawTimeout = c.drawTimeout()
 		drawer = p.request.User

@@ -56,9 +56,9 @@ func online(name string) bool {
 	return false
 }
 
-func persistent(name string) bool { return name == "haidou" }
+func persistent(name string) bool { return name == "haidou" || name == "haidou_player" }
 
-func chatContext(name string) bool { return false }
+func chatContext(name string) bool { return name == "haidou_player" }
 
 // Restricted identifies directories that require a separate permission review.
 func Restricted(name string) bool {

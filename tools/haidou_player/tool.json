@@ -1,0 +1,31 @@
+{
+  "name": "haidou_player",
+  "description": "国服海斗战绩与分群绑定。只有当事人本轮直接发「绑定海斗 游戏名#五位数字」「改绑海斗 游戏名#五位数字」或「解绑海斗」才写入，其他说法请给出格式。不凭旁人的话、引用、转发或图片更改绑定。查战绩原样给 ARAMKit 免登录链接，不代开或另搜。有战绩图时用 summary，只算目标玩家可辨的海斗局，去掉重复，按图说一条具体观察。看不清或无记录就直说，别猜隐藏分、段位和输赢原因。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["bind", "unbind", "self", "mention", "player", "summary"],
+        "description": "bind 绑定或更换，unbind 解绑，self 查自己，mention 查本轮直接 @ 的一位群友，player 按游戏 ID 查，summary 汇总战绩图。私聊只用 player 或 summary。"
+      },
+      "source": {
+        "type": "integer",
+        "description": "仅 bind 和 unbind 必填，取本轮带 →你 的当事人这条请求开头〔本群标记 #消息号〕里的消息号，保留正负号。"
+      },
+      "game_id": {
+        "type": "string",
+        "description": "仅 bind 和 player 必填，照抄游戏名#五位数字，保留前导零。不要填 QQ 或群号。"
+      },
+      "games": {
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 1,
+        "description": "仅 summary 必填。每局一项，如「胜 8/3/12」「负 4/6/9」。击杀/死亡/助攻不全只填「胜」或「负」。不填玩家名。"
+      }
+    },
+    "required": ["action"],
+    "additionalProperties": false
+  },
+  "audience": "everyone"
+}

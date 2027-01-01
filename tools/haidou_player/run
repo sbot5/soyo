@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from urllib.parse import urlencode
+
+
+def binding(action, game_id):
+    group = os.getenv("SOYO_GROUP_ID")
+    user = os.getenv("SOYO_USER_ID")
+    if os.getenv("SOYO_CHAT_TYPE") != "group" or not group or not user:
+        sys.exit("请在本群单独发起绑定或查询。私聊只能按游戏 ID 查。")
+    mentions = os.getenv("SOYO_MENTION_IDS", "")
+    if action == "mention":
+        if not mentions or "," in mentions:
+            sys.exit("请在同一条消息里直接 @ 我和一位要查的群友。")
+        user = mentions
+    elif mentions:
+        sys.exit("只能管理自己的绑定。查自己或更改绑定时请不要 @ 其他人。")
+
+    with sqlite3.connect(Path(os.environ["SOYO_DATA"]) / "bindings.db") as db:
+        db.execute("CREATE TABLE IF NOT EXISTS bindings (group_id INTEGER, user_id INTEGER, "
+                   "game_id TEXT NOT NULL, PRIMARY KEY (group_id, user_id))")
+        if action == "bind":
+            db.execute("INSERT OR REPLACE INTO bindings VALUES (?, ?, ?)", (group, user, game_id))
+            return f"本群已绑定 {game_id}。群友可以直接 @ 你查战绩。"
+        key = (group, user)
+        if action == "unbind":
+            done = db.execute("DELETE FROM bindings WHERE group_id=? AND user_id=?", key)
+            return "已解除你在本群的绑定。" if done.rowcount else "你在本群还没有绑定。"
+        row = db.execute("SELECT game_id FROM bindings WHERE group_id=? AND user_id=?", key).fetchone()
+    if not row:
+        return "这位群友在本群还没有绑定。" if action == "mention" else "你在本群还没有绑定。可以说「绑定海斗 游戏名#五位数字」。"
+    return record_link(row[0])
+
+
+def record_link(game_id):
+    name, tag = game_id.split("#")
+    query = urlencode({"gameName": name, "tagLine": tag})
+    return (f"{game_id} 的国服海斗近期战绩（ARAMKit，打开查看）\n"
+            f"https://aramkit.cn/zh-CN/rating?{query}\n"
+            "这里只生成了链接，没读取对局。可以发战绩截图来分析。")
+
+
+def summary(games):
+    if not isinstance(games, list) or not games:
+        sys.exit("没看清海斗对局，请发带胜负和击杀/死亡/助攻的战绩图。")
+    wins = 0
+    scores = []
+    pattern = re.compile(r"([胜负])(?: ([0-9]{1,3})/([0-9]{1,3})/([0-9]{1,3}))?")
+    for game in games:
+        row = pattern.fullmatch(game) if isinstance(game, str) else None
+        if not row:
+            sys.exit("每局写胜或负，数据完整时再加击杀/死亡/助攻。看不清的数字别补。")
+        wins += row[1] == "胜"
+        if row[2]:
+            scores.append(tuple(map(int, row.groups()[1:])))
+    result = f"截图可辨 {len(games)} 局，{wins} 胜 {len(games) - wins} 负，胜率 {wins / len(games):.1%}。"
+    if scores:
+        k, d, a = map(sum, zip(*scores))
+        result += f"其中 {len(scores)} 局可读，合计击杀/死亡/助攻 {k}/{d}/{a}。"
+    return result
+
+
+def run(request):
+    if not isinstance(request, dict):
+        sys.exit("请提供海斗操作和对应参数。")
+    action = request.get("action")
+    if action == "summary" and request.keys() == {"action", "games"}:
+        return summary(request["games"])
+    if action in ("bind", "unbind") and type(request.pop("source", None)) is not int:
+        sys.exit("绑定或解绑需要本轮直接请求的消息号。")
+    if action in ("bind", "player") and request.keys() == {"action", "game_id"}:
+        game_id = request["game_id"]
+        # 名字会回显到群聊，排除控制字符、@、消息标记和网址分隔符。
+        match = re.fullmatch(r"([^#＃@＠\[\]:/\\=]{1,24})[#＃]([0-9]{5})", game_id.strip(" ")) if isinstance(game_id, str) else None
+        if not match or not match[1].isprintable() or not match[1].strip():
+            sys.exit("请给出完整的国服游戏 ID，格式为游戏名#五位数字。")
+        game_id = match[1].strip() + "#" + match[2]
+        return record_link(game_id) if action == "player" else binding(action, game_id)
+    if action in ("self", "mention", "unbind") and request.keys() == {"action"}:
+        return binding(action, None)
+    sys.exit("请核对操作和参数。不要传 QQ 号、群号或其他身份参数。")
+
+
+try:
+    print(run(json.load(sys.stdin)))
+except sqlite3.Error as error:
+    print(f"SQLite {type(error).__name__}: {error}", file=sys.stderr)
+    sys.exit("本次无法读写海斗绑定，请稍后再试。")

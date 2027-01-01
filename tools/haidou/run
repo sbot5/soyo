@@ -112,7 +112,7 @@ def guide(tables, hero, choices):
 
 request = json.load(sys.stdin)
 if not isinstance(request, dict) or request.keys() - {"hero", "augments"}:
-    sys.exit("只查海斗英雄和海克斯，暂不支持个人战绩与绑定。")
+    sys.exit("这里只查英雄和海克斯，个人战绩与绑定请用 haidou_player。")
 hero, choices = request.get("hero", ""), request.get("augments", [])
 if not isinstance(hero, str) or not isinstance(choices, list) or len(choices) > 3 or not all(
         isinstance(x, str) and key(x) for x in choices):

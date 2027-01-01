@@ -369,6 +369,12 @@ func model() {
 				answer = call("draw", fields{"prompt": "换成蓝色", "edit": true})
 			case strings.HasSuffix(text, "找图"):
 				answer = call("lens", fields{})
+			case strings.HasSuffix(text, "绑定海斗 测试木偶#00001"):
+				answer = call("haidou_player", fields{"action": "bind", "source": 50, "game_id": "测试木偶#00001"})
+			case strings.Contains(text, "解绑海斗") && strings.HasSuffix(text, "那出装呢"):
+				answer = call("haidou_player", fields{"action": "unbind", "source": 60})
+			case strings.HasSuffix(text, "查他的海斗"):
+				answer = call("haidou_player", fields{"action": "mention"})
 			case strings.HasSuffix(text, "查海斗"):
 				answer = call("haidou", fields{"group_id": 999, "user_id": 1})
 			case strings.HasSuffix(text, "验海斗"):
@@ -651,7 +657,7 @@ func newStage(t *testing.T) *stage {
 		}
 	}))
 	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock[medium]","planner":"gemini-4-neon-xhigh","chime":10,"quietSeconds":1,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾","小禾酱"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock[medium]","planner":"gemini-4-neon-xhigh","chime":10,"quietSeconds":1,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
 	check(os.WriteFile("config.json", []byte(config), 0600))
 	var ws *websocket.Conn
 	var logs bytes.Buffer
@@ -1402,7 +1408,12 @@ func TestToolIsolation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("需要独立的 macOS 沙盒")
 	}
+	player, err := filepath.Abs("../../tools/haidou_player")
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := newStage(t)
+	s.check(os.CopyFS("tools/haidou_player", os.DirFS(player)))
 	home, err := filepath.EvalSymlinks(s.home)
 	s.check(err)
 	common := fmt.Sprintf(`#!/usr/bin/env python3
@@ -1466,6 +1477,16 @@ print("计数", n)
 	s.check(os.Symlink("repo/tools", "tools"))
 	s.check(os.WriteFile("repo/examples/haidou.json", []byte(`[{"input":{},"want":["计数 1"]},{"input":{},"want":["计数 2"]}]`), 0600))
 	s.start()
+	at := func(id string) fields { return fields{"type": "at", "data": fields{"qq": id}} }
+	s.send(2, 5, "小禾酱 绑定海斗 测试木偶#00001")
+	s.receive(2, "本群已绑定")
+	s.send(2, 6, "解绑海斗")
+	s.send(2, 5, "那出装呢")
+	s.receive(2, "请本人单独发")
+	s.send(2, 10, "查他的海斗", at("9"), at("5"))
+	s.receive(2, "gameName=%E6%B5%8B%E8%AF%95%E6%9C%A8%E5%81%B6&tagLine=00001")
+	s.send(3, 10, "查他的海斗", at("9"), at("5"))
+	s.receive(3, "本群还没有绑定")
 	s.send(2, 5, "小禾查海斗", fields{"type": "image", "data": fields{"url": s.url + "/pic"}})
 	s.receive(2, "计数 1")
 	s.send(2, 5, "小禾查隔离")
