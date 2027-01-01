@@ -373,6 +373,17 @@ func model() {
 				answer = call("haidou", fields{"group_id": 999, "user_id": 1})
 			case strings.HasSuffix(text, "验海斗"):
 				answer = call("fault", fields{"tool": "haidou"})
+			case strings.HasSuffix(text, "追出处"):
+				pending[id] = req.ID
+				for range 5 {
+					update(fields{"sessionUpdate": "tool_call", "kind": "search", "title": "网页搜索"})
+				}
+				continue
+			case strings.HasPrefix(text, "停止查询"):
+				if pending[id] != -1 {
+					panic("没停下就重开了")
+				}
+				answer = "没找到可靠出处"
 			case strings.HasSuffix(text, "查隔离"):
 				answer = call("plain", fields{})
 			case strings.HasSuffix(text, "查一下"):
@@ -798,6 +809,8 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	}
 	send(4, 1, "小禾")
 	send(0, 5, "不是主人")
+	send(2, 11, "小禾追出处")
+	read(2, "没找到可靠出处")
 	send(2, 5, "背景")
 	send(2, 1, "暂停", fields{"type": "at", "data": fields{"qq": "9"}})
 	waitFor("waiting")

@@ -143,7 +143,7 @@ func (c *Chat) Run(in *infra.Inbox, history memory.History) {
 			night = time.After(NextDream())
 			continue
 		case call := <-calls:
-			c.serve(context.Background(), call, true)
+			call.Reply <- c.serve(context.Background(), call, true)
 			continue
 		}
 		if err := c.turn(batch); errors.Is(err, context.Canceled) {
@@ -851,23 +851,45 @@ func (c *Chat) fail(err error) {
 	}
 }
 
+const finishSearch = "停止查询，不再调用工具。用已有线索直接回答刚才的问题，没查实就直说，不重复已经发过的内容。"
+
 // prompt 跑一轮：她说一句就发一句，要用工具就当场给，直到她说完。
 func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say func(context.Context, string) error) (heard bool, tokens int, err error) {
+	const maxQueries, answerTime = 4, 25 * time.Second
+	group := c.Group != 0 && len(c.calls) != 0
+	until := time.Now().Add(90 * time.Second)
+	var used int
+	var stop <-chan time.Time
+	closing := false
+	acted := false
+start:
 	first, _, _ := strings.Cut(c.history.Lines[len(c.history.Lines)-1].Text, "\n")
 	j := &job{acp: c.acp, route: c.route, ticket: ticket{Chat: true, Session: c.state.ID, First: first, Task: first}}
+	if group {
+		j.search = make(chan struct{}, maxQueries+1)
+	}
 	j.do = func(ctx context.Context, blocks []infra.Block) error { return c.speak(ctx, j, blocks) }
 	deadline, _ := ctx.Deadline()
 	c.begin(j, time.Until(deadline), blocks)
-	acted := false
 	var busy <-chan time.Time
 	if c.Group == 0 && owner {
 		busy = time.After(Busy)
 	}
+loop:
 	for {
 		select {
 		case <-ctx.Done():
 			j.cancel()
 			return heard, 0, ctx.Err()
+		case <-j.search:
+			acted = true
+			used++
+			if closing || used > maxQueries || !time.Now().Before(until) {
+				break loop
+			}
+			stop = time.After(time.Until(until))
+		case <-stop:
+			break loop
 		case text := <-j.said:
 			heard = true
 			err = errors.Join(err, say(ctx, text))
@@ -875,7 +897,36 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 			if c.Group != 0 || call.Route == c.route {
 				acted = true
 			}
-			c.serve(ctx, call, owner)
+			if !closing && (!group || !call.Lookup()) {
+				stop = nil // 查询时限不打断画图、配音和派工。
+				call.Reply <- c.serve(ctx, call, owner)
+				continue
+			}
+			// 原生搜索通知和 MCP 请求可能同时就绪，先计入在途通知。
+			for range len(j.search) {
+				<-j.search
+				used++
+			}
+			used++
+			var content []infra.Block
+			if !closing && used <= maxQueries && time.Now().Before(until) {
+				lookup, cancel := context.WithDeadline(ctx, until)
+				content = c.serve(lookup, call, owner)
+				if lookup.Err() != nil {
+					content = nil
+				}
+				cancel()
+			}
+			if closing || used >= maxQueries || !time.Now().Before(until) {
+				content = append(content, infra.Block{Type: "text", Text: finishSearch})
+				stop = time.After(answerTime)
+			} else {
+				stop = time.After(time.Until(until))
+			}
+			call.Reply <- content
+			if closing || used > maxQueries+1 {
+				break loop
+			}
 		case <-j.done:
 			if len(j.said) == 0 {
 				if change, ok := errors.AsType[infra.SwitchAGY](j.err); ok && acted {
@@ -900,6 +951,35 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 			busy = time.After(Busy / 15)
 		}
 	}
+
+	// 内置搜索没有 MCP 回调可送提示。先等这一轮取消，再让原会话只收尾一次。
+	j.cancel()
+	select {
+	case <-j.done:
+	case <-ctx.Done():
+		return heard, 0, ctx.Err()
+	}
+	if c.forget() || c.state.ID == "" || ctx.Err() != nil || err != nil {
+		return heard, 0, errors.Join(err, ctx.Err())
+	}
+	// 截止时可能刚好已有完整答复在排队。
+	for len(j.said) > 0 {
+		heard = true
+		err = errors.Join(err, say(ctx, <-j.said))
+	}
+	if !errors.Is(j.err, context.Canceled) || err != nil {
+		return heard, j.tokens, errors.Join(err, j.err)
+	}
+	if !closing {
+		closing = true
+		stop = time.After(answerTime)
+		blocks = []infra.Block{{Type: "text", Text: finishSearch}}
+		goto start
+	}
+	if !c.spoke {
+		err = say(ctx, "这次没查到能确认的结果，先不猜了。")
+	}
+	return true, 0, err
 }
 
 // 同一个人的图和要求可以分两条发。后台通知不替换正在说话的人。
@@ -992,7 +1072,7 @@ func (c *Chat) drawInput(ctx context.Context, p attachments, raw json.RawMessage
 	return c.QQ.Picture(ctx, c.Group, cmp.Or(ref.User, m.Self), ref.ID)
 }
 
-func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
+func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) []infra.Block {
 	start := time.Now()
 	p := c.media
 	away := c.away != nil && call.Route != c.route
@@ -1000,14 +1080,12 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 		c.forget()
 	}
 	if c.in != nil && !away && (c.void || c.state.ID == "") {
-		call.Reply <- []infra.Block{{Type: "text", Text: "消息已撤回，停止处理。"}}
-		return
+		return []infra.Block{{Type: "text", Text: "消息已撤回，停止处理。"}}
 	}
 	if away {
 		saved, ok := c.away.Load(call.Route)
 		if !ok {
-			call.Reply <- []infra.Block{{Type: "text", Text: "原来的任务已结束或消息已撤回。"}}
-			return
+			return []infra.Block{{Type: "text", Text: "原来的任务已结束或消息已撤回。"}}
 		}
 		p = saved.(attachments)
 	} else if c.in != nil {
@@ -1047,5 +1125,5 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) {
 	if err != nil {
 		content = []infra.Block{{Type: "text", Text: err.Error()}}
 	}
-	call.Reply <- content
+	return content
 }

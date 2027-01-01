@@ -122,8 +122,7 @@ func (c *Chat) wake(parent context.Context, rooms map[int64]*infra.Inbox, clock 
 	prompt := fmt.Sprintf("现在是 %s。作息 %s 至 %s，每 %d 分钟醒一次。\n%s", time.Now().Format("2006-01-02 15:04"), r.Start, r.End, r.Minutes, plans)
 	done := make(chan error, 1)
 	go func() {
-		silent := func(string) {}
-		_, err := acp.Prompt(ctx, id, []infra.Block{{Type: "text", Text: prompt}}, silent, silent)
+		_, err := acp.Prompt(ctx, id, []infra.Block{{Type: "text", Text: prompt}}, func(string, bool) {}, func(string) {})
 		done <- err
 	}()
 	for {
@@ -133,7 +132,7 @@ func (c *Chat) wake(parent context.Context, rooms map[int64]*infra.Inbox, clock 
 		case err := <-done:
 			return err
 		case call := <-c.MCP.Calls:
-			c.serve(ctx, call, true)
+			call.Reply <- c.serve(ctx, call, true)
 		}
 	}
 }

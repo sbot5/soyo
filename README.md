@@ -108,6 +108,8 @@ An account change starts a fresh session with the chat's own history. Only a tur
 
 ## Busy groups and membership
 
+When answering a group question, she spends up to 90 seconds on research and counts four lookups across her online tools and reported built-in searches. She then answers with the evidence she has. Drawing, speech, private chats and background jobs keep their own limits.
+
 While a group answer or tool is running, another person can mention her with a QQ @. One extra session can answer that person and quote the request. It uses public group tools and cannot create notes, start jobs or replace the main session. Ordinary messages stay in order. A mute notice stops the active replies in that group. Messages while muted are skipped.
 
 The owner can mention her in a group to start a background job. The owner's messages stay on the main session and are handled separately from other members' requests. Members can use public tools and suggest new ones. She can suggest contacting the owner for approval.

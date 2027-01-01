@@ -296,7 +296,7 @@ func (c *Chat) reviewTool(ctx context.Context, j *job, diff, evidence string) er
 	}
 	prompt := strings.Join([]string{d.Source, j.Task, string(cases), evidence, diff}, "\n\n")
 	var answer string
-	_, err = acp.Prompt(ctx, id, []infra.Block{{Type: "text", Text: prompt}}, func(string) {}, func(text string) { answer = text })
+	_, err = acp.Prompt(ctx, id, []infra.Block{{Type: "text", Text: prompt}}, func(string, bool) {}, func(text string) { answer = text })
 	if err != nil {
 		return err
 	}

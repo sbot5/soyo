@@ -94,6 +94,8 @@ func Clip(text string) string {
 	return string(r[:min(4000, len(r))])
 }
 
+func (c Call) Lookup() bool { return online(c.Name) && c.Name != "draw" }
+
 type Context struct {
 	Chat      string
 	Group     int64

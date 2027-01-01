@@ -48,7 +48,8 @@ type job struct {
 	ticket
 	from        *Chat
 	acp         *infra.ACP
-	route       string // 转到后台的私聊会话，补话还用原地址
+	route       string        // 转到后台的私聊会话，补话还用原地址
+	search      chan struct{} // 群里的模型自带搜索，不经过 MCP
 	todo, words string
 	do          func(context.Context, []infra.Block) error
 	*run
@@ -385,7 +386,14 @@ func (c *Chat) open(ctx context.Context, j *job, model, role, dir, persona strin
 // speak 把话交给 j 的会话，边听边转。
 func (c *Chat) speak(ctx context.Context, j *job, blocks []infra.Block) (err error) {
 	j.todo, j.words = "", ""
-	j.tokens, err = j.acp.Prompt(ctx, j.Session, blocks, func(title string) {
+	j.tokens, err = j.acp.Prompt(ctx, j.Session, blocks, func(title string, search bool) {
+		if search && j.search != nil {
+			// ACP 读循环由多个会话共用，超出上限的重复通知不必排队。
+			select {
+			case j.search <- struct{}{}:
+			default:
+			}
+		}
 		title, _, _ = strings.Cut(title, "\n")
 		log.Printf("聊天 %d 在做：%s", c.Group, title)
 		j.step.Store(title)

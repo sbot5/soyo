@@ -66,9 +66,9 @@ type packet struct {
 	Params struct {
 		SessionID string
 		Update    struct {
-			SessionUpdate, Title string
-			Content              json.RawMessage
-			Used                 int
+			SessionUpdate, Title, Kind string
+			Content                    json.RawMessage
+			Used                       int
 		}
 		ToolCall struct{ Name string }
 		Options  []struct{ Kind, OptionID string }
@@ -76,10 +76,11 @@ type packet struct {
 }
 
 type reply struct {
-	text        strings.Builder
-	acted       bool
-	used        int // 会话现在有多长
-	doing, said func(string)
+	text  strings.Builder
+	acted bool
+	used  int // 会话现在有多长
+	doing func(string, bool)
+	said  func(string)
 }
 
 func (r *reply) flush() {
@@ -386,7 +387,10 @@ func (a *ACP) read(d *json.Decoder) error {
 			case "tool_call":
 				r.acted = true
 				r.flush()
-				r.doing(u.Title)
+				// AGY 有些版本只给双引号包着的查询标题，MCP 调用则另有工具名。
+				search := !strings.HasPrefix(u.Title, "MCP ") && (u.Kind == "search" || u.Title == "WebSearch" || u.Title == "search_web" ||
+					a.vendor == "agy" && strings.HasPrefix(u.Title, "\""))
+				r.doing(u.Title, search)
 			case "usage_update":
 				r.used = u.Used
 				if a.vendor == "agy" {
@@ -483,7 +487,7 @@ func (a *ACP) model(ctx context.Context, id, model string) error {
 }
 
 // Prompt 返回会话现在有多长。每动一次手叫一声 doing，每说完一句叫一声 said。
-func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said func(string)) (int, error) {
+func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing func(string, bool), said func(string)) (int, error) {
 	a.agents.Busy.Add(1)
 	defer a.agents.Busy.Add(-1)
 	r := &reply{doing: doing, said: said}
