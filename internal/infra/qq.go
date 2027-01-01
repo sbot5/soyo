@@ -454,6 +454,7 @@ type Content struct {
 	Quote          string // 引用的那条，不算他这次说的
 	Images         []string
 	At             bool // @ 了她，或者回复她
+	Other          bool // 这条消息里还 @ 了别人
 }
 
 var labels = map[string]string{"video": "[视频]", "file": "[文件]"}
@@ -474,11 +475,14 @@ func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, le
 		case "at":
 			name := s.Data.QQ
 			if id, err := strconv.ParseInt(name, 10, 64); err != nil {
-				name = "全体成员"
+				name, c.Other = "全体成员", true
 			} else if id == m.Self {
 				name, c.At = "你", true
-			} else if p, ok := people[id]; ok {
-				name = p.Name()
+			} else {
+				c.Other = true
+				if p, ok := people[id]; ok {
+					name = p.Name()
+				}
 			}
 			c.Text += "@" + name + " "
 		case "face":
@@ -563,7 +567,7 @@ func (q *QQ) Read(ctx context.Context, m Message, people map[int64]Member) Conte
 	ref, _ := q.content(ctx, quoted, people, &left)
 	if quoted.User == m.Self {
 		ref.Name = "你"
-		c.At = true
+		c.At = c.At || !c.Other
 	}
 	if quoted.User == m.User || quoted.User == m.Self {
 		c.Quoted = ref.Direct

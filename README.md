@@ -51,7 +51,11 @@ Data lives in `~/soyo`. Set `SOYO_HOME` to put it elsewhere.
 | `planner` | The read-only planner for core changes, `gemini-4-neon-xhigh` |
 | `url`, `token`, `groups` | For connecting QQ: the address and token of a OneBot v11 forward WebSocket, and the groups she is in |
 | `bots` | QQ numbers of known bots to ignore in groups. The owner is exempt. |
-| `chime` | Minimum number of minutes between two unprompted messages in a group. Leave it out and she never chimes in |
+| `chime` | Minimum minutes between chances to chime in, per group. Zero or omitted disables them |
+| `chimeMessages` | Group messages needed before a chime (default 15, minimum 1) |
+| `quietSeconds` | Silence before a chime (default 45 seconds, minimum 1) |
+| `followupSeconds` | Time after a reply when the same person can continue without calling her (default 60 seconds, zero disables it) |
+| `groupOverrides` | Optional settings by QQ group ID, for example `{"123":{"chime":0}}`. Unset fields follow the global values |
 | `tools` | Absolute paths of one or more tool folders |
 | `env` | Local resources assigned to specific tools by the [core policy](tools/README.md#permissions) |
 
@@ -70,6 +74,23 @@ The owner can send these in any chat. The program answers them itself, so they w
 | `/model` | Shows which model this chat uses and which ones it can switch to |
 | `/claude`, `/codex`, or any other name from `models` | Switches this chat. She keeps her memory and the last 30 messages. Add `all` to switch every chat |
 | `/back` | Goes back to the build that ran before her last upgrade |
+
+### Group reply settings
+
+Only the owner's direct plain text in private can run these commands. They work without a model. Group numbers in commands start at 1 in the order of `groups`. The file stores overrides by group ID.
+
+| Message | Result |
+| --- | --- |
+| `/config` or `/config 2` | Show all effective reply settings or just the second group |
+| `/config chime 180` | Set the global interval to three hours |
+| `/config chimeMessages 30` and `/config quietSeconds 90` | Require 30 messages and 90 seconds of silence |
+| `/config followupSeconds 20` | Shorten follow-ups to 20 seconds |
+| `/config 2 chime 0` or `/config 2 chime default` | Disable chimes in the second group or restore inheritance |
+| `/reload` | Apply manual changes to these settings from `config.json` |
+
+A successful edit replaces the file and updates the running chats, including pending timers. After editing the file by hand, reload before using a write command. Invalid values or changes to startup settings leave the current settings in effect. Connection details, identity, tools and model configuration require a restart. These controls do not change life shares, agreed follow-ups or direct mentions.
+
+### Gemini accounts
 
 For an optional second Gemini account, run these commands over SSH with the same macOS user and SSH environment as the service. Select the second account in the browser. Keep the sign-in code in the terminal.
 
@@ -93,7 +114,7 @@ For a group job, the owner receives the result as a single private forwarded mes
 
 Job numbers and outcomes persist under `jobs/`. The owner can follow up on a group job, approve its plan or stop it in private with the same number. The report keeps its original delivery route. A group can only see or manage its own jobs. Use `jobs.id` in private for the original request and outcome. Group queries only return status. Tool work resumes after a restart. Interrupted general jobs and core edits remain in the history for the owner to follow up. A completed core plan still needs the usual approval.
 
-A person can follow up without another mention for a minute. To break loops, after three rapid mentions, quotes or automatic follow-ups across separate replies, she pauses those triggers for that person for the rest of the minute. A rapid follow-up arrives within 12 seconds of her reply. The owner, other people and direct calls by name stay available.
+A person can continue without another mention during the configured follow-up window. Addressing someone else ends that automatic exchange and cancels pending chimes. A simultaneous mention of soyo still calls her. To break loops, after three rapid mentions, quotes or automatic follow-ups across separate replies, she pauses those triggers for that person for the rest of the minute. A rapid follow-up arrives within 12 seconds of her reply. The owner, other people and direct calls by name stay available.
 
 The owner receives invitations and applications for configured groups in private. Use the exact `/approve CODE` or `/reject CODE` from that message. Each code is used once and expires on restart. Approving an invitation does not enable chat in that group. Add its number to `groups` separately.
 

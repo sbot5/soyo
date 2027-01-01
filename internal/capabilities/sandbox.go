@@ -109,7 +109,6 @@ func (t Tool) command(ctx context.Context, tmp, home string, env map[string]stri
 	policy := basePolicy
 	args := []string{"-D", "TOOL=" + dir, "-D", "TMP=" + tmp, "-D", "USER=" + user}
 	path := "/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin"
-	runHome := tmp
 	vars := []string{"LANG=en_US.UTF-8", "TMPDIR=" + tmp, "PYTHONDONTWRITEBYTECODE=1"}
 	if online(name) {
 		policy += networkPolicy
@@ -199,13 +198,23 @@ func (t Tool) command(ctx context.Context, tmp, home string, env map[string]stri
 			}
 			args = append(args, "-D", "AGY="+agy)
 			path += ":" + user + "/.local/bin"
-			runHome = user
+			// 只复用登录状态目录。项目配置和绘图档案随本次调用一起清理。
+			if err = os.Mkdir(filepath.Join(tmp, ".gemini"), 0700); err != nil {
+				return nil, err
+			}
+			state := ".gemini/antigravity-cli"
+			if err = os.Symlink(filepath.Join(user, state), filepath.Join(tmp, state)); err != nil {
+				return nil, err
+			}
 			if ssh, ok := os.LookupEnv("SSH_CONNECTION"); ok {
 				vars = append(vars, "SSH_CONNECTION="+ssh)
 			}
+			// AGY 在本机监听临时端口，用系统服务验证证书。仍禁止连到本机服务。
 			policy += `
+(with-filter (process-path (param "AGY"))
+ (allow network-bind network-inbound (local tcp "localhost:*"))
+ (allow mach-lookup (global-name "com.apple.trustd.agent")))
 (allow file-read* process-exec* (literal (param "AGY")) (literal (string-append (param "USER") "/.local/bin/agy")))
-(allow file-read* (subpath (string-append (param "USER") "/.gemini/config/agents/soyo-draw")))
 (allow file-read* file-write* (subpath (string-append (param "USER") "/.gemini/antigravity-cli")))`
 		} else {
 			// Give the CLI a fresh CODEX_HOME so it cannot open the chat sessions.
@@ -227,7 +236,9 @@ func (t Tool) command(ctx context.Context, tmp, home string, env map[string]stri
 
 			vars = append(vars, "SOYO_HOME="+tmp)
 			args = append(args, "-D", "ACP="+filepath.Join(acp, "node_modules"))
+			// Codex 同步 macOS 托管偏好时需要查询当前用户。
 			policy += `
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-read* process-exec* (subpath (param "ACP")) (literal "/opt/homebrew/bin/node")
  (regex #"^/opt/homebrew/Cellar/node/[^/]+/bin/node$"))
 (allow file-read* (regex #"^/opt/homebrew/etc/openssl@[^/]+/openssl.cnf$")
@@ -236,6 +247,6 @@ func (t Tool) command(ctx context.Context, tmp, home string, env map[string]stri
 		}
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", append(args, "-p", policy, t.run)...)
-	cmd.Dir, cmd.Env = tmp, append(vars, "HOME="+runHome, "PATH="+path)
+	cmd.Dir, cmd.Env = tmp, append(vars, "HOME="+tmp, "PATH="+path)
 	return cmd, nil
 }

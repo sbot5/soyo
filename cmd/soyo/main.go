@@ -140,6 +140,9 @@ func config(home string, talk bool) (cfg mind.Config, err error) {
 	if cfg.Life != "" && (!strings.HasPrefix(cfg.Life, "gpt-") || !strings.HasSuffix(cfg.Life, "[max]")) {
 		return cfg, errors.New("自主生活需要 Codex Max，检查配置里的 life")
 	}
+	if err = cfg.InitReplies(data); err != nil {
+		return cfg, err
+	}
 	cfg.Heavy = cmp.Or(cfg.Heavy, cfg.Models[cfg.Model])
 	cfg.Worker = cmp.Or(cfg.Worker, cfg.Heavy)
 	cfg.Planner = cmp.Or(cfg.Planner, "gemini-4-neon-xhigh")

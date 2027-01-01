@@ -58,9 +58,9 @@ Each invocation runs in a macOS sandbox. A new tool can read its own directory a
 | `wanmei` | Web requests and the configured `SOYO_WANMEI_TOKEN` and `SOYO_WANMEI_STEAMID`. |
 | `bili`, `douyin` | Web requests, the parent directory listing, `frames.py`, Homebrew ffmpeg and its CA bundle. |
 | `reverse`, `web`, `xiaoheihe` | Web requests, Homebrew uv and its managed Python. Each tool has a separate writable dependency cache under `~/Library/Caches/soyo/uv/<name>`. Only `web` and `xiaoheihe` can launch the installed Playwright browser and register or look up its Chromium process ports. |
-| `draw` | Web requests. Reference edits also have ffmpeg and ffprobe for animated GIFs. GPT uses Node, the ACP installation and the Codex login in a fresh session directory. Nano Banana uses `~/.local/bin/agy` and its resolved executable, the image profile, `~/.gemini/antigravity-cli` state and the SSH connection hint when present. |
+| `draw` | Web requests. Edits can use ffmpeg and ffprobe for GIFs. GPT uses Node, the bundled Codex CLI, a temporary Codex home linked to the login, macOS user lookup and the system CA bundle. Nano Banana uses `agy`, its existing `~/.gemini/antigravity-cli` state, the SSH connection hint when present, system certificate verification and a local TCP listener. Only the AGY executable can open that listener. |
 
-The network grant allows outbound TCP and DNS resolution. It blocks localhost connections but does not isolate the entire LAN. Check public addresses in tools that fetch user-supplied URLs.
+The network grant allows outbound TCP and DNS resolution. It blocks outbound connections to localhost but does not isolate the entire LAN. Check public addresses in tools that fetch user-supplied URLs.
 
 Set the named resource variables under `env` in `config.json`. Keep local paths and secrets out of the tool. Updates to existing networked tools and `voice` require a full review before trial calls. A new tool cannot claim one of those names or the read-only sample grant for `cs`. Changing any grant requires a core change.
 
@@ -81,13 +81,6 @@ Tools have no test files. Run it once by hand and look at what comes out.
 
 For edits, `draw` uses the attached image first, then a direct image in a reply to the requester or soyo in this chat. A failed or ineligible reply never selects another image. Without either, `reference` can select the requester's latest upload (`original`) or the latest drawing returned to that person (`result`). The more recent one is the default. Every chat tracks these references for three hours, beyond the 30-message text window. The journal stores message IDs and who requested the image. The bridge retrieves the original file on demand. Forwarded images and other people's uploads are excluded.
 
-For Nano Banana, sign in to `agy` with a personal Google account and install the image-only profile from the repository root:
-
-```sh
-mkdir -p ~/.gemini/config/agents/soyo-draw
-install -m 600 tools/draw/agent.md ~/.gemini/config/agents/soyo-draw/agent.md
-```
-
-This uses Antigravity quota without a separate Gemini Developer API key. The CLI model selects the agent that requests the image. AGY controls which image model revision runs.
+For Nano Banana, sign in to `agy` with a personal Google account. Each call uses a temporary home for its project and the bundled image-only profile (`draw/agent.md` or `draw/edit.md`). The AGY state directory stays shared. Drawing uses the existing subscription. AGY selects the image model.
 
 Install `uv` on the Mac for Python script dependencies. For `reverse`, install Python 3.12 with `uv python install 3.12` so that `lxml` can use a prebuilt wheel inside the sandbox. Keep credentials out of chat, prompts and Git. External searches and drawing send the query, image or prompt to their respective providers.

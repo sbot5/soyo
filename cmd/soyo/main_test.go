@@ -60,7 +60,7 @@ func TestMain(m *testing.M) {
 			}
 			return next(r, now)
 		}
-		mind.Pause, mind.MaxWait, mind.Quiet, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond
+		mind.Pause, mind.MaxWait, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 600*time.Millisecond
 		mind.Calm, mind.Stable = 300*time.Millisecond, 300*time.Millisecond
 		if _, err := os.Stat("night"); err == nil {
 			at := time.Now().Add(500 * time.Millisecond)
@@ -622,7 +622,7 @@ func newStage(t *testing.T) *stage {
 		}
 	}))
 	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock[medium]","planner":"gemini-4-neon-xhigh","chime":10,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
+	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock[medium]","planner":"gemini-4-neon-xhigh","chime":10,"quietSeconds":1,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
 	check(os.WriteFile("config.json", []byte(config), 0600))
 	var ws *websocket.Conn
 	var logs bytes.Buffer
@@ -713,6 +713,25 @@ echo 红色
 	s.start, s.connect, s.stop, s.send, s.receive, s.read = start, connect, stop, send, receive, read
 	s.ask = func(q, want string) { t.Helper(); send(0, 1, q); read(0, want) }
 	return s
+}
+
+func TestReplyConfig(t *testing.T) {
+	s := newStage(t)
+	s.start()
+	s.send(2, 1, "/config chime 0")
+	s.ask("/config", "chime=10 ")
+	s.ask("/config 1 followupSeconds 0", "followupSeconds=0 ")
+	s.ask("/config 2", "followupSeconds=60 ")
+	s.stop()
+	s.start()
+	s.ask("/config 1", "followupSeconds=0 ")
+	s.ask("/config 1 followupSeconds default", "followupSeconds=60 ")
+	s.send(2, 1, "小禾你好")
+	s.read(2, "你好")
+	s.send(2, 1, "找别人", fields{"type": "at", "data": fields{"qq": "5"}})
+	time.Sleep(150 * time.Millisecond)
+	s.ask("/reload", "已重载")
+	s.stop()
 }
 
 func TestChat(t *testing.T) {

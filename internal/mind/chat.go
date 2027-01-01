@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -24,7 +25,7 @@ import (
 )
 
 type Config struct {
-	Chime         int
+	replies       *atomic.Pointer[replies]
 	Owner         int64
 	URL, Token    string
 	Models        map[string]string // 名字到模型，本人发 /名字 就换过去
@@ -66,8 +67,8 @@ type Chat struct {
 	history  memory.History
 	pending  map[string]infra.Request
 	state    Session
-	partner  int64 // 刚才在跟谁说话，until 之前他接着说不用再 @
-	until    time.Time
+	partner  int64 // 刚才在跟谁说话
+	answered time.Time
 	people   map[int64]infra.Member // 群名单
 	met      time.Time              // 名单什么时候拉的
 	self     int64                  // 她自己的号
@@ -96,23 +97,42 @@ func (c *Chat) Run(in *infra.Inbox, history memory.History) {
 	} else if err = c.settle(); err != nil {
 		log.Printf("换版没收好尾: %v", err)
 	}
-	var chime <-chan time.Time
-	var next time.Time
+	var last, idle time.Time
 	night := time.After(NextDream())
 	var calls chan capabilities.Call
 	if c.Group == 0 {
 		calls = c.MCP.Calls // 转到后台的那一轮还会用工具
 	}
 	for {
+		r := c.replies.Load()
+		var chime <-chan time.Time
+		if c.Group != 0 {
+			minutes := r.value(c.Group, "chime")
+			if minutes == 0 {
+				c.quiet = 0
+			}
+			if minutes > 0 && c.quiet >= r.value(c.Group, "chimeMessages") {
+				due := idle.Add(time.Duration(r.value(c.Group, "quietSeconds")) * time.Second)
+				if due.Sub(last) >= time.Duration(minutes)*time.Minute {
+					chime = time.After(time.Until(due))
+				}
+			}
+		}
 		var batch []infra.Message
 		select {
+		case <-r.changed:
+			continue
 		case _, ok := <-in.Ready:
 			if !ok {
 				return
 			}
 			batch = in.Take(nil)
 		case <-chime:
-			next = time.Now().Add(time.Duration(c.Chime) * time.Minute)
+			if r != c.replies.Load() || len(in.Ready) > 0 {
+				continue
+			}
+			last = time.Now()
+			c.quiet = 0
 		case <-night:
 			c.forget()
 			if err := c.dream(); err != nil {
@@ -124,20 +144,17 @@ func (c *Chat) Run(in *infra.Inbox, history memory.History) {
 			c.serve(context.Background(), call, true)
 			continue
 		}
-		chime = nil
 		if err := c.turn(batch); errors.Is(err, context.Canceled) {
 			c.state = Session{}
 		} else if err != nil {
 			c.fail(err)
 		}
-		if c.Chime > 0 && c.quiet >= 15 && time.Now().Add(Quiet).After(next) {
-			chime = time.After(Quiet)
-		}
+		idle = time.Now()
 	}
 }
 
-// 叫到她以后停两秒再想，免得别人一句话分几条发，她每条都回。聊热了安静四十五秒才插话。
-var Pause, MaxWait, Quiet = 2 * time.Second, 6 * time.Second, 45 * time.Second
+// 叫到她以后停两秒再想，免得别人一句话分几条发，她每条都回。
+var Pause, MaxWait = 2 * time.Second, 6 * time.Second
 
 // 私聊里她忙了这么久，对方又说话了，手上的活就带着会话转到后台，这边换个会话回他。
 var Busy = 15 * time.Second
@@ -243,6 +260,18 @@ collect:
 				continue
 			}
 			msg := c.QQ.Read(ctx, m, c.people)
+			if cmd := strings.Fields(msg.Written); len(cmd) > 0 && (cmd[0] == "/config" || cmd[0] == "/reload") {
+				if c.QQ != nil && c.Group == 0 && m.User == c.Owner && len(m.Message) == 1 && m.Message[0].Type == "text" {
+					answer, err := c.configure(cmd)
+					if err != nil {
+						return err
+					}
+					if _, err = c.QQ.Send(ctx, 0, c.Owner, answer, infra.Text(answer)); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			var cited []int64
 			if c.Group != 0 && msg.QuotedID != 0 {
 				var err error
@@ -270,8 +299,13 @@ collect:
 				}
 				continue
 			}
-			called := c.Group == 0 || m.User < 0 || msg.At || slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
-			hit := called || m.User == c.partner && time.Now().Before(c.until)
+			other := c.Group != 0 && msg.Other && !msg.At
+			called := c.Group == 0 || m.User < 0 || msg.At
+			if !other && !called {
+				called = slices.ContainsFunc(c.Names, func(name string) bool { return strings.Contains(msg.Text, name) })
+			}
+			window := time.Duration(c.replies.Load().value(c.Group, "followupSeconds")) * time.Second
+			hit := called || !other && m.User == c.partner && time.Since(c.answered) < window
 			// 只限制快速互引和自动接话。直接喊名字仍能开口，本人不受限。
 			if hit && m.User > 0 && m.User != c.Owner && (msg.At || !called) && room.Repeating(m.User) {
 				continue
@@ -282,6 +316,14 @@ collect:
 			}
 			if err := c.record(line); err != nil {
 				return err
+			}
+			if other {
+				// 明确在叫别人，留下上下文，不把这句当续聊或插话的契机。
+				ambient, c.quiet = 0, 0
+				if m.User == c.partner {
+					c.partner = 0
+				}
+				continue
 			}
 			if m.User > 0 {
 				ambient++
@@ -451,7 +493,7 @@ again:
 		return errors.New("模型什么都没说")
 	}
 	if c.spoke {
-		c.partner, c.until = partner, time.Now().Add(time.Minute)
+		c.partner, c.answered = partner, time.Now()
 		if c.Group != 0 && partner > 0 {
 			room.Answered(partner)
 		}
