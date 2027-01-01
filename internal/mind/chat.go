@@ -51,6 +51,7 @@ type Chat struct {
 
 	in       *infra.Inbox
 	acp      *infra.ACP
+	active   string // 最近一次为这个聊天选到的实际模型
 	failed   string // 上一轮没跑成的原因
 	stickers map[string]string
 	media    attachments
@@ -193,6 +194,7 @@ func (c *Chat) turn(batch []infra.Message) error {
 		room = c.Primary
 	}
 	var partner int64
+	var spent *infra.ACP
 	var deadline <-chan time.Time
 collect:
 	for len(batch) > 0 {
@@ -224,7 +226,7 @@ collect:
 					return err
 				}
 				// 换了模型就先把会话备好，下一句不用等
-				if err = c.prepare(ctx); err != nil {
+				if err = c.prepare(ctx, nil); err != nil {
 					return err
 				}
 				continue
@@ -291,7 +293,7 @@ again:
 			return err
 		}
 	}
-	if err := c.prepare(ctx); err != nil {
+	if err := c.prepare(ctx, spent); err != nil {
 		return err
 	}
 	var index string
@@ -375,6 +377,11 @@ again:
 	if c.void {
 		goto again
 	}
+	if _, ok := errors.AsType[infra.SwitchAGY](err); ok && !heard && !c.spoke {
+		spent = c.acp
+		c.state = Session{}
+		goto again
+	}
 	if err == errAway {
 		return c.save(Session{})
 	}
@@ -451,7 +458,11 @@ func (c *Chat) command(user int64, text string) (string, error) {
 		return c.back(), nil
 	}
 	if name == "model" {
-		return fmt.Sprintf("（现在是 %s，能换 %s。后面加 all 就全部聊天一起换）", c.using(), c.others()), nil
+		name := c.using()
+		if c.active != "" && c.active != c.Models[name] {
+			name += "，上次选用 " + c.active
+		}
+		return fmt.Sprintf("（现在是 %s，能换 %s。后面加 all 就全部聊天一起换）", name, c.others()), nil
 	}
 	if c.Models[name] == "" {
 		return "", nil
@@ -713,6 +724,7 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 	j.do = func(ctx context.Context, blocks []infra.Block) error { return c.speak(ctx, j, blocks) }
 	deadline, _ := ctx.Deadline()
 	c.begin(j, time.Until(deadline), blocks)
+	acted := false
 	var busy <-chan time.Time
 	if c.Group == 0 && owner {
 		busy = time.After(Busy)
@@ -726,9 +738,15 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 			heard = true
 			err = errors.Join(err, say(ctx, text))
 		case call := <-c.MCP.Calls:
+			if c.Group != 0 || call.Route == c.route {
+				acted = true
+			}
 			c.serve(ctx, call, owner)
 		case <-j.done:
 			if len(j.said) == 0 {
+				if change, ok := errors.AsType[infra.SwitchAGY](j.err); ok && acted {
+					return heard, j.tokens, errors.Join(change.Unwrap(), err)
+				}
 				return heard, j.tokens, errors.Join(j.err, err)
 			}
 		case <-busy:

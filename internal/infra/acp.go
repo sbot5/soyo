@@ -77,6 +77,7 @@ type packet struct {
 
 type reply struct {
 	text        strings.Builder
+	acted       bool
 	used        int // 会话现在有多长
 	doing, said func(string)
 }
@@ -103,20 +104,22 @@ const (
 type ACP struct {
 	requests[packet]
 	vendor, role string
+	agents       *Agents
+	Backup       bool
 	writer       *json.Encoder
 	writing      sync.Mutex
 	opening      sync.Mutex
 	replies      sync.Map
-	busy         *atomic.Int64
 }
 
 type object map[string]any
 
 // Agents 管这些进程：第一次用到才起，断了下次用到再起。
 type Agents struct {
-	Home  string
-	Busy  atomic.Int64 // 有几处正忙着，全闲下来才能换版
-	seats sync.Map
+	Home            string
+	Busy            atomic.Int64 // 有几处正忙着，全闲下来才能换版
+	seats           sync.Map
+	primary, backup atomic.Int64
 }
 
 type seat struct {
@@ -125,8 +128,16 @@ type seat struct {
 }
 
 func (g *Agents) Get(model, role string) (*ACP, error) {
-	a := &ACP{vendor: vendor(model), role: role, busy: &g.Busy}
-	v, _ := g.seats.LoadOrStore(a.vendor+role, &seat{})
+	return g.get(model, role, false)
+}
+
+func (g *Agents) get(model, role string, backup bool) (*ACP, error) {
+	a := &ACP{vendor: vendor(model), role: role, agents: g, Backup: backup}
+	key := a.vendor + role
+	if backup {
+		key += "/backup"
+	}
+	v, _ := g.seats.LoadOrStore(key, &seat{})
 	s := v.(*seat)
 	s.Lock()
 	defer s.Unlock()
@@ -181,6 +192,9 @@ func (a *ACP) start(home string) error {
 			args = append(args, "--sandbox")
 		}
 		cmd = exec.Command("agy", append(args, "--agent", "soyo-"+a.role)...)
+		if a.Backup {
+			cmd.Env = append(os.Environ(), "HOME="+a.agents.backupHome())
+		}
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -318,6 +332,9 @@ func (a *ACP) profile(persona []byte) error {
 	if err != nil {
 		return err
 	}
+	if a.Backup {
+		home = a.agents.backupHome()
+	}
 	dir := filepath.Join(home, ".gemini/config/agents/soyo-"+a.role)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -367,6 +384,7 @@ func (a *ACP) read(d *json.Decoder) error {
 				r.text.WriteString(chunk.Text)
 			// 动手的时候，前面那句话刚好说完整。
 			case "tool_call":
+				r.acted = true
 				r.flush()
 				r.doing(u.Title)
 			case "usage_update":
@@ -466,8 +484,8 @@ func (a *ACP) model(ctx context.Context, id, model string) error {
 
 // Prompt 返回会话现在有多长。每动一次手叫一声 doing，每说完一句叫一声 said。
 func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said func(string)) (int, error) {
-	a.busy.Add(1)
-	defer a.busy.Add(-1)
+	a.agents.Busy.Add(1)
+	defer a.agents.Busy.Add(-1)
 	r := &reply{doing: doing, said: said}
 	a.replies.Store(id, r)
 	defer a.replies.Delete(id)
@@ -490,11 +508,11 @@ func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing, said
 	left := strings.TrimSpace(r.text.String())
 	switch {
 	case err != nil:
-		return 0, spent(err)
+		return 0, a.spent(err, r.acted)
 	case p.Result.StopReason != "end_turn":
 		return 0, fmt.Errorf("模型没说完：%s %s", p.Result.StopReason, left)
 	case a.vendor == "agy" && left != "":
-		return 0, spent(errors.New(left))
+		return 0, a.spent(errors.New(left), r.acted)
 	}
 	r.flush()
 	return r.used, nil
@@ -506,20 +524,46 @@ var (
 	resetAt = regexp.MustCompile(`(?:resets|try again at) ([^.({]+)`)
 )
 
+// SwitchAGY 只在额度耗尽且没动过工具时允许换号重开。
+type SwitchAGY struct{ error }
+
+func (s SwitchAGY) Unwrap() error { return s.error }
+
 // spent 把额度用完的英文提示换成一句中文，原话只进日志。别的错照旧。
-func spent(err error) error {
+func (a *ACP) spent(err error, acted bool) error {
 	raw := err.Error()
 	if !quota.MatchString(raw) {
 		return err
 	}
 	log.Print(raw)
+	until := time.Unix(0, 0)
 	text := "额度用完了"
 	if m := resetIn.FindStringSubmatch(raw); m != nil {
 		if d, err := time.ParseDuration(m[1]); err == nil {
-			text += time.Now().Add(d).Format("，1月2日 15:04 恢复")
+			until = time.Now().Add(d)
+			text += until.Format("，1月2日 15:04 恢复")
 		}
 	} else if m := resetAt.FindStringSubmatch(raw); m != nil {
 		text += "，" + strings.TrimSpace(m[1]) + " 恢复"
+	}
+	if a.vendor != "agy" {
+		return errors.New(text)
+	}
+	g := a.agents
+	if _, err := os.Stat(g.backupHome()); os.IsNotExist(err) {
+		return errors.New(text)
+	} else if err != nil {
+		return err
+	}
+	if a.Backup {
+		g.backup.Store(until.UnixNano())
+		text = "AGY 备用号" + text
+	} else {
+		g.primary.Store(until.UnixNano())
+		text = "AGY 主号" + text
+	}
+	if !acted {
+		return SwitchAGY{errors.New(text)}
 	}
 	return errors.New(text)
 }

@@ -26,7 +26,7 @@ The reference is [madoka](https://github.com/majmadoka/madoka). Before making an
 - **She can have time of her own.** When enabled, she chooses what to explore, make, publish or leave unfinished, and when to wake up. She keeps her core persona and can develop her own interests and habits.
 - **Adding a feature means adding a folder to `tools/`.** Drop it in and it works from the next message. She can also develop tools in isolation, review and test them, then publish within existing grants. The owner can limit a specific job.
 - **Changing her core takes two models and a way back.** Gemini Neon (xhigh) plans, Codex (high) builds, the program checks, the owner approves the exact candidate in private, and `scripts/run.sh` restores the old build if the new one does not hold up. Neither model stands in for the other.
-- **The owner picks the model, per chat.** Switching never goes through a model and never happens on its own.
+- **The owner picks the model, per chat.** The program handles switching directly. With a backup Gemini login, it can temporarily use the second account or Codex when the primary quota runs out.
 - **Runs only on a Mac.**
 
 ## Two hard lines

@@ -147,11 +147,11 @@ func (c *Chat) warm() error {
 	if c.idle() || c.state.Read.IsZero() { // 没用过的会话，那边不会留着
 		c.state = Session{}
 	}
-	return c.prepare(ctx)
+	return c.prepare(ctx, nil)
 }
 
 // 平时一直续同一个会话。没有会话、人格、工具或模型变了、聊得太长、接不上，就新开一个，带上最近的原文。
-func (c *Chat) prepare(ctx context.Context) error {
+func (c *Chat) prepare(ctx context.Context, spent *infra.ACP) error {
 	installation.RLock()
 	tools, err := capabilities.Discover(c.Tools, c.Group == 0)
 	installation.RUnlock()
@@ -198,14 +198,17 @@ func (c *Chat) prepare(ctx context.Context) error {
 		}
 	}
 	persona = withTools(persona, tools)
-	model := c.Models[c.using()]
-	acp, err := c.Agents.Get(model, c.role())
+	acp, model, err := c.Agents.Route(ctx, c.Models[c.using()], c.role(), c.Models["codex"], spent)
 	if err != nil {
 		return err
 	}
 	fresh := acp != c.acp // 进程是新起的，原来的会话要先接回来
-	c.acp = acp
+	c.acp, c.active = acp, model
 	hash := fmt.Sprintf("%x", sha256.Sum256(append(persona, model...)))
+	if acp.Backup {
+		hash = "backup/" + hash
+		c.active += "（备用号）"
+	}
 	if c.state.ID != "" && c.state.Hash == hash && c.state.Input <= 60000 {
 		if !fresh {
 			return nil

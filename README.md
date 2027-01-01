@@ -71,7 +71,17 @@ The owner can send these in any chat. The program answers them itself, so they w
 | `/claude`, `/codex`, or any other name from `models` | Switches this chat. She keeps her memory and the last 30 messages. Add `all` to switch every chat |
 | `/back` | Goes back to the build that ran before her last upgrade |
 
-When a model runs out of quota or its process dies, only that reply or job is lost. The owner is told why in direct messages, and the next message starts the process again. What the vendor itself says about quota or errors is never posted in a group.
+For an optional second Gemini account, run these commands over SSH with the same macOS user and SSH environment as the service. Select the second account in the browser. Keep the sign-in code in the terminal.
+
+```sh
+backup="${SOYO_HOME:-$HOME/soyo}/agy-backup"
+mkdir -m 700 "$backup"
+HOME="$backup" agy login --no-browser
+```
+
+Once the primary account reports an exhausted quota, soyo checks the backup account with `agy usage --json` before each backup turn. Once a limit is reached, soyo waits until its reported reset before checking again. At least 50% of the account's weekly Gemini quota must remain. Below that level or when the backup account is exhausted, chats use `models.codex`. The next turn after the primary reset returns to Gemini. Core planning still requires Neon. A running turn can cross the threshold.
+
+An account change starts a fresh session with the chat's own history. Only a turn with no reply or tool activity can start over. If it fails, the owner hears why in direct messages. Vendor errors never go to the group.
 
 ## Busy groups and membership
 

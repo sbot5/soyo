@@ -106,11 +106,26 @@ func (c *Chat) upgrade(o order) (string, error) {
 // plan 让 Neon 出方案，等本人点头。一开始就说了直接做的，接着就动手。
 func (c *Chat) plan(j *job, o order) func(context.Context, []infra.Block) error {
 	return func(ctx context.Context, blocks []infra.Block) error {
-		if err := c.open(ctx, j, c.Planner, infra.Plan, "repo", planner); err != nil {
-			return err
-		}
-		if err := c.speak(ctx, j, blocks); err != nil {
-			return err
+		var spent *infra.ACP
+		for {
+			acp, model, err := c.Agents.Route(ctx, c.Planner, infra.Plan, "", spent)
+			if err != nil {
+				return err
+			}
+			j.acp = acp
+			j.Session, err = acp.Open(ctx, "", filepath.Join(c.Home, "repo"), model, "", []byte(planner))
+			if err != nil {
+				return err
+			}
+			err = c.speak(ctx, j, blocks)
+			if _, ok := errors.AsType[infra.SwitchAGY](err); ok && !acp.Backup && j.words == "" {
+				spent = acp
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			break
 		}
 		j.Plan = j.words
 		if !o.Go {

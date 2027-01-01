@@ -108,6 +108,15 @@ func mcp(url, method string, params fields) string {
 const lifeMenu = "rooms,share,routine,fault,develop,prepare_core"
 
 func model() {
+	backup := filepath.Base(os.Getenv("HOME")) == "agy-backup"
+	if len(os.Args) > 1 && os.Args[1] == "usage" {
+		quota, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), "quota"))
+		if err != nil || !backup {
+			panic("备用号额度查询错误")
+		}
+		json.NewEncoder(os.Stdout).Encode(fields{"status": "SUCCESS", "response": "Gemini Models\tWeekly Limit Remaining\t" + string(quota) + "%\t" + time.Now().Add(time.Hour).Format(time.RFC3339) + "\nGemini Models\tFive Hour Limit Remaining\t90%\t"})
+		return
+	}
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	var release, wake func()
 	pending := map[string]int{}
@@ -382,6 +391,21 @@ func model() {
 				answer = call("work", fields{"id": 1, "task": "追加"})
 			case strings.HasSuffix(text, "弄崩"), strings.HasSuffix(text, "重来"):
 				answer = call("work", fields{"id": 3, "task": text[len(text)-len("弄崩"):]})
+			case strings.HasSuffix(text, "换号") || strings.HasSuffix(text, "双耗尽") || strings.HasSuffix(text, "短限额"):
+				switch {
+				case agent == "codex-acp":
+					answer = "来自 Codex"
+				case backup && !strings.HasSuffix(text, "双耗尽"):
+					answer = "来自备用号 " + text
+				default:
+					reset := "15m"
+					if strings.HasSuffix(text, "短限额") {
+						reset = "1s"
+					}
+					update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": "Individual quota reached. Resets in " + reset + "."}})
+					out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
+					continue
+				}
 			case strings.HasSuffix(text, "额度"):
 				// 照真的录的：查到一半额度没了，三家都把英文提示当成她的话吐出来
 				say("我看看")
@@ -956,6 +980,46 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	send(2, 1, "小禾看清单")
 	read(2, "夜里：蓝莓糖")
 	stop()
+}
+
+func TestAGYAccounts(t *testing.T) {
+	s := newStage(t)
+	s.check(os.Mkdir("agy-backup", 0700))
+	quota := func(left string) { s.check(os.WriteFile("agy-backup/quota", []byte(left), 0600)) }
+	quota("50")
+	s.start()
+	s.ask("记住风铃", "soyo-owner-")
+	s.send(0, 1, "换号")
+	if !strings.Contains(s.receive(0, "来自备用号"), "记住风铃") {
+		t.Fatal("换号后没带上之前的对话")
+	}
+	s.ask("/model", "备用号")
+	s.send(2, 5, "小禾换号")
+	s.read(2, "来自备用号")
+	quota("49")
+	s.ask("换号", "来自 Codex")
+	s.ask("/model", "gpt-mock")
+	s.send(2, 5, "小禾换号")
+	s.read(2, "来自 Codex")
+	s.stop()
+	quota("96")
+	s.start()
+	s.ask("双耗尽", "来自 Codex")
+	s.send(2, 5, "小禾换号")
+	s.read(2, "来自 Codex")
+	s.stop()
+	s.start()
+	s.send(2, 5, "小禾额度")
+	s.read(2, "我看看")
+	s.receive(0, "群 2 那轮没跑成：AGY 主号额度用完了")
+	s.ask("换号", "来自备用号")
+	s.stop()
+	s.start()
+	s.ask("短限额", "来自备用号")
+	time.Sleep(time.Second)
+	s.ask("恢复了吗", "soyo-owner-")
+	s.ask("/model", "现在是 gemini，能换")
+	s.stop()
 }
 
 func TestHeartbeat(t *testing.T) {
