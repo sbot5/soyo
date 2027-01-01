@@ -43,6 +43,8 @@ type JobReport struct {
 type Message struct {
 	owner    bool
 	Report   *JobReport `json:"-"`
+	Notice   string     `json:"-"`
+	News     string     `json:"-"`
 	Outgoing string     `json:"-"` // 她主动说的话，只能从进程内排进来
 	Request  *Request   `json:"-"`
 	ID       int64      `json:"message_id"`
@@ -65,16 +67,17 @@ type exchange struct {
 }
 
 type Inbox struct {
-	Extra   *Inbox
-	talking int64
-	peers   map[int64]exchange
-	muted   time.Time
-	stop    context.CancelFunc
-	Gone    sync.Map // 对方撤回的消息号
-	Ready   chan struct{}
-	mu      sync.Mutex
-	queue   []Message
-	closed  bool
+	Extra    *Inbox
+	Handling map[int64]bool // 仅分流记录已出队、尚未答完的群友
+	talking  int64
+	peers    map[int64]exchange
+	muted    time.Time
+	stop     context.CancelFunc
+	Gone     sync.Map // 对方撤回的消息号
+	Ready    chan struct{}
+	mu       sync.Mutex
+	queue    []Message
+	closed   bool
 }
 
 // 主会话正在回答时，另外一个人的明确 @ 可以走第二路。
@@ -139,7 +142,7 @@ func (in *Inbox) Text(user int64, name, text string) {
 func (in *Inbox) Push(m Message) bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if in.closed || time.Now().Before(in.muted) {
+	if in.closed || m.Notice == "" && time.Now().Before(in.muted) {
 		return false
 	}
 	if !m.owner && in.talking != 0 && in.talking != m.User && slices.ContainsFunc(m.Message, func(s Segment) bool {
@@ -171,23 +174,37 @@ func (in *Inbox) Start(stop context.CancelFunc) bool {
 	return time.Now().After(in.muted)
 }
 
+func (in *Inbox) Finished() {
+	in.mu.Lock()
+	clear(in.Handling)
+	in.mu.Unlock()
+}
+
 func (in *Inbox) Has(user int64) bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	return slices.ContainsFunc(in.queue, func(m Message) bool { return m.User == user })
+	return in.Handling[user] || slices.ContainsFunc(in.queue, func(m Message) bool { return m.User == user }) || in.Extra != nil && in.Extra.Has(user)
 }
 
 // 群里本人和其他人分轮处理。私聊回报单独送，不能插到本人补话后面。
-func (in *Inbox) Take(prev []Message) []Message {
+func (in *Inbox) Take(prev []Message) (batch []Message) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	if in.Handling != nil {
+		defer func() {
+			for _, m := range batch {
+				in.Handling[m.User] = true
+			}
+		}()
+	}
 	first := in.queue[0]
 	if len(prev) != 0 {
 		first = prev[0]
 	}
 	for i, m := range in.queue {
-		if m.owner != first.owner || (m.Report != nil) != (first.Report != nil) {
-			batch := in.queue[:i:i]
+		separate := (m.Notice != "" || first.Notice != "" || m.News != "" || first.News != "") && (len(prev) > 0 || i > 0)
+		if separate || m.owner != first.owner || (m.Report != nil) != (first.Report != nil) {
+			batch = in.queue[:i:i]
 			in.queue = in.queue[i:]
 			if !in.closed {
 				in.Ready <- struct{}{}
@@ -195,7 +212,7 @@ func (in *Inbox) Take(prev []Message) []Message {
 			return batch
 		}
 	}
-	batch := in.queue
+	batch = in.queue
 	in.queue = nil
 	return batch
 }
@@ -269,12 +286,20 @@ func (q *QQ) Listen(owner int64, bots []int64, in map[int64]*Inbox) error {
 			(e.User == e.Self || e.User == 0) {
 			ch.mute(time.Duration(e.Duration) * time.Second)
 			ch.Extra.mute(time.Duration(e.Duration) * time.Second)
+			if e.Duration > 0 {
+				ch.Push(Message{Notice: "stop"})
+			}
+			continue
+		}
+		if ch != nil && e.Group > 0 && e.Post == "notice" && e.Notice == "group_decrease" && e.User > 0 {
+			ch.Push(Message{Notice: "stop", User: e.User})
 			continue
 		}
 		if ch != nil && e.ID != 0 && (e.Notice == "group_recall" || e.Notice == "friend_recall") {
 			ch.Gone.Store(e.ID, true)
 			if ch.Extra != nil {
 				ch.Extra.Gone.Store(e.ID, true)
+				ch.Push(Message{Notice: "recall", ID: e.ID})
 			}
 		}
 		if e.Post != "message" || e.User == e.Self || e.User == 0 || e.Self == 0 {
@@ -388,18 +413,15 @@ func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ..
 }
 
 // Fold 把几段话合成一张聊天记录。私聊只发给本人。
-func (q *QQ) Fold(ctx context.Context, group, owner, self int64, name string, texts []string) error {
+func (q *QQ) Fold(ctx context.Context, group, owner, self int64, name string, texts []string) (int64, error) {
 	var nodes []Part
 	for _, text := range texts {
 		nodes = append(nodes, Part{"node", object{"user_id": self, "nickname": name, "content": []Part{Text(text)}}})
 	}
-	var err error
 	if group == 0 {
-		_, err = q.deliver(ctx, "send_private_forward_msg", object{"user_id": owner, "messages": nodes})
-	} else {
-		_, err = q.deliver(ctx, "send_group_forward_msg", object{"group_id": group, "messages": nodes})
+		return q.deliver(ctx, "send_private_forward_msg", object{"user_id": owner, "messages": nodes})
 	}
-	return err
+	return q.deliver(ctx, "send_group_forward_msg", object{"group_id": group, "messages": nodes})
 }
 
 func (q *QQ) deliver(ctx context.Context, method string, params object) (int64, error) {
@@ -425,6 +447,8 @@ func (q *QQ) React(ctx context.Context, message int64, face string) error {
 type Content struct {
 	ID, User, Self int64
 	QuotedID       int64
+	Indirect       bool
+	Written        string // 只取本人输入的文字，不含名片、图片摘要和转发
 	Direct, Quoted string // 消息本身和明确引用的末张图，转发内的图只供阅读
 	Name, Text     string
 	Quote          string // 引用的那条，不算他这次说的
@@ -445,6 +469,7 @@ func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, le
 	for _, s := range m.Message {
 		switch s.Type {
 		case "text":
+			c.Written += s.Data.Text + "\n"
 			c.Text += s.Data.Text
 		case "at":
 			name := s.Data.QQ
@@ -486,6 +511,7 @@ func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, le
 			}
 			c.Text += heard.Text
 		case "forward":
+			c.Indirect = true
 			c.Text += "[聊天记录]"
 			if *left == 0 {
 				break
@@ -532,6 +558,7 @@ func (q *QQ) Read(ctx context.Context, m Message, people map[int64]Member) Conte
 		c.Quote = "（引用了一条看不到的消息）"
 		return c
 	}
+	c.QuotedID = quoted.ID
 	quoted.Self = m.Self
 	ref, _ := q.content(ctx, quoted, people, &left)
 	if quoted.User == m.Self {
@@ -539,7 +566,7 @@ func (q *QQ) Read(ctx context.Context, m Message, people map[int64]Member) Conte
 		c.At = true
 	}
 	if quoted.User == m.User || quoted.User == m.Self {
-		c.Quoted, c.QuotedID = ref.Direct, quoted.ID
+		c.Quoted = ref.Direct
 	}
 	c.Quote = fmt.Sprintf("（引用%s：%s）", ref.Name, ref.Text)
 	c.Images = append(ref.Images, c.Images...)

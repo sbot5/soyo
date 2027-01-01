@@ -158,12 +158,13 @@ func (c *Chat) prepare(ctx context.Context, spent *infra.ACP) error {
 	if err != nil {
 		return err
 	}
+	c.groupMemory(tools, false)
 	if c.Primary == nil {
 		tools = append(tools, c.hands()...)
 		tools = append(tools, c.fault())
 	} else {
-		// 另一条会话只回答群友，不跟主会话争着记事或派活。
-		tools = slices.DeleteFunc(tools, func(t capabilities.Tool) bool { return t.Name == "remember" || t.Audience == "owner" })
+		// 分流只接当事人的取消请求，不能写新记忆或派活。
+		tools = slices.DeleteFunc(tools, func(t capabilities.Tool) bool { return t.Audience == "owner" })
 	}
 	alive := ctx
 	if c.Group == 0 {
@@ -192,9 +193,9 @@ func (c *Chat) prepare(ctx context.Context, spent *infra.ACP) error {
 		persona = fmt.Appendf(persona, "想发表情就写 [[表情:名字]]，可选：%s\n", strings.Join(names, "、"))
 	}
 	if c.Group != 0 {
-		persona = append(persona, manners...)
+		persona = append(persona, manners+company...)
 		if c.Primary != nil {
-			persona = append(persona, "主会话正忙，你只回答这次单独叫你的问题。\n"...)
+			persona = append(persona, "主会话正忙，你只回答这次单独叫你的问题。remember 只可用 quiet、forget 或 close 处理当事人取消。\n"...)
 		}
 	}
 	persona = withTools(persona, tools)
@@ -204,7 +205,7 @@ func (c *Chat) prepare(ctx context.Context, spent *infra.ACP) error {
 	}
 	fresh := acp != c.acp // 进程是新起的，原来的会话要先接回来
 	c.acp, c.active = acp, model
-	hash := fmt.Sprintf("%x", sha256.Sum256(append(persona, model...)))
+	hash := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(persona, "%s/%d", model, len(c.Room.View().Hidden))))
 	if acp.Backup {
 		hash = "backup/" + hash
 		c.active += "（备用号）"

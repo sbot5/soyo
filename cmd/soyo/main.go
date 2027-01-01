@@ -81,7 +81,7 @@ func run() error {
 	for _, id := range ids {
 		in[id] = &infra.Inbox{Ready: make(chan struct{}, 1)}
 	}
-	base := mind.Chat{Config: cfg, Private: in[0], Notes: memory.Notes{Home: home}, QQ: qq, Agents: agents, Sessions: sessions}
+	base := mind.Chat{Rooms: in, Config: cfg, Private: in[0], Notes: memory.Notes{Home: home}, QQ: qq, Agents: agents, Sessions: sessions}
 	if err := base.Restore(in); err != nil {
 		return err
 	}
@@ -92,7 +92,11 @@ func run() error {
 		if id == 0 {
 			c.Dir = work
 		} else {
-			ch.Extra = &infra.Inbox{Ready: make(chan struct{}, 1)}
+			c.Room, err = memory.OpenRoom(home, id)
+			if err != nil {
+				return err
+			}
+			ch.Extra = &infra.Inbox{Ready: make(chan struct{}, 1), Handling: map[int64]bool{}}
 			extra := c
 			extra.Primary, extra.MCP = ch, mcp[-id]
 			wg.Go(func() { extra.Run(ch.Extra, memory.History{}) })

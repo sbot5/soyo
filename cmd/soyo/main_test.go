@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -172,6 +173,13 @@ func model() {
 			}
 			urls[id] = req.Params.MCPServers[0].URL
 			menus[id] = mcp(urls[id], "tools/list", nil)
+			if menus[id] == "" && strings.Contains(persona, "你在原群里决定") {
+				if agent != "soyo-guest" {
+					panic("回访必须在原群")
+				}
+				menus[id] = "回访"
+				break
+			}
 			for name := range strings.SplitSeq(menus[id], ",") {
 				if !strings.Contains(persona, "- "+name+"：") {
 					panic("系统提示里没写 " + name)
@@ -185,6 +193,9 @@ func model() {
 				break
 			}
 			if menus[id] == "remember,recall" {
+				if strings.Contains(persona, "主会话正忙") {
+					menus[id] = "分流"
+				}
 				break
 			}
 			group := !strings.Contains(menus[id], "vault")
@@ -236,6 +247,7 @@ func model() {
 			}
 			text = strings.TrimSpace(text)
 			answer, used := id+" "+text, 100
+			answer = regexp.MustCompile(`〔[0-9a-f]+ #-?[0-9]+〕`).ReplaceAllString(answer, "")
 			update := func(body fields) {
 				out.Encode(fields{"method": "session/update", "params": fields{"sessionId": id, "update": body}})
 			}
@@ -248,6 +260,11 @@ func model() {
 				return mcp(urls[id], "tools/call", fields{"name": name, "arguments": args})
 			}
 			switch {
+			case menus[id] == "回访":
+				if !strings.Contains(text, "竹叶画法") || !strings.Contains(text, "来看看这几片竹叶") {
+					panic("非本群约定")
+				}
+				answer = `{"pick":1}`
 			case menus[id] == lifeMenu:
 				share := func(room int, s string) string { return call("share", fields{"room": room, "text": s}) }
 				switch {
@@ -342,7 +359,8 @@ func model() {
 				if strings.Contains(text, "蓝莓糖") {
 					say("翻翻看")
 					act()
-					call("remember", fields{"title": "夜里", "summary": "蓝莓糖"})
+					call("remember", fields{"source": 60, "kind": "lore", "title": "夜里", "summary": "蓝莓糖"})
+					os.WriteFile("dreamed", nil, 0600)
 				}
 				answer = "不发出去"
 			case strings.HasSuffix(text, "接着改"):
@@ -442,8 +460,16 @@ func model() {
 				answer = "[[贴:捂脸]]@同学5 看[这里](https://example.org/)"
 			case strings.HasSuffix(text, "长篇"):
 				answer = strings.Repeat("长", 301)
+			case strings.HasSuffix(text, "画好叫我"):
+				answer = call("remember", fields{"source": 50, "kind": "thread", "title": "竹叶", "summary": "竹叶画法", "invite": "画好叫我"})
+			case strings.HasSuffix(text, "接着画"):
+				if strings.Contains(text, "竹叶画法") {
+					answer = "记得那张画"
+				} else {
+					answer = "想画什么"
+				}
 			case strings.HasSuffix(text, "记一笔"):
-				answer = call("remember", fields{"title": "花园", "summary": "紫色鸢尾", "note": "窗边", "public": true})
+				answer = call("remember", fields{"source": 10, "kind": "lore", "title": "花园", "summary": "紫色鸢尾，窗边"})
 			case strings.HasSuffix(text, "查以前"):
 				answer = call("recall", fields{"query": "回溯 花园"})
 			case strings.HasSuffix(text, "看清单"):
@@ -975,7 +1001,7 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	stop()
 	check(os.WriteFile("night", nil, 0600))
 	start()
-	waitFor("memory/2/夜里.md")
+	waitFor("dreamed")
 	check(os.WriteFile("mind/soul.md", []byte("第二天"), 0600))
 	send(2, 1, "小禾看清单")
 	read(2, "夜里：蓝莓糖")
@@ -1019,6 +1045,23 @@ func TestAGYAccounts(t *testing.T) {
 	time.Sleep(time.Second)
 	s.ask("恢复了吗", "soyo-owner-")
 	s.ask("/model", "现在是 gemini，能换")
+	s.stop()
+}
+
+func TestRelationships(t *testing.T) {
+	s := newStage(t)
+	s.start()
+	s.send(2, 5, "小禾竹叶画好叫我")
+	s.receive(2, "记住了")
+	s.stop()
+	enableLife(t, s)
+	s.start()
+	s.recall(fields{"post_type": "notice", "notice_type": "group_ban", "group_id": 3, "user_id": 9, "self_id": 9, "duration": 60})
+	s.receive(2, "[@5] 来看看这几片竹叶")
+	for _, user := range []int{7, 5} {
+		s.recall(fields{"post_type": "message", "message_type": "group", "group_id": 2, "user_id": user, "self_id": 9, "message_id": 100 + user, "sender": fields{"nickname": "同名"}, "message": []fields{{"type": "text", "data": fields{"text": "小禾接着画"}}}})
+		s.receive(2, map[int]string{7: "想画什么", 5: "记得那张画"}[user])
+	}
 	s.stop()
 }
 

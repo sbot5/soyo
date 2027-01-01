@@ -19,7 +19,10 @@ type Line struct {
 	Status      string   `json:",omitempty"`
 	ID          int64    `json:",omitempty"` // QQ 的消息号，对方撤回时靠它找
 	ImageFor    int64    `json:",omitempty"` // 直接附图的人，或这张绘图的请求人。原图不落盘
-	Images      []string `json:"-"`          // 图的网址很快失效，不落盘
+	Reply       int64    `json:",omitempty"`
+	Sources     []int64  `json:",omitempty"`
+	Indirect    bool     `json:",omitempty"`
+	Images      []string `json:"-"` // 图的网址很快失效，不落盘
 }
 
 func (l Line) file(dir string) string {

@@ -44,7 +44,7 @@ func Memory(private bool) []Tool {
 	}
 	return []Tool{
 		{Name: "remember", Description: "记住一件事，或者更新已有的词条。", Input: json.RawMessage(`{"type":"object","properties":{` + props + `},"required":["title","summary"]}`)},
-		{Name: "recall", Description: "查你记得的事和以前的聊天原文，关键词用空格隔开。", Input: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`)},
+		{Name: "recall", Description: "查你记得的事和以前的聊天原文，关键词用空格隔开。可用 #消息号 核对出处。", Input: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`)},
 	}
 }
 
@@ -101,14 +101,17 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 	if i < 0 {
 		return nil, fmt.Errorf("没有工具 %s", c.Name)
 	}
+	t := tools[i]
 	switch c.Name {
 	case "remember":
+		if t.Do != nil {
+			break
+		}
 		return []infra.Block{{Type: "text", Text: "记住了"}}, notes.Remember(c.Arguments)
 	case "recall":
 		text, err := notes.Recall(ctx, c.Arguments)
 		return []infra.Block{{Type: "text", Text: Clip(text)}}, err
 	}
-	t := tools[i]
 	if t.Audience == "owner" && !owner {
 		if t.Name == "work" || t.Name == "jobs" || t.Name == "upgrade" {
 			return nil, errors.New("只有本人能派活和管理任务。建议有用的话，可以请对方联系维护我的人来授权")

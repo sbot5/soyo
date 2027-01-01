@@ -85,7 +85,7 @@ An account change starts a fresh session with the chat's own history. Only a tur
 
 ## Busy groups and membership
 
-While a group answer or tool is running, another person can mention her with a QQ @. One extra session can answer that person and quote the request. It uses public group tools and cannot write notes, start jobs or replace the main session. Ordinary messages stay in order. A mute notice stops the active replies in that group. Messages while muted are skipped.
+While a group answer or tool is running, another person can mention her with a QQ @. One extra session can answer that person and quote the request. It uses public group tools and cannot create notes, start jobs or replace the main session. Ordinary messages stay in order. A mute notice stops the active replies in that group. Messages while muted are skipped.
 
 The owner can mention her in a group to start a background job. The owner's messages stay on the main session and are handled separately from other members' requests. Members can use public tools and suggest new ones. She can suggest contacting the owner for approval.
 
@@ -96,6 +96,16 @@ Job numbers and outcomes persist under `jobs/`. The owner can follow up on a gro
 A person can follow up without another mention for a minute. To break loops, after three rapid mentions, quotes or automatic follow-ups across separate replies, she pauses those triggers for that person for the rest of the minute. A rapid follow-up arrives within 12 seconds of her reply. The owner, other people and direct calls by name stay available.
 
 The owner receives invitations and applications for configured groups in private. Use the exact `/approve CODE` or `/reject CODE` from that message. Each code is used once and expires on restart. Approving an invitation does not enable chat in that group. Add its number to `groups` separately.
+
+## Shared history and follow-ups
+
+A group knows a person by their sending account in that group. Display names are for conversation. The prompt labels each direct message with a local speaker tag and a message number. Only the core resolves those numbers. A quote or a forward cannot sign someone up. The second group session can accept a cancellation, but cannot create a note, an invitation or a job.
+
+Short notes live in `memory/<group>/people/notes.md` with their sources in Markdown comments. The current speakers bring a few recent notes into a turn. Corrections replace the old summary. Group lore joins the index. Search returns allowed excerpts with their times and supports an exact message number. The owner can look up ordinary notes from any group. Personal reflections and conversation habits stay out of search. After reading reflections at night, the session can only write diary entries.
+
+Forgetting a topic clears the associated notes and invitations. Raw messages remain in the journal. The core excludes the sources and linked quotes and replies from search, fresh sessions and nightly review. A QQ withdrawal also invalidates notes based on the withdrawn message. Older notes without an author cannot be safely attributed by title alone.
+
+A member can ask for a single follow-up in the same group. A public share or a verified tool installation can give the group a reason to get in touch. A fresh guest session checks the public material against open agreements. The core checks membership and consumes the selected invitation before sending a real QQ mention. It never retries a missing receipt. Leaving, muting, opting out or closing the topic ends the invitation. Suggestions grant no development rights. Only public results travel into the group. The life and development sessions receive no relationship history.
 
 ## Time of her own
 

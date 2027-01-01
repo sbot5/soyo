@@ -436,6 +436,11 @@ func (c *Chat) report(j *job, r *run) {
 		log.Print(err)
 		return
 	}
+	if d := j.Dev; d != nil && r.err == nil && d.Commit != "" && d.Installed == d.Commit {
+		for _, group := range c.Groups {
+			c.Rooms[group].Push(infra.Message{News: d.Tool})
+		}
+	}
 	// 私聊刚转后台时图片可能已经发出，静默标记不能变成下一轮的后台来信。
 	if j.Chat && strings.TrimSpace(answer) == "[[noreply]]" {
 		return
@@ -488,7 +493,7 @@ func reportNodes(title, text string) []string {
 func (c *Chat) forwardReport(ctx context.Context, m infra.Message) error {
 	r := m.Report
 	title := fmt.Sprintf("群 %d · %s", m.Group, r.Status)
-	err := c.QQ.Fold(ctx, 0, c.Owner, m.Self, c.Names[0], reportNodes(title, r.Detail))
+	_, err := c.QQ.Fold(ctx, 0, c.Owner, m.Self, c.Names[0], reportNodes(title, r.Detail))
 	notice := r.Status + "，详情已私发。"
 	if err != nil {
 		notice = r.Status + "，私聊回执未确认。"

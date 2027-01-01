@@ -39,6 +39,7 @@ type Config struct {
 
 // 一个聊天一个 Chat，在自己的 goroutine 里从头跑到尾，互不等待。
 type Chat struct {
+	Rooms   map[int64]*infra.Inbox
 	Private *infra.Inbox // 核心候选版只告诉本人
 	Primary *infra.Inbox // 只有分流的群聊有这一项
 	Config
@@ -77,7 +78,9 @@ func (c *Chat) Run(in *infra.Inbox, history memory.History) {
 	c.history, c.in = history, in
 	if c.Primary != nil {
 		for range in.Ready {
-			if err := c.turn(in.Take(nil)); err != nil && !errors.Is(err, context.Canceled) {
+			err := c.turn(in.Take(nil))
+			in.Finished()
+			if err != nil && !errors.Is(err, context.Canceled) {
 				c.fail(err)
 			}
 			c.state = Session{}
@@ -147,6 +150,11 @@ func (c *Chat) forget() bool {
 		if _, gone := c.in.Gone.LoadAndDelete(l.ID); !gone {
 			return false
 		}
+		if c.Room != nil {
+			if err := c.Room.Withdraw(l.ID); err != nil {
+				log.Printf("群 %d 撤回记录：%v", c.Group, err)
+			}
+		}
 		if err := l.Erase(filepath.Join(c.Home, "journal")); err != nil {
 			log.Printf("撤回的没抹掉: %v", err)
 		}
@@ -183,7 +191,23 @@ func (c *Chat) turn(batch []infra.Message) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
+	if len(batch) > 0 {
+		m := batch[0]
+		switch m.Notice {
+		case "recall":
+			c.forget()
+			return c.Room.Withdraw(m.ID)
+		case "stop":
+			return c.Room.Stop(m.User)
+		}
+	}
 	if !c.in.Start(cancel) {
+		return nil
+	}
+	if len(batch) > 0 && batch[0].News != "" {
+		if err := c.follow(ctx, batch[0]); err != nil && ctx.Err() == nil {
+			log.Printf("群 %d 回访：%v", c.Group, err)
+		}
 		return nil
 	}
 	if c.idle() {
@@ -219,6 +243,21 @@ collect:
 				continue
 			}
 			msg := c.QQ.Read(ctx, m, c.people)
+			var cited []int64
+			if c.Group != 0 && msg.QuotedID != 0 {
+				var err error
+				cited, err = c.Citations(ctx, msg.QuotedID)
+				if err != nil {
+					return err
+				}
+			}
+			if c.Room.View().Hides(memory.Line{Reply: msg.QuotedID, Sources: cited}) {
+				cited = nil
+				msg.Quoted, msg.Quote, msg.Images, msg.QuotedID = "", "（引用已收起）", nil, 0
+				if msg.Direct != "" {
+					msg.Images = []string{msg.Direct}
+				}
+			}
 			if answer, err := c.command(m.User, msg.Text); err != nil {
 				return err
 			} else if answer != "" {
@@ -237,7 +276,7 @@ collect:
 			if hit && m.User > 0 && m.User != c.Owner && (msg.At || !called) && room.Repeating(m.User) {
 				continue
 			}
-			line := memory.Line{ID: m.ID, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}
+			line := memory.Line{ID: m.ID, Reply: msg.QuotedID, Sources: cited, Indirect: msg.Indirect || msg.Quote != "" && msg.QuotedID == 0, User: m.User, Name: msg.Name, Text: capabilities.Clip(msg.Quote + msg.Text), Called: called, Images: msg.Images}
 			if msg.Direct != "" {
 				line.ImageFor = m.User
 			}
@@ -275,10 +314,14 @@ collect:
 		}
 	}
 again:
-	if c.forget(); len(c.history.Lines) == 0 || partner != 0 && len(c.calls) == 0 {
+	c.forget()
+	c.void = false
+	b := c.Room.View()
+	c.history.Lines = slices.DeleteFunc(c.history.Lines, b.Hides)
+	c.history.Older = slices.DeleteFunc(c.history.Older, b.Hides)
+	if len(c.history.Lines) == 0 || partner != 0 && len(c.calls) == 0 {
 		return nil
 	}
-	c.void = false
 	owner := c.Group == 0 || len(c.calls) > 0 && c.calls[0].User == c.Owner
 	for _, m := range c.calls {
 		if partner = m.User; partner < 0 {
@@ -296,6 +339,21 @@ again:
 	if err := c.prepare(ctx, spent); err != nil {
 		return err
 	}
+	if c.Group != 0 {
+		c.Seen = map[int64]int64{}
+		c.Used = map[int64]bool{}
+		for _, m := range c.calls {
+			c.Cite(m.ID, m.QuotedID)
+		}
+		for _, l := range c.history.Lines {
+			if l.User > 0 && l.ID != 0 {
+				c.Seen[l.ID] = l.User
+				if c.Used[l.ID] {
+					c.Cite(l.Sources...)
+				}
+			}
+		}
+	}
 	var index string
 	if c.state.Read.IsZero() {
 		var err error
@@ -305,6 +363,7 @@ again:
 	}
 	m := c.drawRequest()
 	text, pictures := c.unread()
+	text = c.company(false) + text
 	if c.Group != 0 {
 		p := c.people[c.Owner]
 		if name := cmp.Or(p.Card, p.Nickname); name != "" {
@@ -526,7 +585,10 @@ func (c *Chat) unread() (string, []picture) {
 			}
 			if c.Group != 0 && l.User != 0 {
 				// 名片是自己填的，不能让人冒充
-				who = strings.ReplaceAll(who, "最熟的那位", "") + c.tags(l.User, seen[l.User])
+				who = infra.Indent(strings.ReplaceAll(who, "最熟的那位", "") + c.tags(l.User, seen[l.User]))
+				if l.ID != 0 {
+					fmt.Fprintf(&b, "〔%s #%d〕", l.Speaker(), l.ID)
+				}
 				seen[l.User] = true
 			}
 			if l.Called && c.Group != 0 {
@@ -630,6 +692,9 @@ func (c *Chat) send(ctx context.Context, line memory.Line, parts ...infra.Part) 
 		return errors.New("有话被撤回，没发")
 	}
 	c.spoke = true
+	if c.Group != 0 {
+		line.Sources = slices.Sorted(maps.Keys(c.Used))
+	}
 	return c.deliver(ctx, line, parts...)
 }
 
@@ -640,17 +705,21 @@ func (c *Chat) deliver(ctx context.Context, line memory.Line, parts ...infra.Par
 		return ctx.Err()
 	}
 	if parts == nil && c.Group != 0 && utf8.RuneCountInString(text) > long {
-		err = c.QQ.Fold(ctx, c.Group, c.Owner, c.self, c.Names[0], strings.Split(text, "\n\n"))
+		line.ID, err = c.QQ.Fold(ctx, c.Group, c.Owner, c.self, c.Names[0], strings.Split(text, "\n\n"))
 	} else {
 		if parts == nil {
-			parts = c.address(text)
+			if c.Group != 0 && len(c.calls) == 0 {
+				parts = []infra.Part{infra.Text(text)}
+			} else {
+				parts = c.address(text)
+			}
 		}
 		if c.Primary != nil && c.target != 0 {
 			parts = append([]infra.Part{infra.Reply(c.target)}, parts...)
 		}
 		var id int64
 		id, err = c.QQ.Send(ctx, c.Group, c.Owner, text, parts...)
-		if line.ImageFor != 0 {
+		if c.Group != 0 || line.ImageFor != 0 {
 			line.ID = id
 		}
 	}

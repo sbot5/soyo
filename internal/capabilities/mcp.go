@@ -77,7 +77,7 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "initialize":
 		result = object{"protocolVersion": req.Params.ProtocolVersion, "capabilities": object{"tools": object{}}, "serverInfo": object{"name": "soyo", "version": "1"}}
 	case "tools/list":
-		var list []object
+		list := []object{}
 		for _, t := range menu.Tools {
 			list = append(list, object{"name": t.Name, "description": t.Description, "inputSchema": t.Input})
 		}

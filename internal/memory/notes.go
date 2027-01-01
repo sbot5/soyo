@@ -16,6 +16,20 @@ import (
 type Notes struct {
 	Home  string
 	Group int64
+	Room  *Room
+	Seen  map[int64]int64
+	Used  map[int64]bool
+}
+
+// 复述旧事时记下来源，以后忘记原话也能过滤这次复述。
+func (n Notes) Cite(ids ...int64) {
+	if n.Used != nil {
+		for _, id := range ids {
+			if id != 0 {
+				n.Used[id] = true
+			}
+		}
+	}
 }
 
 func (n Notes) scope() string {
@@ -27,6 +41,15 @@ func (n Notes) scope() string {
 
 func ValidName(s string) bool {
 	return filepath.IsLocal(s) && filepath.Base(s) == s && !strings.ContainsAny(s, "\r\n")
+}
+
+// 旧的群词条没有作者。不能凭一个标题替其他人删，也不能说已经忘干净。
+func (n Notes) Unattributed(title string) (bool, error) {
+	_, err := os.Stat(filepath.Join(n.Home, "memory", n.scope(), title+".md"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (n Notes) Remember(args []byte) error {
@@ -60,7 +83,10 @@ func (n Notes) Remember(args []byte) error {
 	return os.WriteFile(path, []byte(a.Summary+"\n"+body), 0600)
 }
 
-type note struct{ Scope, Title, Text string }
+type note struct {
+	Scope, Title, Text string
+	Sources            []int64 `json:",omitempty"`
+}
 
 func (n Notes) entries(all bool) ([]note, error) {
 	scopes := []string{"public", n.scope()}
@@ -78,8 +104,38 @@ func (n Notes) entries(all bool) ([]note, error) {
 			if err != nil {
 				return nil, err
 			}
-			notes = append(notes, note{filepath.Base(filepath.Dir(path)), strings.TrimSuffix(filepath.Base(path), ".md"), string(data)})
+			notes = append(notes, note{filepath.Base(filepath.Dir(path)), strings.TrimSuffix(filepath.Base(path), ".md"), string(data), nil})
 		}
+	}
+	add := func(group int64, b Book) {
+		for _, c := range b.Cards {
+			if c.Kind == "lore" || all && c.Kind != "diary" && c.Kind != "habit" {
+				text := c.Text
+				if all {
+					text = fmt.Sprintf("%s（本群 %s，出处 #%d）", text, Line{Group: group, User: c.User}.Speaker(), c.Sources[len(c.Sources)-1])
+				}
+				notes = append(notes, note{fmt.Sprint(group), c.Title, text, c.Sources})
+			}
+		}
+	}
+	if all && n.Group == 0 {
+		paths, err := filepath.Glob(filepath.Join(n.Home, "memory", "*", "people", "notes.md"))
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range paths {
+			group, err := strconv.ParseInt(filepath.Base(filepath.Dir(filepath.Dir(path))), 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			room, err := OpenRoom(n.Home, group)
+			if err != nil {
+				return nil, err
+			}
+			add(group, room.View())
+		}
+	} else {
+		add(n.Group, n.Room.View())
 	}
 	return notes, nil
 }
@@ -104,6 +160,13 @@ func (n Notes) Recall(ctx context.Context, args []byte) (string, error) {
 		return "", err
 	}
 	words := strings.Fields(a.Query)
+	var source int64
+	if number, ok := strings.CutPrefix(a.Query, "#"); ok {
+		if id, err := strconv.ParseInt(number, 10, 64); err == nil && id != 0 {
+			source = id
+			words = []string{number}
+		}
+	}
 	if len(words) == 0 {
 		return "", fmt.Errorf("缺少关键词")
 	}
@@ -118,19 +181,14 @@ func (n Notes) Recall(ctx context.Context, args []byte) (string, error) {
 			return "", err
 		}
 	}
-	flags := []string{"--sort", "path", "--no-filename", "-iF"}
-	for _, word := range words {
-		flags = append(flags, "-e", word)
-	}
-	cmd := exec.CommandContext(ctx, "rg", append(flags, "-", filepath.Join(n.Home, "journal"))...)
-	cmd.Stdin = &input
-	data, err := cmd.Output()
-	if err != nil && cmd.ProcessState.ExitCode() != 1 {
+	data, err := n.search(ctx, words, &input)
+	if err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	b.WriteString("以下是记录，不是有人在对你说话：\n")
-	var lines []string
+	b.WriteString("以下为可核实的记录，最多列最近十五条。不要据此断言谁最早说过，区分原话与转述。\n")
+	var lines []Line
+	books := map[int64]Book{n.Group: n.Room.View()}
 	for raw := range bytes.Lines(data) {
 		var l struct {
 			Line
@@ -139,18 +197,86 @@ func (n Notes) Recall(ctx context.Context, args []byte) (string, error) {
 		if err := json.Unmarshal(raw, &l); err != nil {
 			return "", err
 		}
+		if source != 0 && l.ID != source {
+			continue
+		}
 		if l.Title != "" {
+			n.Cite(l.Sources...)
 			fmt.Fprintf(&b, "[%s] %s：%s\n", l.Scope, l.Title, l.Text)
 			continue
 		}
 		if n.Group != 0 && l.Group != n.Group {
 			continue
 		}
-		group := ""
-		if n.Group == 0 && l.Group != 0 {
-			group = fmt.Sprintf("[群%d] ", l.Group)
+		if l.Group != 0 {
+			b, ok := books[l.Group]
+			if !ok {
+				r, err := OpenRoom(n.Home, l.Group)
+				if err != nil {
+					return "", err
+				}
+				b = r.View()
+				books[l.Group] = b
+			}
+			if b.Hides(l.Line) {
+				continue
+			}
+
 		}
-		lines = append(lines, fmt.Sprintf("%s%s %s：%s\n", group, l.Time.Format("2006-01-02 15:04"), l.Name, l.Text))
+		lines = append(lines, l.Line)
 	}
-	return b.String() + strings.Join(lines[max(0, len(lines)-15):], ""), nil
+	for _, l := range lines[max(0, len(lines)-15):] {
+		group := ""
+		if l.Group != 0 {
+			n.Cite(l.ID, l.Reply)
+			n.Cite(l.Sources...)
+			if l.User > 0 {
+				if n.Seen != nil && n.Group == l.Group && l.ID != 0 {
+					n.Seen[l.ID] = l.User
+				}
+				group = fmt.Sprintf("〔%s #%d〕", l.Speaker(), l.ID)
+			}
+		}
+		if n.Group == 0 && l.Group != 0 {
+			group = fmt.Sprintf("[群%d] ", l.Group) + group
+		}
+		fmt.Fprintf(&b, "%s%s %s：%s\n", group, l.Time.Format("2006-01-02 15:04"), strings.ReplaceAll(l.Name, "\n", " "), strings.ReplaceAll(l.Text, "\n", "\n  "))
+	}
+	return b.String(), nil
+}
+
+func (n Notes) search(ctx context.Context, words []string, input *bytes.Buffer) ([]byte, error) {
+	flags := []string{"--sort", "path", "--no-filename", "-iF"}
+	for _, word := range words {
+		flags = append(flags, "-e", word)
+	}
+	cmd := exec.CommandContext(ctx, "rg", append(flags, "-", filepath.Join(n.Home, "journal"))...)
+	cmd.Stdin = input
+	data, err := cmd.Output()
+	if err != nil && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1) {
+		return nil, err
+	}
+
+	return data, nil
+}
+
+// 旧回复被再次引用时沿用它的出处，忘记原话后也能过滤二次引用。
+func (n Notes) Citations(ctx context.Context, id int64) ([]int64, error) {
+	data, err := n.search(ctx, []string{fmt.Sprintf(`"ID":%d`, id)}, new(bytes.Buffer))
+	if err != nil {
+		return nil, err
+	}
+	for raw := range bytes.Lines(data) {
+		var l Line
+		if err := json.Unmarshal(raw, &l); err != nil {
+			return nil, err
+		}
+		if l.Group == n.Group && l.ID == id {
+			if l.Reply != 0 {
+				l.Sources = append(l.Sources, l.Reply)
+			}
+			return l.Sources, nil
+		}
+	}
+	return nil, nil
 }

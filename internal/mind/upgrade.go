@@ -112,10 +112,18 @@ func (c *Chat) plan(j *job, o order) func(context.Context, []infra.Block) error 
 			if err != nil {
 				return err
 			}
-			j.acp = acp
-			j.Session, err = acp.Open(ctx, "", filepath.Join(c.Home, "repo"), model, "", []byte(planner))
-			if err != nil {
-				return err
+			if j.acp != acp || j.Session == "" {
+				id, err := acp.Open(ctx, "", filepath.Join(c.Home, "repo"), model, "", []byte(planner))
+				if err != nil {
+					return err
+				}
+				j.acp, j.Session = acp, id
+				// 换号或重启后新开会话，不把原账号的会话号带过去。
+				task := j.Task
+				if j.Plan != "" {
+					task = "上一版方案：\n" + j.Plan + "\n按历次要求修订，以最后补充为准：\n" + task
+				}
+				blocks = []infra.Block{{Type: "text", Text: task}}
 			}
 			err = c.speak(ctx, j, blocks)
 			if _, ok := errors.AsType[infra.SwitchAGY](err); ok && !acp.Backup && j.words == "" {
