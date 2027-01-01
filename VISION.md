@@ -31,7 +31,7 @@ The reference is [madoka](https://github.com/majmadoka/madoka). Before making an
 
 ## Two hard lines
 
-1. Only the owner can request shell commands or file changes through chat. The owner can separately enable an independent Codex session for her own work. This session can ask to prepare a core change. Only the owner can put it live. A session that reads a group never has a shell or file access itself. It can only hand a written task to a background job. The owner's direct messages and their memories never reach a group.
+1. Only the owner can request shell commands or file changes through chat. The owner can separately enable an independent Codex session for her own work. This session can ask to prepare a core change. Only the owner can put it live. A session that reads a group never has a shell or file access itself. Only the owner can give it a task to hand to a background job. Its report goes to the owner in private. The owner's direct messages and their memories never reach a group.
 2. When it is unclear whether a message was sent, it is not sent again.
 
 ## Out of scope

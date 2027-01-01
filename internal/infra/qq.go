@@ -34,13 +34,21 @@ func (m Member) Name() string {
 	return cmp.Or(m.Card, m.Nickname, strconv.FormatInt(m.ID, 10))
 }
 
+// JobReport 只在进程里从群送到本人私聊。群里只回 Status。
+type JobReport struct {
+	Status, Detail string
+	From           *Inbox
+}
+
 type Message struct {
-	Outgoing string   `json:"-"` // 她主动说的话，只能从进程内排进来
-	Request  *Request `json:"-"`
-	ID       int64    `json:"message_id"`
-	Group    int64    `json:"group_id"`
-	User     int64    `json:"user_id"`
-	Self     int64    `json:"self_id"`
+	owner    bool
+	Report   *JobReport `json:"-"`
+	Outgoing string     `json:"-"` // 她主动说的话，只能从进程内排进来
+	Request  *Request   `json:"-"`
+	ID       int64      `json:"message_id"`
+	Group    int64      `json:"group_id"`
+	User     int64      `json:"user_id"`
+	Self     int64      `json:"self_id"`
 	Sender   Member
 	Message  []Segment
 }
@@ -134,7 +142,7 @@ func (in *Inbox) Push(m Message) bool {
 	if in.closed || time.Now().Before(in.muted) {
 		return false
 	}
-	if in.talking != 0 && in.talking != m.User && slices.ContainsFunc(m.Message, func(s Segment) bool {
+	if !m.owner && in.talking != 0 && in.talking != m.User && slices.ContainsFunc(m.Message, func(s Segment) bool {
 		return s.Type == "at" && s.Data.QQ == strconv.FormatInt(m.Self, 10)
 	}) {
 		return in.Extra.Push(m)
@@ -169,9 +177,24 @@ func (in *Inbox) Has(user int64) bool {
 	return slices.ContainsFunc(in.queue, func(m Message) bool { return m.User == user })
 }
 
-func (in *Inbox) Take() []Message {
+// 群里本人和其他人分轮处理。私聊回报单独送，不能插到本人补话后面。
+func (in *Inbox) Take(prev []Message) []Message {
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	first := in.queue[0]
+	if len(prev) != 0 {
+		first = prev[0]
+	}
+	for i, m := range in.queue {
+		if m.owner != first.owner || (m.Report != nil) != (first.Report != nil) {
+			batch := in.queue[:i:i]
+			in.queue = in.queue[i:]
+			if !in.closed {
+				in.Ready <- struct{}{}
+			}
+			return batch
+		}
+	}
 	batch := in.queue
 	in.queue = nil
 	return batch
@@ -267,6 +290,7 @@ func (q *QQ) Listen(owner int64, bots []int64, in map[int64]*Inbox) error {
 			continue
 		}
 		if e.User == owner || !slices.Contains(bots, e.User) {
+			e.Message.owner = e.Group != 0 && e.User == owner
 			ch.Push(e.Message)
 		}
 	}
@@ -363,11 +387,14 @@ func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ..
 	return q.deliver(ctx, "send_group_msg", object{"group_id": group, "message": parts})
 }
 
-// Fold 把几段长话折成一张聊天记录发到群里。
-func (q *QQ) Fold(ctx context.Context, group, self int64, name string, texts []string) error {
+// Fold 把几段话合成一张聊天记录。私聊只发给本人。
+func (q *QQ) Fold(ctx context.Context, group, owner, self int64, name string, texts []string) error {
 	var nodes []Part
 	for _, text := range texts {
 		nodes = append(nodes, Part{"node", object{"user_id": self, "nickname": name, "content": []Part{Text(text)}}})
+	}
+	if group == 0 {
+		return q.deliver(ctx, "send_private_forward_msg", object{"user_id": owner, "messages": nodes})
 	}
 	return q.deliver(ctx, "send_group_forward_msg", object{"group_id": group, "messages": nodes})
 }

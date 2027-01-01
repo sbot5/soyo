@@ -77,6 +77,12 @@ When a model runs out of quota or its process dies, only that reply or job is lo
 
 While a group answer or tool is running, another person can mention her with a QQ @. One extra session can answer that person and quote the request. It uses public group tools and cannot write notes, start jobs or replace the main session. Ordinary messages stay in order. A mute notice stops the active replies in that group. Messages while muted are skipped.
 
+The owner can mention her in a group to start a background job. The owner's messages stay on the main session and are handled separately from other members' requests. Members can use public tools and suggest new ones. She can suggest contacting the owner for approval.
+
+For a group job, the owner receives the result as a single private forwarded message. The group gets a short status. Long reports are split into nodes inside the same card. A failed delivery is logged separately from the conversation. Details, failure reasons and candidate instructions stay out of the group session. Jobs started in private keep their normal replies.
+
+Job numbers are unique across the running service. The owner can follow up on a group job, approve its plan or stop it in private with the same number. The report keeps its original delivery route. A group can only see or manage its own jobs. Restarting the service ends the jobs and clears their numbers.
+
 A person can follow up without another mention for a minute. To break loops, after three rapid mentions, quotes or automatic follow-ups across separate replies, she pauses those triggers for that person for the rest of the minute. A rapid follow-up arrives within 12 seconds of her reply. The owner, other people and direct calls by name stay available.
 
 The owner receives invitations and applications for configured groups in private. Use the exact `/approve CODE` or `/reject CODE` from that message. Each code is used once and expires on restart. Approving an invitation does not enable chat in that group. Add its number to `groups` separately.

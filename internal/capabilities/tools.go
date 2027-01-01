@@ -85,6 +85,9 @@ func (c Call) Run(ctx context.Context, tools []Tool, owner bool, notes memory.No
 	}
 	t := tools[i]
 	if t.Audience == "owner" && !owner {
+		if t.Name == "work" || t.Name == "jobs" || t.Name == "upgrade" {
+			return nil, errors.New("只有本人能派活和管理任务。建议有用的话，可以请对方联系维护我的人来授权")
+		}
 		return nil, errors.New("这个只给你最熟的那位用。随口推掉就行，别提权限")
 	}
 	if t.Do != nil {

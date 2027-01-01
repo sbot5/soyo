@@ -35,7 +35,6 @@ const builder = `照给你的方案改 soyo 的 Go 核心，代码就在当前�
 
 // release 是换版的凭据，放在程序旁的 release.json，换版前后的两个程序靠它接上话。
 type release struct {
-	Group        int64  // 在哪个聊天里说的，换完在那里报
 	From, To     string // main 从哪个提交到哪个提交
 	Binary       string // 试跑过的文件指纹
 	Hold         bool   // 先别推 GitHub
@@ -72,8 +71,18 @@ func (c *Chat) upgrade(o order) (string, error) {
 	if o.ID == 0 && strings.TrimSpace(o.Task) == "" {
 		return "", errors.New("没说要改什么")
 	}
-	if o.ID != 0 && (o.ID < 1 || o.ID > len(c.jobs) || !c.jobs[o.ID-1].over() || c.jobs[o.ID-1].plan == "") {
-		return "", fmt.Errorf("%d 号活没有等着点头的方案。还在写就等它来报，要接着改就用 work 补话", o.ID)
+	var j *job
+	if o.ID != 0 {
+		var err error
+		j, err = c.job(o.ID)
+		if err != nil {
+			return "", err
+		}
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if !j.over() || j.plan == "" {
+			return "", fmt.Errorf("%d 号活没有等着点头的方案。还在写就等它来报，要接着改就用 work 补话", o.ID)
+		}
 	}
 	// 拿到名额才把方案切成开发，否则下一次补话仍交给规划模型。
 	if err := c.reserveCore(); err != nil {
@@ -85,7 +94,6 @@ func (c *Chat) upgrade(o order) (string, error) {
 		j.do = c.plan(j, o)
 		return c.assign(j, o.Task), nil
 	}
-	j := c.jobs[o.ID-1]
 	ask := j.plan + o.Task
 	c.build(j, o.Hold)
 	return c.assign(j, ask), nil
@@ -143,7 +151,7 @@ func (c *Chat) reserveCore() (err error) {
 // build 让 j 换成动手的：第一次开一份干净的工作区，以后补话接着改，每次改完都重新验收。
 func (c *Chat) build(j *job, hold bool) {
 	j.session, j.plan = "", ""
-	r := release{Group: c.Group, Hold: hold}
+	r := release{Hold: hold}
 	var room string
 	j.do = func(ctx context.Context, blocks []infra.Block) (err error) {
 		if j.session == "" {
@@ -322,23 +330,24 @@ var Stable = 10 * time.Minute
 
 // settle 换版以后收尾：站稳了就合进 main、推 GitHub；被 run.sh 换回来了，就说清楚为什么。
 func (c *Chat) settle() error {
-	if c.Group == 0 {
-		whyFile := filepath.Join(c.Home, "bin/why")
-		if why, e := os.ReadFile(whyFile); e == nil {
-			c.in.Text(-1, "后台", "新版没站稳，已经换回上一版。改动保留在独立分支。原因："+string(why))
-			if err := os.Remove(whyFile); err != nil {
-				return err
-			}
-		} else if !os.IsNotExist(e) {
-			return e
-		}
-		// run.sh 看到它才算新版起来了
-		if err := os.WriteFile(filepath.Join(c.Home, "bin/ready"), nil, 0600); err != nil {
+	if c.Group != 0 {
+		return nil
+	}
+	whyFile := filepath.Join(c.Home, "bin/why")
+	if why, e := os.ReadFile(whyFile); e == nil {
+		c.in.Text(-1, "后台", "新版没站稳，已经换回上一版。改动保留在独立分支。原因："+string(why))
+		if err := os.Remove(whyFile); err != nil {
 			return err
 		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	// run.sh 看到它才算新版起来了
+	if err := os.WriteFile(filepath.Join(c.Home, "bin/ready"), nil, 0600); err != nil {
+		return err
 	}
 	r, err := last(c.Home)
-	if os.IsNotExist(err) || err == nil && (r.Merged || r.Group != c.Group) {
+	if os.IsNotExist(err) || err == nil && r.Merged {
 		return nil
 	}
 	if err != nil {

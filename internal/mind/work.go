@@ -8,8 +8,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,6 +27,7 @@ type run struct {
 	done      chan struct{} // 关上以后，下面三个才能读
 	took      time.Duration
 	tokens    int
+	self      int64  // 派工时的机器人账号，私聊合并转发要用
 	candidate string // 试跑通过，直接给本人看
 	err       error
 }
@@ -41,6 +42,9 @@ func (r *run) over() bool {
 }
 
 type job struct {
+	mu             sync.Mutex // 同一单的补话、停止和批准互斥
+	id             int
+	from           *Chat
 	core           bool       // 规划和开发共用一个名额，补充要求也一样
 	acp            *infra.ACP // 会话开在哪家
 	session, first string
@@ -72,8 +76,8 @@ func (c *Chat) hands() []capabilities.Tool {
 	}
 	return []capabilities.Tool{
 		tool("keep", "把最近那张图存成你的表情，name 是表情名，同名的会换掉。", `"name":{"type":"string"}`, c.keep),
-		tool("work", "花一分钟以上的活交给后台。新增、修复或改进自己的工具时，tool 填工具名（如 cs），交给 Codex High。用现成工具直接调用。其余后台任务省略 tool。后台看不到聊天，task 写清目标、原始例子、范围、授权和怎样算做对。收到结果按原需求核对，私聊能查文件就审本次完整改动，补充、追问或返工传原任务的 id。", `"task":{"type":"string"},"tool":{"type":"string","description":"仅开发工具时填工具名"},"id":{"type":"integer"}`, c.hire),
-		tool("jobs", "查看后台进度，传 stop 编号叫停那个活。", `"stop":{"type":"integer"}`, c.progress),
+		tool("work", "花一分钟以上的活交给后台。新增、修复或改进自己的工具时，tool 填工具名（如 cs），交给 Codex High。用现成工具直接调用。其余后台任务省略 tool。后台看不到聊天，task 写清目标、原始例子、范围、授权和怎样算做对。收到结果按原需求核对，私聊能查文件就审本次完整改动，补充、追问或返工传原任务的 id。群派任务可以在私聊按原编号继续。", `"task":{"type":"string"},"tool":{"type":"string","description":"仅开发工具时填工具名"},"id":{"type":"integer"}`, c.hire),
+		tool("jobs", "查看后台进度。私聊能查全部，群里只查本群。传 stop 编号叫停那个活。", `"stop":{"type":"integer"}`, c.progress),
 		tool("upgrade", "改你自己的核心程序，试跑通过后给本人私聊发候选版，只有本人确认才上线。工具能解决就用 work 并填 tool。先传 task 写清想改成什么样，Neon 去读代码出方案；方案回来你用大白话讲给对方听，他点头了再传方案的 id，Codex 才动手，他想改方案就用 work 补话。他一开始就说直接做，就带上 go 直接开发，仍需本人确认上线。他说先别推 GitHub，就带上 hold。", `"task":{"type":"string"},"id":{"type":"integer"},"go":{"type":"boolean"},"hold":{"type":"boolean"}`, c.upgrade),
 	}
 }
@@ -94,36 +98,69 @@ func (c *Chat) keep(o order) (string, error) {
 	return "存好了", os.WriteFile(path, c.image.Data, 0600)
 }
 
+// 列表只追加，取到的这段不会被别的聊天改写。锁不跨模型调用。
+func (c *Chat) jobs() []*job {
+	s := c.Sessions
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.jobs
+}
+
+func (c *Chat) job(id int) (*job, error) {
+	all := c.jobs()
+	if id < 1 || id > len(all) || c.Group != 0 && all[id-1].from != c {
+		return nil, fmt.Errorf("没有 %d 号活", id)
+	}
+	return all[id-1], nil
+}
+
 func (c *Chat) progress(o order) (string, error) {
 	if o.Stop != 0 {
-		if _, err := c.halt(o.Stop); err != nil {
+		j, err := c.job(o.Stop)
+		if err != nil {
 			return "", err
 		}
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		j.halt()
 		return "停了", nil
 	}
-	if len(c.jobs) == 0 {
-		return "还没有活", nil
-	}
 	var b strings.Builder
-	for i, j := range c.jobs {
-		elapsed := time.Since(j.since)
-		if j.over() {
-			elapsed = j.took
+	for _, j := range c.jobs() {
+		if c.Group != 0 && j.from != c {
+			continue
 		}
-		fmt.Fprintf(&b, "%d. %s（%s）%s\n", i+1, j.first, elapsed.Round(time.Second), j.step.Load())
+		j.mu.Lock()
+		r := j.run
+		j.mu.Unlock()
+		done := r.over()
+		if c.Group != 0 {
+			step := "进行中"
+			if done {
+				step = r.step.Load().(string)
+			}
+			fmt.Fprintf(&b, "%d 号活%s\n", j.id, step)
+			continue
+		}
+		elapsed := time.Since(r.since)
+		if done {
+			elapsed = r.took
+		}
+		fmt.Fprintf(&b, "%d. ", j.id)
+		if j.from.Group != 0 {
+			fmt.Fprintf(&b, "群 %d · ", j.from.Group)
+		}
+		fmt.Fprintf(&b, "%s（%s）%s\n", j.first, elapsed.Round(time.Second), r.step.Load())
+	}
+	if b.Len() == 0 {
+		return "还没有活", nil
 	}
 	return b.String(), nil
 }
 
-// halt 停下 id 号活，等它真的停住。
-func (c *Chat) halt(id int) (*job, error) {
-	if id < 1 || id > len(c.jobs) {
-		return nil, fmt.Errorf("没有 %d 号活", id)
-	}
-	j := c.jobs[id-1]
+func (j *job) halt() {
 	j.cancel()
 	<-j.done
-	return j, nil
 }
 
 const toolBuilder = `你负责开发 soyo 的独立工具。当前目录是仓库根目录，先读 VISION.md、CLAUDE.md 和 tools/README.md。
@@ -145,10 +182,13 @@ func (c *Chat) hire(o order) (string, error) {
 		return "", fmt.Errorf("没说要做什么")
 	}
 	if o.ID != 0 {
-		j, err := c.halt(o.ID)
+		j, err := c.job(o.ID)
 		if err != nil {
 			return "", err
 		}
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		j.halt()
 		if j.core {
 			if err = c.reserveCore(); err != nil {
 				return "", err
@@ -182,28 +222,35 @@ func (c *Chat) hire(o order) (string, error) {
 	return c.assign(j, o.Task), nil
 }
 
-// assign 把要求交给 j，新的活顺便编上号。
+// 私聊可以续办群里的活，回报仍走原来的路线。
+func (c *Chat) track(j *job) {
+	r := j.run
+	if j.id == 0 {
+		s := c.Sessions
+		s.mu.Lock()
+		j.id, j.from = len(s.jobs)+1, c
+		s.jobs = append(s.jobs, j)
+		s.mu.Unlock()
+	}
+	go j.from.report(j.id, r)
+}
+
 func (c *Chat) assign(j *job, task string) string {
 	if c.in == nil {
 		c.begin(j, time.Hour, []infra.Block{{Type: "text", Text: task}})
 		go c.report(0, j.run)
 		return "已开始准备，试跑通过后交本人私聊确认"
 	}
-	id := slices.Index(c.jobs, j) + 1
-	if id == 0 {
-		c.jobs = append(c.jobs, j)
-		id = len(c.jobs)
-	}
 	j.todo += task + "\n"
 	c.begin(j, time.Hour, []infra.Block{{Type: "text", Text: j.todo}})
-	go c.report(id, j.run)
-	return fmt.Sprintf("%d 号活开工了，做完会来报，别守着等，也别去查", id)
+	c.track(j)
+	return fmt.Sprintf("%d 号活开工了，做完会来报，别守着等，也别去查", j.id)
 }
 
 // begin 让模型在 j 的会话里开工，不等它做完。
 func (c *Chat) begin(j *job, limit time.Duration, blocks []infra.Block) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	r := &run{since: time.Now(), cancel: cancel, said: make(chan string, 100), done: make(chan struct{})}
+	r := &run{self: c.self, since: time.Now(), cancel: cancel, said: make(chan string, 100), done: make(chan struct{})}
 	r.step.Store("开始")
 	j.run = r
 	go func() {
@@ -250,7 +297,7 @@ func (c *Chat) speak(ctx context.Context, j *job, blocks []infra.Block) (err err
 	return err
 }
 
-// report 等后台的活做完，把最后那句话交给她，由她转告。
+// 群里派的活，结果不进群会话。私聊收单仍由她自己转告。
 func (c *Chat) report(id int, r *run) {
 	answer := "做完了"
 	for done := false; !done; {
@@ -260,7 +307,7 @@ func (c *Chat) report(id int, r *run) {
 			done = len(r.said) == 0
 		}
 	}
-	if r.candidate != "" {
+	if r.candidate != "" && c.Group == 0 {
 		if !c.Private.Push(infra.Message{Outgoing: r.candidate}) {
 			log.Print("私聊已断开，候选版保留在本机")
 		}
@@ -275,9 +322,58 @@ func (c *Chat) report(id int, r *run) {
 		}
 		return
 	}
+	status := "完成了"
+	if r.candidate != "" {
+		status, answer = "试跑通过，待确认", r.candidate
+	}
 	if r.err != nil {
+		status = "没做成"
 		answer = "失败：" + r.err.Error()
 		log.Printf("聊天 %d 的 %d 号活%s", c.Group, id, answer)
 	}
-	c.in.Text(-1, "后台", capabilities.Clip(fmt.Sprintf("%d 号活：%s", id, strings.ReplaceAll(answer, "[[split]]", "\n"))))
+	answer = strings.ReplaceAll(answer, "[[split]]", "\n")
+	if c.Group != 0 {
+		report := &infra.JobReport{Status: fmt.Sprintf("%d 号活%s", id, status), Detail: answer, From: c.in}
+		if !c.Private.Push(infra.Message{Group: c.Group, Self: r.self, Report: report}) {
+			log.Printf("群 %d 的 %d 号活没能送进私聊", c.Group, id)
+		}
+		return
+	}
+	c.in.Text(-1, "后台", capabilities.Clip(fmt.Sprintf("%d 号活：%s", id, answer)))
+}
+
+// 每段优先在空行处分开，长段按字符切开，整份报告仍只发一张卡片。
+func reportNodes(title, text string) []string {
+	nodes := []string{title}
+	const limit = 1000
+	for rest := []rune(text); len(rest) > 0; {
+		n := min(len(rest), limit)
+		if n < len(rest) {
+			for i := n; i > 1; i-- {
+				if rest[i-1] == '\n' && rest[i-2] == '\n' {
+					n = i
+					break
+				}
+			}
+		}
+		if part := string(rest[:n]); strings.TrimSpace(part) != "" {
+			nodes = append(nodes, part)
+		}
+		rest = rest[n:]
+	}
+	return nodes
+}
+
+func (c *Chat) forwardReport(ctx context.Context, m infra.Message) error {
+	r := m.Report
+	title := fmt.Sprintf("群 %d · %s", m.Group, r.Status)
+	err := c.QQ.Fold(ctx, 0, c.Owner, m.Self, c.Names[0], reportNodes(title, r.Detail))
+	notice := r.Status + "，详情已私发。"
+	if err != nil {
+		notice = r.Status + "，私聊回执未确认。"
+	}
+	if !r.From.Push(infra.Message{Outgoing: notice}) {
+		log.Printf("群 %d 已禁言或断开，跳过任务通知", m.Group)
+	}
+	return c.sent(capabilities.Clip(title+"\n"+r.Detail), err)
 }

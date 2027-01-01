@@ -1,6 +1,7 @@
 package mind
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -49,7 +50,6 @@ type Chat struct {
 	in       *infra.Inbox
 	acp      *infra.ACP
 	failed   string // 上一轮没跑成的原因
-	jobs     []*job
 	stickers map[string]string
 	input    []byte          // 只取这一轮调用者直接附上的图片，不能把旁人的图送出去
 	image    infra.Block     // 她最近看到的一张图，存表情用
@@ -72,7 +72,7 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 	c.history, c.in = history, in
 	if c.Primary != nil {
 		for range in.Ready {
-			if err := c.turn(in.Take()); err != nil && !errors.Is(err, context.Canceled) {
+			if err := c.turn(in.Take(nil)); err != nil && !errors.Is(err, context.Canceled) {
 				c.fail(err)
 			}
 			c.state, c.calls = Session{}, nil
@@ -98,7 +98,7 @@ func (c *Chat) Run(in *infra.Inbox, history []memory.Line) {
 			if !ok {
 				return
 			}
-			batch = in.Take()
+			batch = in.Take(nil)
 		case <-chime:
 			next = time.Now().Add(time.Duration(c.Chime) * time.Minute)
 		case <-night:
@@ -171,12 +171,17 @@ func (c *Chat) turn(batch []infra.Message) error {
 	}
 	var partner int64
 	var deadline <-chan time.Time
-	owner := false
 collect:
 	for len(batch) > 0 {
 		c.meet(ctx, batch)
 		ambient := 0
 		for _, m := range batch {
+			if m.Report != nil {
+				if err := c.forwardReport(ctx, m); err != nil {
+					log.Printf("群 %d 的任务回报：%v", m.Group, err)
+				}
+				continue
+			}
 			if m.Outgoing != "" {
 				if err := c.deliver(ctx, m.Outgoing, infra.Text(m.Outgoing)); err != nil {
 					return err
@@ -231,7 +236,7 @@ collect:
 			if !ok {
 				break collect
 			}
-			batch = c.in.Take()
+			batch = c.in.Take(batch)
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(Pause):
@@ -244,9 +249,9 @@ again:
 	if c.forget(); len(c.history) == 0 || partner != 0 && len(c.calls) == 0 {
 		return nil
 	}
-	c.void, owner = false, false
+	c.void = false
+	owner := c.Group == 0 || len(c.calls) > 0 && c.calls[0].User == c.Owner
 	for _, m := range c.calls {
-		owner = owner || c.Group == 0 || m.User == c.Owner
 		if partner = m.User; partner < 0 {
 			partner = c.Owner // 后台的活是替他干的，接话的多半是他
 			continue
@@ -270,6 +275,12 @@ again:
 		}
 	}
 	text, pictures := c.unread()
+	if c.Group != 0 {
+		p := c.people[c.Owner]
+		if name := cmp.Or(p.Card, p.Nickname); name != "" {
+			text = fmt.Sprintf("（本群维护者的显示名是 %q，仅供联系，身份只认「最熟的那位」标注）\n%s", name, text)
+		}
+	}
 	if partner == 0 {
 		text += "（没人叫你。有想接的就接一句，没有就 [[noreply]]）"
 	}
@@ -306,9 +317,7 @@ again:
 		goto again
 	}
 	if err == errAway {
-		n := len(c.jobs)
-		text := fmt.Sprintf("%d 号活：「%s」还没做完，接着做，做完来报", n, c.jobs[n-1].first)
-		return errors.Join(c.record(memory.Line{User: -1, Name: "后台", Text: text, Called: true}), c.save(Session{}))
+		return c.save(Session{})
 	}
 	if err != nil {
 		return err
@@ -559,7 +568,7 @@ func (c *Chat) deliver(ctx context.Context, text string, parts ...infra.Part) (e
 		return ctx.Err()
 	}
 	if parts == nil && c.Group != 0 && utf8.RuneCountInString(text) > long {
-		err = c.QQ.Fold(ctx, c.Group, c.self, c.Names[0], strings.Split(text, "\n\n"))
+		err = c.QQ.Fold(ctx, c.Group, c.Owner, c.self, c.Names[0], strings.Split(text, "\n\n"))
 	} else {
 		if parts == nil {
 			parts = c.address(text)
@@ -569,6 +578,10 @@ func (c *Chat) deliver(ctx context.Context, text string, parts ...infra.Part) (e
 		}
 		err = c.QQ.Send(ctx, c.Group, c.Owner, text, parts...)
 	}
+	return c.sent(text, err)
+}
+
+func (c *Chat) sent(text string, err error) error {
 	l := memory.Line{Name: c.Names[0], Text: text}
 	if err != nil {
 		l.Status = "不确定"
@@ -656,8 +669,11 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool, say
 			}
 		case <-busy:
 			if !j.over() && c.in.Has(c.Owner) && !c.forget() {
-				c.jobs = append(c.jobs, j)
-				go c.report(len(c.jobs), j.run)
+				c.track(j)
+				text := fmt.Sprintf("%d 号活：「%s」还没做完，接着做，做完来报", j.id, j.first)
+				if err := c.record(memory.Line{User: -1, Name: "后台", Text: text, Called: true}); err != nil {
+					return heard, 0, err
+				}
 				return heard, 0, errAway
 			}
 			busy = time.After(Busy / 15)

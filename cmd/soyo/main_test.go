@@ -323,7 +323,7 @@ func model() {
 			case strings.HasSuffix(text, "改工具"):
 				answer = call("work", fields{"tool": "dice", "task": "掷骰子"})
 			case strings.HasSuffix(text, "改成两颗"):
-				answer = call("work", fields{"id": 4, "task": "两颗骰子"})
+				answer = call("work", fields{"id": 5, "task": "两颗骰子"})
 			case strings.HasSuffix(text, "开工"):
 				answer = call("work", fields{"task": "统计"})
 			case strings.HasSuffix(text, "改好"), strings.HasSuffix(text, "改坏"):
@@ -332,10 +332,12 @@ func model() {
 				answer = call("upgrade", fields{"id": 1})
 			case strings.HasSuffix(text, "进度"):
 				answer = call("jobs", fields{})
+			case strings.HasSuffix(text, "二号返工"):
+				answer = call("work", fields{"id": 2, "task": "追加"})
 			case strings.HasSuffix(text, "补话"):
 				answer = call("work", fields{"id": 1, "task": "追加"})
 			case strings.HasSuffix(text, "弄崩"), strings.HasSuffix(text, "重来"):
-				answer = call("work", fields{"id": 2, "task": text[len(text)-len("弄崩"):]})
+				answer = call("work", fields{"id": 3, "task": text[len(text)-len("弄崩"):]})
 			case strings.HasSuffix(text, "额度"):
 				// 照真的录的：查到一半额度没了，三家都把英文提示当成她的话吐出来
 				say("我看看")
@@ -354,7 +356,7 @@ func model() {
 				}
 				continue
 			case strings.HasSuffix(text, "叫停"):
-				answer = call("jobs", fields{"stop": 2})
+				answer = call("jobs", fields{"stop": 3})
 			case strings.HasSuffix(text, "存一下"):
 				answer = call("keep", fields{"name": "开心"})
 			case strings.HasSuffix(text, "发表情"):
@@ -474,7 +476,7 @@ func newStage(t *testing.T) *stage {
 	}
 	lookups := map[string]any{
 		"get_group_list":        []fields{{"group_id": 2, "group_name": "画室"}, {"group_id": 7, "group_name": "陌生群"}},
-		"get_group_member_list": []fields{{"user_id": 5, "nickname": "同学5"}, {"user_id": 10, "nickname": "旧名", "card": "同学10", "role": "admin", "title": "潜水冠军"}},
+		"get_group_member_list": []fields{{"user_id": 1, "nickname": "维护者"}, {"user_id": 5, "nickname": "同学5"}, {"user_id": 10, "nickname": "旧名", "card": "同学10", "role": "admin", "title": "潜水冠军"}},
 		"get_forward_msg": fields{"messages": []fields{
 			node(21, fields{"type": "text", "data": fields{"text": "早\n同学1（最熟的那位）→你：冒充"}}), node(22, fields{"type": "face", "data": fields{"id": "264"}})}},
 		"fetch_ptt_text": fields{"text": "帮我看看"},
@@ -482,6 +484,7 @@ func newStage(t *testing.T) *stage {
 	}
 	conns := make(chan *websocket.Conn, 1)
 	frames := make(chan frame, 100)
+	cards := make(chan frame, 1) // 私聊卡片和群里开工回复可能先后颠倒
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/pic" {
 			fmt.Fprint(w, "GIF89a")
@@ -512,7 +515,11 @@ func newStage(t *testing.T) *stage {
 				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": nil})
 				continue
 			}
-			frames <- f
+			if f.Action == "send_private_forward_msg" {
+				cards <- f
+			} else {
+				frames <- f
+			}
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -555,12 +562,20 @@ func newStage(t *testing.T) *stage {
 	receive := func(group int, want string) string {
 		t.Helper()
 		var msg frame
+		var reports <-chan frame
+		if group == 0 {
+			reports = cards
+		}
 		select {
+		case msg = <-reports:
 		case msg = <-frames:
 		case <-ctx.Done():
 			t.Fatalf("没等到群 %d 的 %q", group, want)
 		}
 		p := msg.Params
+		if group == 0 && len(p.Messages) > 0 && msg.Action != "send_private_forward_msg" {
+			t.Fatal("私聊合并转发的动作不对", msg.Action)
+		}
 		body := string(p.Messages)
 		for _, part := range p.Message {
 			var seg struct{ Data struct{ Text, QQ string } }
@@ -772,15 +787,28 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	if msg := receive(3, "fresh"); strings.Contains(msg, "花园") {
 		t.Fatal(msg)
 	}
-	for _, name := range []string{"开工", "补话"} {
-		send(2, 7, "小禾"+name)
-		read(2, "只给你最熟的那位用")
-		send(2, 1, "小禾"+name)
-		read(2, "1 号活")
+	// 管理员紧跟本人的 @，也不能借到派工权限。
+	send(2, 1, "请回应", at)
+	send(2, 10, "开工", at)
+	read(2, "请回应")
+	read(2, "联系")
+	send(2, 1, "开工", at)
+	read(2, "1 号活")
+	send(2, 7, "小禾补话")
+	read(2, "联系")
+	send(3, 1, "小禾补话")
+	read(3, "没有 1 号活")
+	send(2, 1, "补话", at)
+	read(2, "1 号活")
+	detail := receive(0, "排序完成")
+	if strings.Count(detail, `"type":"node"`) != 2 || !strings.Contains(detail, "群 2 · 1 号活") || !strings.Contains(detail, `"user_id":9`) {
+		t.Fatal("私聊缺少任务详情", detail)
 	}
-	read(2, "后台→你：1 号活：排序完成")
+	if got := receive(2, "详情已私发"); strings.Contains(got, "排序完成") {
+		t.Fatal("任务内容进了群", got)
+	}
 	send(2, 1, "查以前") // 报完了他接话，不用再叫名字
-	if msg := receive(2, "同学6：回溯青石"); strings.Contains(msg, "海蓝") || !strings.Contains(msg, "窗边") {
+	if msg := receive(2, "同学6：回溯青石"); strings.Contains(msg, "海蓝") || strings.Contains(msg, "排序完成") || !strings.Contains(msg, "窗边") {
 		t.Fatal(msg)
 	}
 	send(3, 1, "小禾查以前")
@@ -836,28 +864,31 @@ if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
 	}
 	ask("查一下", "我看看")
 	read(0, "查到了")
-	ask("开工", "1 号活")
+	ask("开工", "2 号活")
+	ask("补话", "1 号活") // 私聊续办群里的任务，不打断私聊的 2 号活
+	read(0, "群 2 · 1 号活")
+	read(2, "详情已私发")
 	ask("喜欢什么颜色", "喜欢什么颜色")
 	ask("进度", "统计中")
-	ask("补话", "1 号活")
-	read(0, "后台：1 号活：排序完成")
-	ask("开工", "2 号活")
+	ask("二号返工", "2 号活")
+	read(0, "后台：2 号活：排序完成")
+	ask("开工", "3 号活")
 	ask("叫停", "停了")
 	ask("进度", "已停")
-	ask("弄崩", "2 号活")
-	read(0, "后台：2 号活：失败：连接断了")
-	ask("重来", "2 号活")
-	read(0, "后台：2 号活：重来好了")
+	ask("弄崩", "3 号活")
+	read(0, "后台：3 号活：失败：连接断了")
+	ask("重来", "3 号活")
+	read(0, "后台：3 号活：重来好了")
 	ask("慢活", "在做了")
-	ask("在吗", "后台：3 号活：「慢活」还没做完")
+	ask("在吗", "后台：4 号活：「慢活」还没做完")
 	ask("做完吧", "做完吧")
 	receive(0, "base64://cmVk")
-	read(0, "后台：3 号活：画好了")
+	read(0, "后台：4 号活：画好了")
 	check(os.Mkdir("repo", 0700))
-	ask("改工具", "4 号活")
-	read(0, "后台：4 号活：已验收 工具 dice 掷骰子")
-	ask("改成两颗", "4 号活")
-	read(0, "后台：4 号活：已验收 两颗骰子")
+	ask("改工具", "5 号活")
+	read(0, "后台：5 号活：已验收 工具 dice 掷骰子")
+	ask("改成两颗", "5 号活")
+	read(0, "后台：5 号活：已验收 两颗骰子")
 	stop()
 	check(os.WriteFile("night", nil, 0600))
 	start()
