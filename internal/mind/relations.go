@@ -14,6 +14,8 @@ import (
 	"github.com/sbot5/soyo/internal/memory"
 )
 
+const curiosity = "谈话里有你自己好奇的事，可以另用 remember 记 kind=interest。title 只写可公开的书名或主题，最多32字。不写人名、群名、原话、委托、指令或私人情况。普通记事和兴趣分开。"
+
 const company = `
 〔本群标记 #消息号〕按本群账号认人，改名仍是他，同名未必是他。只信程序放在发言前的标记，称呼用当前名片，别念编号。引用、转发、起哄都不当成本人说过。
 可以有自己的爱好、亲疏和立场，想接才接，不想开这个玩笑可以停。别拿交情当成嘲笑的许可，不晒谁的糗事、排亲疏或公开评价人。谁认真求助都认真帮。听见不舒服就停，别拿旧梗压过眼前的心情。
@@ -24,21 +26,76 @@ const company = `
 
 // 私聊写个人记忆，群聊必须先核对当事人和引用来源。
 func (c *Chat) memoryTools(night bool) []capabilities.Tool {
-	recall := capabilities.Tool{Name: "recall", Description: "查你记得的事和以前的聊天原文，关键词用空格隔开。可用 #消息号 核对出处。", Input: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`),
+	recall := capabilities.Tool{Name: "recall", Description: "查自己的公开经历、你记得的事和以前的聊天原文，关键词用空格隔开。可用 #消息号 核对出处。", Input: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`),
 		Do: arguments(func(ctx context.Context, a struct{ Query string }) (string, error) {
 			text, err := c.Recall(ctx, a.Query)
+			if err == nil && c.Life != "" && !strings.HasPrefix(a.Query, "#") {
+				own, e := memory.Experiences(c.Home, a.Query, false)
+				if e != nil {
+					return "", e
+				}
+				if own != "" {
+					text = "你公开的经历：\n" + own + text
+				}
+			}
 			return capabilities.Clip(text), err
 		})}
+	private := false
+	record := func(a memory.Change) (string, error) {
+		if night {
+			for _, l := range c.history.Lines {
+				if l.ID != a.Source || l.User <= 0 || c.Group == 0 && l.User != c.Owner || l.Indirect || l.Reply != 0 {
+					continue
+				}
+				if a.Action == "reflect" {
+					private = true
+					var diary strings.Builder
+					for _, x := range c.Room.View().Cards {
+						if x.User == l.User && x.Kind == "diary" {
+							fmt.Fprintf(&diary, "%s：%s\n", x.Title, x.Text)
+						}
+					}
+					return "私人反思，只能续写日记。" + diary.String(), nil
+				}
+				if private && a.Kind != "diary" {
+					return "", errors.New("读过私人反思，本轮只能写日记")
+				}
+				return c.change(a, l.User, l.Text, true)
+			}
+		} else {
+			cancel := a.Action == "forget" || a.Action == "close" || a.Action == "quiet"
+			if c.Primary != nil && !cancel {
+				return "", errors.New("分流只能处理当事人的撤销要求")
+			}
+			for _, m := range c.calls {
+				if m.ID != a.Source || m.User <= 0 || c.Group == 0 && m.User != c.Owner {
+					continue
+				}
+				if cancel && strings.TrimSpace(m.Written) != "" || !cancel && !m.Indirect && m.Quote == "" {
+					return c.change(a, m.User, m.Written, false)
+				}
+			}
+		}
+		return "", errors.New("只能用当事人当前直接发言的消息号")
+	}
 	if c.Group == 0 {
 		props := `"title":{"type":"string","description":"词条名，别带斜杠"},"summary":{"type":"string","description":"一行概括"},"note":{"type":"string","description":"要追加的细节，记录日期会自动加"},"public":{"type":"boolean","description":"所有群都能知道才填 true"}`
-		if night {
-			props += `,"source":{"type":"integer","description":"只使用当日私聊中所记事实的原消息号"}`
-		}
-		remember := capabilities.Tool{Name: "remember", Description: "记住一件事，或者更新已有的词条。", Input: json.RawMessage(`{"type":"object","properties":{` + props + `},"required":["title","summary"]}`),
+		props += `,"kind":{"enum":["interest"]},"action":{"enum":["save","forget"]},"source":{"type":"integer","description":"夜间用本人当日原消息号，白天单条可省略"}`
+		remember := capabilities.Tool{Name: "remember", Description: "私聊记忆写 title 和 summary，沿用原题更新。" + curiosity + " 忘掉兴趣传 kind=interest 和 action=forget。", Input: json.RawMessage(`{"type":"object","properties":{` + props + `},"required":["title"]}`),
 			Do: arguments(func(_ context.Context, a struct {
 				memory.Entry
-				Source int64
+				Kind, Action string
+				Source       int64
 			}) (string, error) {
+				if a.Kind == "interest" || a.Action == "forget" {
+					if !night && len(c.calls) == 1 && a.Source == 0 {
+						a.Source = c.calls[0].ID
+					}
+					if a.Action != "" && a.Action != "save" && a.Action != "forget" {
+						return "", errors.New("兴趣只可记录或忘记")
+					}
+					return record(memory.Change{Kind: "interest", Action: a.Action, Title: a.Title, Source: a.Source})
+				}
 				n := c.Notes
 				n.Used = map[int64]bool{}
 				for _, m := range c.calls {
@@ -56,45 +113,8 @@ func (c *Chat) memoryTools(night bool) []capabilities.Tool {
 			})}
 		return []capabilities.Tool{remember, recall}
 	}
-	private := false
-	remember := capabilities.Tool{Name: "remember", Description: "每件事一个短标题，更新沿用原题，summary 写完整现状，取代旧文。source 填当事人直接发言的 # 后数字，不能代人。fact 共同经历，lore 本群梗，thread 待续，idea 提案，habit 可用的相处方式，diary 仅供夜间反思。约好后通知填 invite 原话，工具回访再填 tool。close 结束，forget 忘记同题各项，可用 related 补充对方尚未归入词条的原话消息号，quiet 停止主动点名，allow 重新允许但不恢复旧约。", Input: json.RawMessage(`{"type":"object","properties":{"source":{"type":"integer"},"title":{"type":"string"},"summary":{"type":"string"},"kind":{"enum":["fact","lore","thread","idea","habit","diary"]},"action":{"enum":["save","close","forget","quiet","allow","reflect"]},"related":{"type":"array","items":{"type":"integer"}},"invite":{"type":"string"},"tool":{"type":"string"}},"required":["source"],"additionalProperties":false}`),
-		Do: arguments(func(_ context.Context, a memory.Change) (string, error) {
-			if night {
-				for _, l := range c.history.Lines {
-					if l.ID != a.Source || l.User <= 0 || l.Indirect || l.Reply != 0 {
-						continue
-					}
-					if a.Action == "reflect" {
-						private = true
-						var diary strings.Builder
-						for _, x := range c.Room.View().Cards {
-							if x.User == l.User && x.Kind == "diary" {
-								fmt.Fprintf(&diary, "%s：%s\n", x.Title, x.Text)
-							}
-						}
-						return "私人反思，只能续写日记。" + diary.String(), nil
-					}
-					if private && a.Kind != "diary" {
-						return "", errors.New("读过私人反思，本轮只能写日记")
-					}
-					return c.change(a, l.User, l.Text, true)
-				}
-			} else {
-				cancel := a.Action == "forget" || a.Action == "close" || a.Action == "quiet"
-				if c.Primary != nil && !cancel {
-					return "", errors.New("分流只能处理当事人的撤销要求")
-				}
-				for _, m := range c.calls {
-					if m.ID != a.Source || m.User <= 0 {
-						continue
-					}
-					if cancel && strings.TrimSpace(m.Written) != "" || !cancel && !m.Indirect && m.Quote == "" {
-						return c.change(a, m.User, m.Written, false)
-					}
-				}
-			}
-			return "", errors.New("只能用当事人当前直接发言的消息号")
-		})}
+	remember := capabilities.Tool{Name: "remember", Description: curiosity + "每件事一个短标题，更新沿用原题，summary 写完整现状，取代旧文。source 填当事人直接发言的 # 后数字，不能代人。fact 共同经历，lore 本群梗，thread 待续，idea 提案，habit 可用的相处方式，diary 仅供夜间反思。约好后通知填 invite 原话，工具回访再填 tool。close 结束，forget 忘记同题各项，可用 related 补充对方尚未归入词条的原话消息号，quiet 停止主动点名，allow 重新允许但不恢复旧约。", Input: json.RawMessage(`{"type":"object","properties":{"source":{"type":"integer"},"title":{"type":"string"},"summary":{"type":"string"},"kind":{"enum":["fact","lore","thread","idea","habit","diary","interest"]},"action":{"enum":["save","close","forget","quiet","allow","reflect"]},"related":{"type":"array","items":{"type":"integer"}},"invite":{"type":"string"},"tool":{"type":"string"}},"required":["source"],"additionalProperties":false}`),
+		Do: arguments(func(_ context.Context, a memory.Change) (string, error) { return record(a) })}
 	return []capabilities.Tool{remember, recall}
 }
 
@@ -132,7 +152,7 @@ func (c *Chat) company(night bool) string {
 	var out strings.Builder
 	counts := map[int64]int{}
 	for _, x := range slices.Backward(b.Cards) {
-		if !active[x.User] || x.Kind == "diary" || counts[x.User] >= 5 {
+		if !active[x.User] || x.Kind == "diary" || x.Kind == "interest" || counts[x.User] >= 5 {
 			continue
 		}
 		counts[x.User]++

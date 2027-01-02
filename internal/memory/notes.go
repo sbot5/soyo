@@ -114,14 +114,33 @@ func (n Notes) Remember(a Entry) error {
 		data, _ := json.Marshal(sources)
 		suffix = marker + string(data) + "-->"
 	}
-	if !ValidName(a.Title) || strings.ContainsAny(a.Summary, "\r\n") || a.Summary == "" {
-		return fmt.Errorf("标题不能带路径，概括只写一行")
-	}
 	scope := n.scope()
 	if n.Group == 0 && a.Public {
 		scope = "public"
 	}
-	dir := filepath.Join(n.Home, "memory", scope)
+	return a.write(filepath.Join(n.Home, "memory", scope), "", suffix)
+}
+
+// 自己的笔记永远留在原处。只有本次明确公开的标题和首行可以带进聊天。
+const shared = "<!--public-->"
+
+// 退版后的私聊会搜 memory/*/*.md。经历再放一层，避免旧版读到私人正文。
+const selfTopics = "memory/self/topics"
+
+func (a Entry) RememberSelf(home string) error {
+	journal.Lock()
+	defer journal.Unlock()
+	prefix := "<!--private-->"
+	if a.Public {
+		prefix = shared
+	}
+	return a.write(filepath.Join(home, selfTopics), prefix, "")
+}
+
+func (a Entry) write(dir, prefix, suffix string) error {
+	if !ValidName(a.Title) || strings.ContainsAny(a.Summary, "\r\n") || strings.TrimSpace(a.Summary) == "" {
+		return fmt.Errorf("标题不能带路径，概括只写一行")
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -134,7 +153,55 @@ func (n Notes) Remember(a Entry) error {
 	if a.Note != "" {
 		body = strings.TrimRight(body, "\n") + "\n" + time.Now().Format("2006-01-02") + " " + strings.ReplaceAll(a.Note, "\n", suffix+"\n") + suffix + "\n"
 	}
-	return os.WriteFile(path, []byte(a.Summary+suffix+"\n"+body), 0600)
+	return os.WriteFile(path, []byte(prefix+a.Summary+suffix+"\n"+body), 0600)
+}
+
+// Experiences 不接触 journal。平时只带最近五条现状，主动回忆时再查细节。
+func Experiences(home, query string, own bool) (string, error) {
+	journal.RLock()
+	defer journal.RUnlock()
+	dir, err := os.Open(filepath.Join(home, selfTopics))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	entries, err := dir.Readdir(-1)
+	if err != nil {
+		return "", err
+	}
+	slices.SortFunc(entries, func(a, b os.FileInfo) int { return b.ModTime().Compare(a.ModTime()) })
+	var matches []string
+	words := strings.Fields(strings.ToLower(query))
+	for _, info := range entries {
+		if !info.Mode().IsRegular() || filepath.Ext(info.Name()) != ".md" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir.Name(), info.Name()))
+		if err != nil {
+			return "", err
+		}
+		summary, body, _ := strings.Cut(string(data), "\n")
+		summary, public := strings.CutPrefix(summary, shared)
+		if !own && !public {
+			continue
+		}
+		text := strings.TrimSuffix(info.Name(), ".md") + "：" + strings.TrimPrefix(summary, "<!--private-->")
+		if own && len(words) > 0 {
+			text += "\n" + body
+		}
+		lower := strings.ToLower(text)
+		if len(words) > 0 && !slices.ContainsFunc(words, func(w string) bool { return strings.Contains(lower, w) }) {
+			continue
+		}
+		matches = append(matches, text+"\n")
+		if len(matches) == 5 {
+			break
+		}
+	}
+	return strings.Join(matches, ""), nil
 }
 
 type note struct {

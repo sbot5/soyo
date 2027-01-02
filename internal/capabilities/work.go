@@ -40,7 +40,7 @@ func codingModel(worker string) string {
 
 func (s *Jobs) Work(ctx context.Context, group int64, o Order, pictures []infra.Block) (string, error) {
 	if o.Tool != "" && o.ID == 0 {
-		return s.Develop(ctx, group, o, ownerRequest)
+		return s.develop(group, o)
 	}
 	o.Task = strings.TrimSpace(o.Task)
 	if o.Task == "" && (o.ID == 0 || o.Hold == nil || *o.Hold) {
@@ -99,7 +99,6 @@ func (s *Jobs) Work(ctx context.Context, group int64, o Order, pictures []infra.
 		if err = j.jobs.reserveCore(); err != nil {
 			return "", err
 		}
-		j.core.fromLife = false
 		if o.Hold != nil {
 			j.Hold = *o.Hold
 		}
@@ -158,18 +157,11 @@ func (j *job) launch() {
 		r.more = make(chan addition)
 	}
 
-	owner := j.byOwner()
-	if owner {
-		j.jobs.trackOwner(1)
-	}
 	j.jobs.agents.Busy.Add(1)
 	j.run.finish = func() {
 		defer j.jobs.agents.Busy.Add(-1)
 		j.report()
 		j.release()
-		if owner {
-			j.jobs.trackOwner(-1)
-		}
 	}
 	j.run.start(limit, j.execute)
 }

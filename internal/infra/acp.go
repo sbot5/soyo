@@ -200,7 +200,18 @@ func (a *ACP) start(home string) error {
 			return err
 		}
 		cmd = exec.Command(filepath.Join(bin, "codex-acp"))
-		cmd.Env = append(os.Environ(), "CODEX_HOME="+dir, "CODEX_CONFIG="+string(config))
+		env := os.Environ()
+		if a.access.Files == IsolatedHome {
+			// 生活用 gh 自己的登录，不继承宿主的令牌、SSH 代理或额外工具配置。
+			life, user := filepath.Join(home, "life"), os.Getenv("HOME")
+			env = []string{
+				"HOME=" + user, "LANG=" + os.Getenv("LANG"), "TMPDIR=" + filepath.Join(life, ".tmp"),
+				"PATH=/opt/homebrew/bin:/Library/Developer/CommandLineTools/usr/bin:" + os.Getenv("PATH"),
+				"GH_CONFIG_DIR=" + filepath.Join(user, ".config", "gh"), "GIT_CONFIG_GLOBAL=" + filepath.Join(life, ".gitconfig"),
+				"XDG_CONFIG_HOME=" + filepath.Join(life, ".config"), "XDG_CACHE_HOME=" + filepath.Join(life, ".cache"), "XDG_STATE_HOME=" + filepath.Join(life, ".state"),
+			}
+		}
+		cmd.Env = append(env, "CODEX_HOME="+dir, "CODEX_CONFIG="+string(config))
 	default:
 		if err := a.profile(nil); err != nil {
 			return err

@@ -34,6 +34,7 @@ type Chat struct {
 	acp                 *infra.ACP
 	active              string // 最近一次为这个聊天选到的实际模型
 	failed              string // 上一轮没跑成的原因
+	personal            string // 上次送入这段聊天的公开近况
 	stickers            map[string]string
 	imageID, imageQuote int64
 	image               infra.Block // 她最近看到的一张图，存表情用

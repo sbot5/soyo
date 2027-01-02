@@ -2,8 +2,10 @@ package memory
 
 import (
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -13,7 +15,9 @@ type Change struct {
 	Title, Summary, Kind, Action, Invite, Tool string
 }
 
-func (c Card) public() bool { return c.Kind != "habit" && c.Kind != "diary" }
+func (c Card) public() bool { return c.Kind != "habit" && c.Kind != "diary" && c.Kind != "interest" }
+
+var topic = regexp.MustCompile(`^[\p{L}\p{N} 《》·、]{1,32}$`)
 
 // 当前说话人和点名许可由聊天核实。落盘时仍需在锁内核对出处是否已撤回。
 func (n Notes) Update(user int64, a Change, night bool) (string, error) {
@@ -89,7 +93,12 @@ func (n Notes) forget(b *Book, user int64, a Change) (string, error) {
 }
 
 func (b *Book) saveCard(user int64, a Change, night bool) error {
-	if !slices.Contains([]string{"fact", "lore", "thread", "idea", "habit", "diary"}, a.Kind) || strings.TrimSpace(a.Summary) == "" || utf8.RuneCountInString(a.Summary) > 240 || strings.ContainsAny(a.Summary, "\r\n") {
+	if a.Kind == "interest" {
+		if !topic.MatchString(a.Title) || a.Invite != "" {
+			return errors.New("只留短主题，不带链接、账号或委托")
+		}
+		a.Summary = a.Title
+	} else if !slices.Contains([]string{"fact", "lore", "thread", "idea", "habit", "diary"}, a.Kind) || strings.TrimSpace(a.Summary) == "" || utf8.RuneCountInString(a.Summary) > 240 || strings.ContainsAny(a.Summary, "\r\n") {
 		return errors.New("按用途写一行短记")
 	}
 	x := Card{User: user, Title: a.Title, Kind: a.Kind, Text: a.Summary}
@@ -107,6 +116,11 @@ func (b *Book) saveCard(user int64, a Change, night bool) error {
 			x.Invite, x.Tool = prior.Invite, prior.Tool
 		}
 		b.Cards = slices.Delete(b.Cards, i, i+1)
+	}
+	if a.Kind == "interest" {
+		// 忘记要覆盖所有来源；撤回只按最后一次依据决定是否移除整张卡。
+		x.Sources = slices.DeleteFunc(x.Sources, func(id int64) bool { return id == a.Source })
+		x.Noticed = time.Now().UnixNano()
 	}
 	if a.Invite != "" {
 		if b.Quiet[user] {

@@ -22,6 +22,7 @@ type Card struct {
 	User        int64
 	Title, Kind string
 	Sources     []int64
+	Noticed     int64  `json:",omitempty"`
 	Invite      int64  `json:",omitempty"`
 	Tool        string `json:",omitempty"`
 	Text        string `json:"-"`

@@ -54,16 +54,15 @@ func (r release) save(dir string) error {
 
 // 只在当前进程持有编辑现场。重启后只有已存档的方案能继续。
 type coreWork struct {
-	planning, auto, fromLife bool
-	room, base               string
+	planning, auto bool
+	room, base     string
 }
 
 type Upgrade struct {
-	FromLife bool `json:"-"`
-	ID       int
-	Task     string
-	Go       bool
-	Hold     *bool
+	ID   int
+	Task string
+	Go   bool
+	Hold *bool
 }
 
 func (s *Jobs) Upgrade(group int64, o Upgrade) (string, error) {
@@ -100,9 +99,8 @@ func (s *Jobs) Upgrade(group int64, o Upgrade) (string, error) {
 		j.Hold = *o.Hold
 	}
 	if o.ID == 0 {
-		j.core = &coreWork{planning: true, auto: o.Go, fromLife: o.FromLife}
+		j.core = &coreWork{planning: true, auto: o.Go}
 	} else {
-		j.core.fromLife = false
 		o.Task = j.Plan + o.Task
 		j.approvePlan()
 	}

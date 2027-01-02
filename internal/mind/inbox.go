@@ -238,7 +238,7 @@ func (in *Inbox) Take(prev []message) (batch []message) {
 		if m.owner != first.owner || (m.Report != nil) != (first.Report != nil) || m.receipt != first.receipt {
 			break
 		}
-		if n+len(prev) > 0 && (m.Notice != "" || first.Notice != "" || m.News != "" || first.News != "") {
+		if n+len(prev) > 0 && (m.Notice != "" || first.Notice != "" || m.News != "" || first.News != "" || m.Outgoing != "" || first.Outgoing != "") {
 			break
 		}
 		if in.Handling != nil {

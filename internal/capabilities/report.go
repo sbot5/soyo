@@ -40,7 +40,7 @@ func (j *job) report() {
 		j.Status = "存档失败"
 		return
 	}
-	if report == nil || j.Core && !j.byOwner() && r.err != nil {
+	if report == nil {
 		return
 	}
 	if d := j.Dev; d != nil && r.err == nil && d.Commit != "" && d.Installed == d.Commit {

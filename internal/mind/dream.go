@@ -44,6 +44,9 @@ func (main *Chat) dream() error {
 		return err
 	}
 	tools := c.memoryTools(true)
+	if c.Life != "" {
+		persona = append(persona, "旁听时即使没人叫你，也可以从公开话题里挑出自己感兴趣的。只用当日直接发言的消息号。\n"...)
+	}
 	if c.Group != 0 {
 		persona = append(persona, company+"\n先整理本群事实，habit 只写适合在聊天中使用的相处方式。只取当事人的直接发言，不替人订约，不重记已结束的事。最后有想反思的，用 remember 的 action=reflect 加 source 读这个人的旧日记。读后只可写 diary，保留或修正看法都行。\n"...)
 	}

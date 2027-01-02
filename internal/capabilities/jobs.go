@@ -42,8 +42,6 @@ type Jobs struct {
 	history []*job
 	nextID  int
 	active  sync.Map // 同名工具只允许一单在复现或开发
-	owners  int
-	free    chan struct{} // 本人插单结束时唤醒自主开发
 }
 
 func NewJobs(agents *infra.Agents, worker string, settings func(int64) ToolSettings, notify func(*Report)) *Jobs {
@@ -175,7 +173,7 @@ func (s *Jobs) Restore(groups []int64, talk bool) error {
 			j.core = &coreWork{planning: true}
 		}
 		if j.Status == "进行中" {
-			if j.Dev != nil && (j.Group == 0 || slices.Contains(groups, j.Group)) && s.claim(j.Dev.Tool) == nil {
+			if j.Dev != nil && j.Dev.Source == ownerRequest && (j.Group == 0 || slices.Contains(groups, j.Group)) && s.claim(j.Dev.Tool) == nil {
 				resume = append(resume, j)
 				continue
 			}
@@ -192,43 +190,6 @@ func (s *Jobs) Restore(groups []int64, talk bool) error {
 		j.mu.Unlock()
 	}
 	return nil
-}
-
-// 暂缓版本由本人放行时，仍按原工具任务的来源排队。
-func (j *job) byOwner() bool {
-	if j.Dev != nil {
-		return j.Dev.Source == ownerRequest
-	}
-	return j.core == nil || !j.core.fromLife
-}
-
-// 本人随时开工。自主任务到下一步时等插单完成。
-func (s *Jobs) trackOwner(delta int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.owners += delta
-	if s.owners == 0 {
-		close(s.free)
-		s.free = nil
-	} else if s.free == nil {
-		s.free = make(chan struct{})
-	}
-}
-
-func (j *job) priority(ctx context.Context) error {
-	if j.byOwner() {
-		return ctx.Err()
-	}
-	j.jobs.mu.Lock()
-	free := j.jobs.free
-	j.jobs.mu.Unlock()
-	if free == nil {
-		return ctx.Err()
-	}
-	j.run.step.Store("等本人插单完成")
-	j.jobs.agents.Busy.Add(-1)
-	defer j.jobs.agents.Busy.Add(1)
-	return wait(ctx, free)
 }
 
 func (j *job) halt() error {
@@ -308,20 +269,6 @@ func (j *job) progress() string {
 		return j.Status
 	}
 	return j.run.step.Load().(string)
-}
-
-// 自主生活只能读最近一项兴趣工具的结果。
-func (s *Jobs) LatestInterest() (name, status, result string) {
-	for _, j := range slices.Backward(s.listJobs()) {
-		j.mu.Lock()
-		if j.run.Over() && j.Dev != nil && j.Dev.Source == Interest {
-			name, status, result = j.Dev.Tool, j.Status, j.Result
-			j.mu.Unlock()
-			return
-		}
-		j.mu.Unlock()
-	}
-	return
 }
 
 // 普通工具和原聊天的来源绑定，独立委托由本人按编号停止。

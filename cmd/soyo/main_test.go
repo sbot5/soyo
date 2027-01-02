@@ -85,8 +85,11 @@ func TestMain(m *testing.M) {
 		agent()
 	case "soyo":
 		next := mind.NextLife
-		mind.NextLife = func(_ mind.Routine, now time.Time) (time.Time, error) {
+		mind.NextLife = func(r mind.Routine, now time.Time) (time.Time, error) {
 			mind.NextLife = next
+			if !r.Next.IsZero() {
+				return next(r, now)
+			}
 			return now.Add(500 * time.Millisecond), nil
 		}
 		mind.AnswerTime = 500 * time.Millisecond
@@ -151,7 +154,14 @@ func agent() {
 		return
 	}
 	ctx := context.Background()
-	ws, _, err := websocket.Dial(ctx, os.Getenv("FAKE_ACP"), nil)
+	url := os.Getenv("FAKE_ACP")
+	if filepath.Base(os.Getenv("CODEX_HOME")) == "codex-life" {
+		if url != "" || os.Getenv("SSH_AUTH_SOCK") != "" || os.Getenv("GH_TOKEN") != "" || os.Getenv("GITHUB_TOKEN") != "" {
+			panic("生活会话继承了宿主环境")
+		}
+		url = string(must(os.ReadFile(filepath.Join(home, "fake-acp"))))
+	}
+	ws, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -433,6 +443,7 @@ func playStage(t *testing.T, play func(*turn) string) *stage {
 	t.Cleanup(server.Close)
 	s.url = server.URL
 	t.Setenv("FAKE_ACP", "ws"+s.url[4:]+acp)
+	s.write("fake-acp", os.Getenv("FAKE_ACP"))
 	s.write("config.json", fmt.Sprintf(`{
         "owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾","小禾酱"],
         "models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},
@@ -922,12 +933,12 @@ func TestChat(t *testing.T) {
 	s.send(0, 1, "分条")
 	split := take(s, s.paused)
 	s.ask("/model", "现在是")
-	s.send(0, 1, "下一轮")
-	s.send(0, 1, "权限")
+	s.message(0, 1, 101, "同学1", "下一轮")
+	s.message(0, 1, 102, "同学1", "权限")
 	split.finish(echo(&split) + "[[split]]第二条")
 	s.receive(0, "同学1：你好\n同学1：分条")
 	s.receive(0, "第二条")
-	s.receive(0, "下一轮\n同学1：权限allow")
+	s.receive(0, "〔#101〕同学1：下一轮\n〔#102〕同学1：权限allow")
 	s.chat(3, 1, "小禾权限", "deny")
 	s.chat(3, 1, "继续", "继续")
 	groupTurn.finish(echo(&groupTurn))
@@ -1201,7 +1212,7 @@ func TestAGYAccounts(t *testing.T) {
 	s.stop()
 }
 
-const lifeMenu = "rooms,share,routine,fault,develop,prepare_core"
+const lifeMenu = "rooms,share,routine,remember,recall"
 
 func TestLife(t *testing.T) {
 	s := playStage(t, func(p *turn) string {
@@ -1269,6 +1280,112 @@ func TestLife(t *testing.T) {
 	s.stop()
 }
 
+func TestPersonalMemory(t *testing.T) {
+	s := playStage(t, func(p *turn) string {
+		if p.menu == lifeMenu {
+			p.paused <- *p
+			return ""
+		}
+		return echo(p)
+	})
+	s.start()
+	s.message(0, 1, 71, "本人", `试用 remember {"kind":"interest","title":"春潮","summary":"私聊原话"}`)
+	s.receive(0, "记住了")
+	s.message(0, 1, 72, "本人", `试用 remember {"kind":"interest","title":"旧船"}`)
+	s.receive(0, "记住了")
+	s.recall(0, 72)
+	s.message(2, 5, 51, "小五", `小禾试用 remember {"source":51,"title":"月历","kind":"interest","summary":"群内私事"}`)
+	s.receive(2, "记住了")
+	s.chat(2, 6, `小禾试用 remember {"source":60,"kind":"interest","title":"晚风"}`, "记住了")
+	s.message(2, 6, 61, "同学6", `小禾试用 remember {"source":61,"title":"晚风","kind":"interest"}`)
+	s.receive(2, "记住了")
+	s.message(2, 6, 62, "同学6", `小禾试用 remember {"source":62,"title":"晚风","action":"forget"}`)
+	s.receive(2, "清理")
+	for _, id := range []int64{60, 61} {
+		if !must(memory.OpenRoom(s.home, 2)).View().Hidden[id] {
+			t.Fatalf("同题的旧来源 #%d 仍可被夜间整理读到", id)
+		}
+	}
+	s.chat(2, 7, `小禾试用 remember {"source":70,"kind":"interest","title":"https://bad"}`, "标题")
+	s.stop()
+	s.edit(fields{"life": "gpt-mock[max]"})
+	s.start()
+	l := take(s, s.paused)
+	contains(t, l.text, "120 分钟", "春潮", "月历")
+	excludes(t, l.text, "私聊原话", "群内私事", "晚风", "旧船", "小五", "https://bad")
+	excludes(t, l.Config, `"shell_tool":false`)
+	contains(t, l.Config, `"computer_use":false`, `"web_search":"live"`)
+	excludes(t, string(must(os.ReadFile("codex-life/config.toml"))), `":root"`, `":slash_tmp"`, `/repo"`)
+	contains(t, string(must(os.ReadFile("codex-life/config.toml"))), `"~/.config/gh" = "read"`, `/life" = "write"`)
+	equal(t, l.call("recall", fields{"query": "私聊原话 群内私事"}), "")
+	equal(t, l.call("remember", fields{"title": "画叶", "summary": "还没画完", "note": "私下草图"}), "记住了")
+	equal(t, l.call("remember", fields{"title": "画叶", "summary": "试了细笔", "public": true}), "记住了")
+	contains(t, l.call("recall", fields{"query": "画叶"}), "试了细笔", "私下草图")
+	equal(t, l.call("remember", fields{"title": "叶脉", "summary": "只有我知道"}), "记住了")
+	// 旧版私聊会读 memory/*/*.md。共享同一份数据退版也不能把私人正文交给它。
+	for _, path := range must(filepath.Glob("memory/*/*.md")) {
+		excludes(t, string(must(os.ReadFile(path))), "私下草图", "只有我知道")
+	}
+	for _, g := range []int{0, 3} {
+		msg := s.chat(g, 1, `小禾试用 recall {"query":"画叶 叶脉"}`, "试了细笔")
+		excludes(t, msg, "私下草图", "只有我知道", "还没画完")
+	}
+	id := s.ask("是谁", "")
+	s.write("life/self.md", "最近爱画竹叶")
+	equal(t, s.ask("是谁", ""), id)
+	s.write("life/self.md", "现在喜欢水彩")
+	contains(t, s.ask("聊聊近况", "现在喜欢水彩"), id)
+	excludes(t, s.ask("再接一句", "再接一句"), "现在喜欢水彩")
+	equal(t, l.call("remember", fields{"title": "画叶", "summary": "暂时放下"}), "记住了")
+	// 收回后不再向新聊天提供摘要。已经说过的话仍属于原聊天的历史。
+	equal(t, must(memory.Experiences(s.home, "画叶", false)), "")
+	excludes(t, s.chat(2, 1, `小禾试用 recall {"query":"画叶"}`, "可核实"), "暂时放下", "试了细笔", "私下草图")
+	excludes(t, s.ask(`试用 recall {"query":"画叶"}`, "可核实"), "暂时放下", "私下草图")
+	contains(t, l.call("recall", fields{"query": "画叶"}), "暂时放下", "私下草图")
+	contains(t, l.call("routine", fields{"after_minutes": 1}), "至少15")
+	contains(t, l.call("routine", fields{"after_minutes": 4320}), "下次醒来")
+	var r mind.Routine
+	s.check(json.Unmarshal(must(os.ReadFile("routine.json")), &r))
+	equal(t, r.Minutes, 120)
+	if time.Until(r.Next) < 71*time.Hour {
+		t.Fatal(r)
+	}
+	at, err := mind.NextLife(r, time.Now())
+	s.check(err)
+	equal(t, at, r.Next)
+	l.finish("不发")
+	s.stop()
+	s.start()
+	s.ask("没睡吧", "没睡吧")
+	s.stop()
+}
+
+func TestHeardInterest(t *testing.T) {
+	t.Setenv("SOYO_TEST_NIGHT", "1")
+	s := playStage(t, func(p *turn) string {
+		if p.model == "strong" && strings.Contains(p.text, "旁听话题") {
+			equal(t, p.call("remember", fields{"kind": "interest", "title": "篆刻", "source": 76}), "记住了")
+			p.paused <- *p
+			return ""
+		}
+		if p.menu == lifeMenu {
+			contains(t, p.text, "篆刻")
+			excludes(t, p.text, "旁听话题", "同学")
+			return p.call("share", fields{"room": 0, "text": "想学篆刻"})
+		}
+		return echo(p)
+	})
+	s.start()
+	s.message(2, 5, 76, "同学", "旁听话题，篆刻很好玩")
+	night := take(s, s.paused)
+	night.finish("不发")
+	s.stop()
+	s.edit(fields{"life": "gpt-mock[max]"})
+	s.start()
+	s.receive(0, "想学篆刻")
+	s.stop()
+}
+
 func TestHeartbeat(t *testing.T) {
 	s := newStage(t)
 	s.start()
@@ -1320,9 +1437,11 @@ func TestUpgrade(t *testing.T) {
 	s := playStage(t, func(p *turn) string {
 		switch {
 		case p.menu == lifeMenu:
-			p.call("prepare_core", fields{"task": "自主改好"})
-			contains(t, p.call("prepare_core", fields{"task": "重复"}), "正在准备")
-			return "这段工作记录不能发"
+			contains(t, p.call("prepare_core", fields{"task": "自主改好"}), "没有工具")
+			return p.call("share", fields{"room": 0, "text": "可以改这个核心功能吗"})
+		case p.ends("同意改核心"):
+			contains(t, p.text, "可以改这个核心功能吗")
+			return p.call("upgrade", fields{"task": "自主改好", "go": true})
 		case p.Agent == "soyo-plan":
 			if p.model != "gemini-4-neon-xhigh" || !p.Sandbox || !strings.Contains(p.persona, "tools: [read_file, list_dir, grep_search]\ncommandExecutionPolicy: \"off\"") {
 				t.Error("方案只能读代码")
@@ -1406,6 +1525,9 @@ func main() {
 	stop()
 	s.edit(fields{"life": "gpt-mock[max]"})
 	s.start()
+	s.receive(0, "可以改这个核心功能吗")
+	shell("test ! -e bin/candidate")
+	s.ask("同意改核心", "号活开工")
 	s.ask("/discard "+candidate(), "已放弃")
 	shell("test ! -e bin/next && test ! -e bin/candidate")
 	stop()
@@ -1431,8 +1553,13 @@ func TestDevelopment(t *testing.T) {
 
 		switch {
 		case p.menu == lifeMenu:
-			contains(t, p.call("develop", fields{"tool": "grid", "task": "换算格数", "examples": json.RawMessage(gridCases)}), "开工")
-			return "这段工作记录不能发"
+			for _, name := range []string{"develop", "fault", "work", "upgrade"} {
+				contains(t, p.call(name, fields{"tool": "grid"}), "没有工具")
+			}
+			return p.call("share", fields{"room": 0, "text": "可以开发换算格数工具吗"})
+		case p.ends("同意开发"):
+			contains(t, p.text, "可以开发换算格数工具吗")
+			return p.call("work", fields{"tool": "grid", "task": "换算格数", "examples": json.RawMessage(gridCases)})
 		case p.ends("起跳帧"):
 			return p.call("fault", fields{"tool": "cs", "task": text})
 		case strings.HasPrefix(text, "只给方案"):
@@ -1547,6 +1674,9 @@ func TestDevelopment(t *testing.T) {
         test "$(git -C repo rev-list --count HEAD)" = 2`)
 	s.edit(fields{"life": "gpt-mock[max]"})
 	s.start()
+	s.receive(0, "可以开发换算格数工具吗")
+	shell("test ! -e repo/tools/grid")
+	s.ask("同意开发", "号活开工")
 	s.card("已推送、安装并复验")
 	s.ask(`试用 grid {"n":9}`, "格数 18")
 	shell("test -f repo/tools/grid/lib/grids.py")
@@ -1576,9 +1706,23 @@ func TestDevelopment(t *testing.T) {
 	s.ask(`试用 held {"n":7}`, "格数 14")
 	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
 	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")
-	s.chat(2, 6, `小禾试用 fault {"tool":"counter","task":"标起跳帧"}`, "开工")
+	checked = head()
+	s.send(2, 6, `小禾试用 fault {"tool":"counter","task":"标起跳帧"}`)
+	seen := map[int]bool{}
+	for range 2 {
+		f := take(s, s.frames)
+		g := f.Params.Group
+		seen[g] = true
+		s.ack(f, "")
+		contains(t, string(must(json.Marshal(f.Params.Message))), map[int]string{0: "要我修一下吗", 2: "尚未派工"}[g])
+	}
+	if !seen[0] || !seen[2] {
+		t.Fatal(seen)
+	}
+	equal(t, head(), checked)
+	s.chat(2, 7, `小禾试用 fault {"tool":"counter"}`, "没重复打扰")
+	s.ask(`试用 work {"tool":"counter","task":"同意修复换算格数"}`, "号活开工")
 	s.card("已推送、安装并复验")
-	s.receive(2, "详情已私发")
 	s.ask(`试用 counter {"n":11}`, "格数 22")
 	checked = head()
 	s.grant(`{"cs":["read:SOYO_CS/raw"],"grid":["storage"],"guard":["identity","storage"]}`)

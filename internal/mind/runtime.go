@@ -23,9 +23,11 @@ type Runtime struct {
 	wg       sync.WaitGroup
 	stopLife context.CancelFunc
 
-	mu        sync.Mutex // 串行化配置文件的修改与重读
-	current   atomic.Pointer[Config]
-	toolIssue atomic.Pointer[string]
+	mu          sync.Mutex // 串行化配置文件的修改与重读
+	current     atomic.Pointer[Config]
+	toolIssue   atomic.Pointer[string]
+	publicLife  atomic.Pointer[string] // 只有生活会话能改经历。写入时刷新，聊天不逐条翻旧笔记。
+	askedRepair sync.Map               // 每个已复现的故障只询问一次，复验通过或安装后清除。
 }
 
 func inbox() *Inbox { return &Inbox{Ready: make(chan struct{}, 1), control: make(chan struct{}, 1)} }
@@ -39,6 +41,11 @@ func Start(home string, cfg *Config, qq *infra.QQ, server *capabilities.Server, 
 		return nil, err
 	}
 	r := &Runtime{home: home, talk: qq == nil, server: server, rooms: map[int64]*Inbox{0: inbox()}}
+	if cfg.Life != "" {
+		if err := r.refreshLife(); err != nil {
+			return nil, err
+		}
+	}
 	ownerRoom, err := memory.OpenRoom(home, 0)
 	if err != nil {
 		return nil, err
@@ -87,7 +94,7 @@ func Start(home string, cfg *Config, qq *infra.QQ, server *capabilities.Server, 
 		r.wg.Go(func() {
 			m, closeEndpoint := server.Open()
 			defer closeEndpoint()
-			l := life{Runtime: r, agents: agents, mcp: m, qq: qq, groups: cfg.Groups, model: cfg.Life}
+			l := life{Runtime: r, mcp: m, qq: qq, groups: cfg.Groups, model: cfg.Life}
 			if err := l.live(ctx); err != nil {
 				log.Printf("自主生活已停止：%v", err)
 			}

@@ -86,7 +86,15 @@ Back up `journal/`, `memory/`, `jobs/`, `tool-data/`, `life/`, `sessions.json` a
 
 QQ withdrawal erases the original journal text in that chat, removes linked note sources and reminders, and stops affected replies and tool calls. A verified [rewind cursor](https://agentclientprotocol.com/rfds/session-rewind) can restore the context before the latest batch. Otherwise the next turn rebuilds affected context. Existing notes without source information, job records, diagnostic logs and previously delivered messages may still contain information. Withdrawal does not undo completed actions. Use the job number to stop an independent assignment.
 
-Set `life` to a Codex Max model such as `gpt-6.3-astra[max]` only on a trusted installation. This session can run commands, use the network and publish via the signed-in GitHub CLI. By default it wakes every 30 minutes from noon through 23:30. Only `life/self.md` joins the shared persona. Terminal mode does not start this schedule.
+Set `life` to a Codex Max model such as `gpt-6.3-astra[max]` on a trusted Mac. Terminal mode does not start this schedule. A fresh setup wakes every two hours from noon through 22:00. Existing daily schedules stay in effect. The `routine` tool accepts a new daily schedule or a one-time `after_minutes` delay of 15 minutes to 30 days. Rest persists across restarts and leaves chat available. Missed wakes are skipped.
+
+- Chat and nightly review can use `remember` with `kind=interest` to nominate a short public topic, including a topic from an unaddressed message. Its source stays in that chat. Life sees at most five distinct recent titles. Withdrawing or forgetting a source removes its suggestion from later wakes.
+- Life keeps its experiences in `memory/self/topics/`, outside the chat search paths used by earlier builds. Only an explicitly public title and current summary are available to chat. Dated notes stay private. Making an entry private again stops subsequent sharing through memory. Past conversations and independent work remain. Life's `recall` searches only its own notes.
+- `mind/soul.md` holds the core persona. `life/self.md` supplies changing public interests and habits as conversation context. `life/plans.md` is a short handover. Projects, journals and reading notes can stay under `life/`.
+
+Life can run commands, access the network and publish its own work with `gh`. Life can read the service user's `~/.config/gh` login. The chat approval flow governs built-in jobs. The shell retains the remote permissions of this account. To enforce the same boundary on GitHub, use a dedicated login without write access to the soyo repository. Keep private services on loopback authenticated. Life writes in `life/`, including `life/.tmp/`, and does not inherit the host's SSH agent or token environment.
+
+For software changes, life asks the owner privately through `share`. The owner can authorize `work` or `upgrade` in chat. Group reports through `fault` only run registered examples and ask the owner about a reproduced failure. They do not start repairs. Core deployment still requires separate confirmation.
 
 ## Jobs and reports
 

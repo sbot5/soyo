@@ -16,6 +16,7 @@ import (
 
 func (r *Runtime) report(report *capabilities.Report) {
 	if report.InstalledTool != "" {
+		r.askedRepair.Delete(report.InstalledTool)
 		for group, in := range r.rooms {
 			if group != 0 {
 				in.Push(message{News: report.InstalledTool})
@@ -115,7 +116,7 @@ func (c *Chat) interpret(ctx context.Context, t *capabilities.ToolResult) (answe
 	tmp := *c
 	tmp.role = infra.Profile{Name: "result", MCP: true}
 	tmp.Dir = filepath.Join(c.Home, "guest")
-	persona, err := character(c.Home, false)
+	persona, err := character(c.Home)
 	if err != nil {
 		return "", err
 	}

@@ -11,9 +11,6 @@ import (
 // 核心候选、切换和观察期间不动 main。等待时释放名额，允许本人确认、放弃或叫停。
 func (j *job) publish(ctx context.Context) error {
 	for {
-		if err := j.priority(ctx); err != nil {
-			return err
-		}
 		j.run.step.Store("等待发布")
 		select {
 		case j.jobs.building <- struct{}{}:
@@ -126,9 +123,6 @@ func (j *job) install(ctx context.Context, head string) error {
 		}
 		j.run.step.Store("提交验收版本")
 		title := "feat: update " + d.Tool + " tool"
-		if d.Source == SelfRepair {
-			title = "fix: repair " + d.Tool + " tool"
-		}
 		d.Commit, err = j.jobs.git(ctx, "commit-tree", d.Tree, "-p", d.Base, "-m", title)
 		if err != nil {
 			return err
@@ -178,11 +172,11 @@ func (j *job) install(ctx context.Context, head string) error {
 		return err
 	}
 	j.run.step.Store("安装入口复验")
-	t, err := j.jobs.settings(j.Group).checkInstalled(j.jobs.home, d.Tool, ownerRequest)
+	t, err := j.jobs.settings(j.Group).checkInstalled(j.jobs.home, d.Tool)
 	if err != nil {
 		return err
 	}
-	if t.Name == "" || d.Source != ownerRequest && t.Audience != "everyone" || d.Source == Interest && t.restricted() {
+	if t.Name == "" {
 		return errors.New("安装版不符合验收要求")
 	}
 	if d.Evidence, err = j.runExamples(ctx, t); err != nil {

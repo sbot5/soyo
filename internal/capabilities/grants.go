@@ -317,38 +317,20 @@ func (t *Tool) load(entry os.DirEntry, p Policy) error {
 }
 
 // 所有接入聊天的根一起核对，未获授权和占名的工具不能当作空位。
-func (cfg ToolSettings) checkInstalled(home, name, source string) (Tool, error) {
+func (cfg ToolSettings) checkInstalled(home, name string) (Tool, error) {
 	if cfg.Fault != nil {
 		return Tool{}, cfg.Fault
 	}
-	t, err := cfg.installed(home, name)
-	if err != nil {
-		return t, err
-	}
-	if _, reserved := cfg.Grants[name]; source == Interest && (reserved || t.Name != "") {
-		return t, errors.New("兴趣入口不能占用预留名称或改写已有工具")
-	}
-	if source == SelfRepair && t.Audience != "everyone" {
-		return t, errors.New("没有可自主复现的公开工具")
-	}
-	return t, nil
+	return cfg.installed(home, name)
 }
 
 func (j *job) candidateTool(stage string) (Tool, error) {
-	d := j.Dev
 	cfg := j.jobs.settings(j.Group)
-	old, err := cfg.checkInstalled(j.jobs.home, d.Tool, d.Source)
+	old, err := cfg.checkInstalled(j.jobs.home, j.Dev.Tool)
 	if err != nil {
 		return old, err
 	}
-	t, err := cfg.candidate(stage, d.Tool, old)
-	if err != nil {
-		return t, err
-	}
-	if d.Source != ownerRequest && (t.Audience != "everyone" || old.Name == "" && t.restricted()) {
-		return t, errors.New("自主新建限未占名的公开离线工具，修复限已有公开工具")
-	}
-	return t, nil
+	return cfg.candidate(stage, j.Dev.Tool, old)
 }
 
 func (p Policy) candidate(stage, name string, old Tool) (Tool, error) {

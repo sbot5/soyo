@@ -24,7 +24,7 @@ type Example struct {
 	Frames bool            `json:"frames,omitempty"`
 }
 
-// 只有可复现的结果差异才能触发自主修复。未完成调用和缺少资源不算。
+// 只有可复现的结果差异才询问本人是否修复。未完成调用和缺少资源不算。
 type mismatch struct {
 	error
 	Actual string // 只作为试跑反馈，不能成为群友触发的开发指令
@@ -158,10 +158,13 @@ func (j *job) runExamples(ctx context.Context, t Tool) (string, error) {
 	return strings.Join(results, "\n"), nil
 }
 
-func (j *job) examples(name, source string, supplied []Example) (Tool, []Example, error) {
-	tool, err := j.jobs.settings(j.Group).checkInstalled(j.jobs.home, name, source)
+func (j *job) examples(name string, supplied []Example, check bool) (Tool, []Example, error) {
+	tool, err := j.jobs.settings(j.Group).checkInstalled(j.jobs.home, name)
 	if err != nil {
 		return tool, nil, err
+	}
+	if check && tool.Audience != "everyone" {
+		return tool, nil, errors.New("只能复现已安装的公开工具")
 	}
 	cases, err := loadExamples(j.jobs.home, name, supplied)
 	if err != nil {
@@ -169,7 +172,7 @@ func (j *job) examples(name, source string, supplied []Example) (Tool, []Example
 	}
 	// 补话沿用旧编号。按本轮开工时间比较，只有后来成功的安装才能替代暂缓要求。
 	history := len(cases) == 0 && tool.Name != "" && !tool.restricted()
-	if source != ownerRequest || history {
+	if check || history {
 		var installed, held time.Time
 		for _, prior := range j.jobs.listJobs() {
 			d := prior.Dev
@@ -192,7 +195,7 @@ func (j *job) examples(name, source string, supplied []Example) (Tool, []Example
 			}
 			prior.mu.Unlock()
 		}
-		if source != ownerRequest && held.After(installed) {
+		if check && held.After(installed) {
 			return tool, nil, ErrActive
 		}
 	}

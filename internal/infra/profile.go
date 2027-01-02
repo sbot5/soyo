@@ -46,21 +46,15 @@ approval_policy = "never"
 		profile = fmt.Sprintf(`default_permissions = "soyo-life"
 approval_policy = "never"
 [permissions.soyo-life.filesystem]
-":root" = "read"
-":tmpdir" = "write"
-":slash_tmp" = "write"
-"~/.codex" = "deny"
-"~/.ssh" = "deny"
-"~/.gemini" = "deny"
-"~/.claude" = "deny"
+":minimal" = "read"
+"/opt/homebrew" = "read"
+"/Library/Developer/CommandLineTools" = "read"
 "~/.config/gh" = "read"
-"~/Library/Keychains" = "deny"
 %q = "deny"
 %q = "write"
-%q = "read"
 [permissions.soyo-life.network]
 enabled = true
-`, home, filepath.Join(home, "life"), filepath.Join(home, "repo"))
+`, home, filepath.Join(home, "life"))
 	default:
 		return nil
 	}
@@ -95,13 +89,16 @@ func (a *ACP) codex(dir string) ([]byte, error) {
 		}
 		config["model_instructions_file"] = base
 	}
-	if !a.access.Shell {
+	if !a.access.Shell || a.access.Files == IsolatedHome {
 		off := object{}
-		for name := range strings.FieldsSeq("shell_tool unified_exec apps plugins browser_use computer_use multi_agent hooks image_generation view_image goals sleep_tool model_catalog_lookup") {
+		for name := range strings.FieldsSeq("apps plugins browser_use computer_use multi_agent hooks goals sleep_tool model_catalog_lookup") {
 			off[name] = false
 		}
+		if !a.access.Shell {
+			off["shell_tool"], off["unified_exec"], off["image_generation"], off["view_image"] = false, false, false, false
+		}
 		config["features"] = off
-		if a.access.Files != WorkspaceWrite {
+		if !a.access.Shell && a.access.Files != WorkspaceWrite {
 			config["sandbox_mode"], config["approval_policy"] = "read-only", "never"
 		}
 	}
