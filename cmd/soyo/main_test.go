@@ -1478,7 +1478,7 @@ func TestDevelopment(t *testing.T) {
 		if name == "locked" || name == "held" || strings.Contains(text, "扩大") {
 			manifest["requires"] = []string{"storage"}
 		}
-		run := "#!/bin/sh\nexec /usr/bin/python3 \"$(dirname \"$0\")/lib/grids.py\"\n"
+		run := "#!/bin/sh\nexec python3 \"$(dirname \"$0\")/lib/grids.py\"\n"
 		if name == "held" && !strings.Contains(text, "参数有误") {
 			run = "#!/bin/sh\necho 参数有误 >&2\nexit 2\n"
 		}
