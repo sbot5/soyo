@@ -1,42 +1,227 @@
 #!/usr/bin/env python3
 import json
+import os
 import re
 import subprocess
 import sys
-from http.client import HTTPSConnection
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from time import monotonic
+from urllib.parse import quote, urljoin, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from frames import look
 
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+SHORT_HOSTS = ("v.douyin.com",)
+PAGE_HOSTS = ("www.douyin.com", "douyin.com", "www.iesdouyin.com", "iesdouyin.com", "m.douyin.com")
+IMAGE_CDN_SUFFIXES = ("douyinpic.com", "byteimg.com", "douyincdn.com", "douyinstatic.com", "ibytedtos.com")
+MAX_PAGE_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_SEE_BYTES = 10000
+MAX_IMAGES = 9
 
 
-def fetch(url):
-    with urlopen(Request(url, headers={"User-Agent": UA}), timeout=12) as response:
-        return response.read()
-
-
-def video_id(url):
+def check_https_url(url, allowed_suffixes, allow_http=False):
     link = urlsplit(url)
-    if link.hostname == "v.douyin.com":
-        conn = HTTPSConnection("v.douyin.com", timeout=12)
-        conn.request("GET", link.path, headers={"User-Agent": UA})
-        link = urlsplit(conn.getresponse().headers["Location"])
+    host = link.hostname or ""
+    # 分享页和短链只认列出的主机，只有图片 CDN 允许子域名。
+    allowed = host in allowed_suffixes
+    if allowed_suffixes == IMAGE_CDN_SUFFIXES:
+        allowed = allowed or any(host.endswith("." + d) for d in allowed_suffixes)
+    if (not allowed or not re.fullmatch(r"[a-z0-9.-]+", host)
+            or link.scheme != "https" and not (allow_http and link.scheme == "http")
+            or link.username is not None or link.password is not None or link.port not in (None, 443)):
+        raise ValueError("不支持的抖音地址")
+    return link._replace(scheme="https")
+
+
+def request(link, timeout, max_bytes=0):
+    # 只转义非 ASCII 字符，保留 CDN 已签名的查询串和已有的百分号编码。
+    path = (link.path or "/") + ("?" + link.query if link.query else "")
+    if not path.isascii():
+        path = re.sub(r"[^\x00-\x7f]+", lambda m: quote(m[0]), path)
+    conn = HTTPSConnection(link.hostname, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"User-Agent": UA})
+        res = conn.getresponse()
+        if res.status in (301, 302, 303, 307, 308):
+            location = res.headers.get("Location")
+            if not location:
+                raise ValueError("抖音跳转缺少目标地址")
+            return urljoin(link.geturl(), location), None
+        if not max_bytes:
+            return None, None
+        if res.status != 200:
+            raise ValueError(f"抖音请求失败（HTTP {res.status}）")
+        if not 0 <= int(res.headers.get("Content-Length", 0)) <= max_bytes:
+            raise ValueError("抖音响应大小超限")
+        data = res.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("抖音响应大小超限")
+        return None, data
+    finally:
         conn.close()
-    if link.hostname not in ("www.douyin.com", "www.iesdouyin.com", "m.douyin.com"):
-        raise ValueError("请提供抖音视频分享链接")
-    match = re.search(r"/video/(\d+)", link.path)
-    if not match:
-        raise ValueError("链接里没有视频编号")
-    return match[1]
+
+
+def fetch_https(url, allowed_suffixes, *, max_bytes, timeout=12, max_hops=3):
+    deadline = monotonic() + timeout
+    for _ in range(max_hops + 1):
+        link = check_https_url(url, allowed_suffixes)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("抖音请求超时")
+        url, data = request(link, remaining, max_bytes)
+        if url is None:
+            return data
+    raise ValueError("抖音跳转次数过多")
+
+
+def parse_target(url):
+    url = url.strip()
+    for hop in range(6):
+        try:
+            link = check_https_url(url, SHORT_HOSTS + PAGE_HOSTS, allow_http=hop == 0)
+        except ValueError:
+            raise ValueError("请提供抖音视频或图文分享链接") from None
+        if link.hostname in PAGE_HOSTS:
+            match = re.search(r"/(video|note|slides)/(\d+)", link.path)
+            if match:
+                return match[1], match[2]
+        if hop == 5:
+            break
+        url, _ = request(link, 12)
+        if not url:
+            break
+    raise ValueError("链接里没有作品编号")
+
+
+def extract_item(data):
+    loaders = data.get("loaderData") if isinstance(data, dict) else None
+    if not isinstance(loaders, dict):
+        raise ValueError("分享页缺少作品数据")
+    for page in loaders.values():
+        if not isinstance(page, dict):
+            continue
+        for info in (page.get("videoInfoRes"), page.get("noteInfoRes"), page.get("slidesInfoRes"), page):
+            if not isinstance(info, dict):
+                continue
+            items = info.get("item_list")
+            if isinstance(items, list) and items and isinstance(items[0], dict) and items[0]:
+                return items[0]
+            detail = info.get("aweme_detail")
+            if isinstance(detail, dict) and detail:
+                return detail
+    raise ValueError("没有找到公开作品")
+
+
+def fetch_item(kind, vid):
+    pages = ("video",) if kind == "video" else (kind, "note", "video")
+    for page_kind in dict.fromkeys(pages):
+        try:
+            url = f"https://www.iesdouyin.com/share/{page_kind}/{vid}/"
+            page = fetch_https(url, PAGE_HOSTS, max_bytes=MAX_PAGE_BYTES).decode("utf-8", "replace")
+            _, marker, script = page.partition("window._ROUTER_DATA = ")
+            if not marker:
+                raise ValueError("分享页未提供公开作品信息")
+            data, _ = json.JSONDecoder().raw_decode(script.lstrip())
+            return extract_item(data)
+        except (ValueError, OSError, HTTPException) as exc:
+            if page_kind == "video":
+                raise
+            print(f"{page_kind} 分享页读取失败：{exc}", file=sys.stderr)
+
+
+def format_caption(item):
+    title = (item.get("item_title") or item.get("preview_title") or "").strip()
+    desc = (item.get("desc") or "").strip()
+    if title and desc and title not in desc:
+        return f"{title}\n{desc}"
+    return desc or title or "（无文案）"
+
+
+def image_urls(img):
+    urls = {}
+    if not isinstance(img, dict):
+        return []
+    for key in ("url_list", "download_url_list"):
+        if not isinstance(img.get(key), list):
+            continue
+        for url in img[key]:
+            if not isinstance(url, str) or url in urls:
+                continue
+            try:
+                path = check_https_url(url, IMAGE_CDN_SUFFIXES).path.lower()
+            except ValueError:
+                continue
+            if path.endswith((".jpg", ".jpeg", ".png")):
+                urls[url] = 0
+            elif path.endswith(".webp"):
+                urls[url] = 1
+            else:
+                urls[url] = 3 if path.endswith((".heic", ".heif")) else 2
+    return sorted(urls, key=urls.get)
+
+
+def compress_image(raw, deadline):
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "image"
+        src.write_bytes(raw)
+        for size, quality in ((320, "5"), (320, "10"), (320, "20"), (320, "31"), (240, "28"), (192, "31")):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return None
+            cmd = ["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-i", str(src),
+                   "-frames:v", "1", "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease:out_range=full",
+                   "-pix_fmt", "yuv420p", "-color_range:v", "pc", "-q:v", quality, "-f", "mjpeg", "-"]
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=min(9, remaining))
+            still = result.stdout
+            if result.returncode or not still.startswith(b"\xff\xd8") or not still.endswith(b"\xff\xd9"):
+                return None
+            if len(still) <= MAX_SEE_BYTES:
+                return still
+
+
+def look_images(images):
+    total = len(images)
+    targets = images[:MAX_IMAGES]
+    deadline = monotonic() + 20
+
+    def grab(img):
+        for url in image_urls(img):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            try:
+                raw = fetch_https(url, IMAGE_CDN_SUFFIXES, max_bytes=MAX_IMAGE_BYTES, timeout=min(12, remaining))
+                still = compress_image(raw, deadline)
+                if still:
+                    return still
+            except (ValueError, OSError, HTTPException, subprocess.TimeoutExpired) as exc:
+                print(f"图文图片处理失败：{type(exc).__name__}", file=sys.stderr)
+
+    with ThreadPoolExecutor(3) as pool:
+        got = [(n, still) for n, still in enumerate(pool.map(grab, targets), 1) if still]
+    if not got:
+        print("没有可下载并压缩为 JPEG 的图文图片", file=sys.stderr)
+        return "图片画面没加载出来"
+    for i, (_, still) in enumerate(got):
+        (Path(os.environ["SOYO_SEE"]) / f"{i}.jpg").write_bytes(still)
+    if len(got) < len(targets):
+        print(f"图文图片只拿到 {len(got)}/{len(targets)} 张", file=sys.stderr)
+        indices = "、".join(str(n) for n, _ in got)
+        return f"附图是图文作品第 {indices} 张图片（共 {total} 张，部分图片未能加载）"
+    if total > MAX_IMAGES:
+        return f"附图是图文作品前 {len(got)} 张图片（共 {total} 张），按原顺序排列"
+    return f"附图是图文作品全部 {len(got)} 张图片，按原顺序排列"
 
 
 def main(args):
     if args["action"] == "hot":
-        data = json.loads(fetch("https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"))
+        url = "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"
+        data = json.loads(fetch_https(url, PAGE_HOSTS, max_bytes=MAX_PAGE_BYTES))
         if data["status_code"]:
             raise ValueError("热榜请求失败")
         return "\n".join(f'{n}. {w["word"]} · 热度{w["hot_value"]}'
@@ -45,26 +230,25 @@ def main(args):
         raise ValueError("未知操作")
     if not args.get("url"):
         raise ValueError("video 要给 url")
-    vid = video_id(args["url"])
-    page = fetch(f"https://www.iesdouyin.com/share/video/{vid}/").decode()
-    _, marker, script = page.partition("window._ROUTER_DATA = ")
-    if not marker:
-        raise ValueError("分享页未提供公开视频信息")
-    data, _ = json.JSONDecoder().raw_decode(script)
-    info = data["loaderData"]["video_(id)/page"]["videoInfoRes"]
-    if not info["item_list"]:
-        raise ValueError("没有找到公开视频")
-    item = info["item_list"][0]
-    stats = item["statistics"]
+    item = fetch_item(*parse_target(args["url"]))
+    stats = item.get("statistics") or {}
+    author = (item.get("author") or {}).get("nickname") or "未知作者"
+    images = item.get("images")
+    has_images = isinstance(images, list) and bool(images)
     try:
-        v = item["video"]
-        note = look(v["play_addr"]["url_list"][0], v["duration"] / 1000, UA)
-    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as exc:
+        if has_images:
+            note = look_images(images)
+        elif item.get("video"):
+            v = item["video"]
+            note = look(v["play_addr"]["url_list"][0], v["duration"] / 1000, UA)
+        else:
+            note = "画面没加载出来"
+    except (ValueError, KeyError, IndexError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
         print(repr(exc), file=sys.stderr)
-        note = "画面没加载出来"
-    return (f'{item["desc"][:3500]}\n作者：{item["author"]["nickname"]}\n'
-            f'点赞{stats["digg_count"]} 评论{stats["comment_count"]} '
-            f'收藏{stats["collect_count"]} 分享{stats["share_count"]}\n{note}')
+        note = "图片画面没加载出来" if has_images else "画面没加载出来"
+    return (f'{format_caption(item)[:3500]}\n作者：{author}\n'
+            f'点赞{stats.get("digg_count", 0)} 评论{stats.get("comment_count", 0)} '
+            f'收藏{stats.get("collect_count", 0)} 分享{stats.get("share_count", 0)}\n{note}')
 
 
 try:

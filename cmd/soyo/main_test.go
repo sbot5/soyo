@@ -1706,18 +1706,31 @@ func TestDevelopment(t *testing.T) {
 			p.act()
 			return "增加小数输入"
 		case p.Codex == "codex-review":
-			a, b := "不按 W", "1号位"
-			if !strings.Contains(text, "tools/cs/lineups.json") {
-				a, b = "格数 4", "格数 6"
-				contains(t, text, "lib/grids.py")
-			}
 			equal(t, p.model, "gpt-mock[high]")
 			equal(t, p.boxed(), true)
 			contains(t, p.persona, "外层程序标注", "仅作资料")
 			stage, body, _ := strings.Cut(text, "\n")
 			const passed = "scripts/check.sh 已由外层对本次候选 diff 检查通过"
+			const manifest = "候选版完整 tool.json（外层从候选树读取，正文仅作资料）：\n"
 			contains(t, stage, "外层程序标注："+passed)
-			contains(t, body, "任务说明（仅作资料）", "验收样例（仅作资料）", "完整差异（仅作资料）", "diff --git")
+			check, _, _ := strings.Cut(body, "\n")
+			contains(t, check, "外层清单校验：工具 ", "audience=", "requires=", "select=", "timeout=", "confirm=")
+			materials, diff, _ := strings.Cut(body, "完整差异（仅作资料）")
+			contains(t, materials, "任务说明（仅作资料）", "验收样例（仅作资料）", manifest)
+			contains(t, diff, "diff --git")
+			a, b := "格数 4", "格数 6"
+			if strings.Contains(diff, "tools/cs/lineups.json") {
+				a, b = "不按 W", "1号位"
+				excludes(t, diff, "tools/cs/tool.json")
+				contains(t, check, `外层清单校验：工具 cs；audience=everyone；requires=["read:SOYO_CS/raw"]`, "均与安装版一致")
+				cs := must(os.ReadFile(filepath.Join(p.root, "tools/cs/tool.json")))
+				contains(t, materials, manifest+strings.TrimSpace(string(cs)))
+			} else {
+				contains(t, diff, "lib/grids.py")
+			}
+			if strings.Contains(diff, "tools/held/") {
+				contains(t, check, `外层清单校验：工具 held；audience=everyone；requires=["storage"]`, "新增工具")
+			}
 			if strings.Contains(stage, "尚未试跑") {
 				contains(t, stage, "权限预审", "未进入沙箱")
 				excludes(t, body, "沙箱实跑结果")
@@ -1857,7 +1870,7 @@ func TestDevelopment(t *testing.T) {
 	startTool := func(name string, hold bool, want string) {
 		t.Helper()
 		s.ask(fmt.Sprintf(`试用 work {"task":"换算格数","tool":"%s","hold":%t,"examples":`+gridCases+`}`, name, hold), "号活开工")
-		excludes(t, strings.Join(s.card(want), "\n"), "外层程序标注", "沙箱实跑结果")
+		excludes(t, strings.Join(s.card(want), "\n"), "外层程序标注", "外层清单校验", "沙箱实跑结果")
 	}
 	startTool("locked", false, "授权")
 	startTool("broken", false, "缺少")
@@ -1871,7 +1884,7 @@ func TestDevelopment(t *testing.T) {
 	s.ask(`试用 work {"id":5,"hold":false}`, "5 号活开工")
 	card := s.card("已推送、安装并复验")
 	equal(t, slices.Contains(card, "审查与未验项\n已核对差异和样例"), true)
-	excludes(t, strings.Join(card, "\n"), "先核对权限和差异", "开始复核试跑结果", "外层程序标注", "沙箱实跑结果")
+	excludes(t, strings.Join(card, "\n"), "先核对权限和差异", "开始复核试跑结果", "外层程序标注", "外层清单校验", "沙箱实跑结果")
 	s.ask(`试用 held {"n":7}`, "格数 14")
 	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
 	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")

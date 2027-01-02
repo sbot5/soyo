@@ -325,12 +325,18 @@ func (cfg ToolSettings) checkInstalled(home, name string) (Tool, error) {
 }
 
 func (j *job) candidateTool(stage string) (Tool, error) {
+	t, _, err := j.checkedCandidate(stage)
+	return t, err
+}
+
+func (j *job) checkedCandidate(stage string) (candidate, installed Tool, err error) {
 	cfg := j.jobs.settings(j.Group)
-	old, err := cfg.checkInstalled(j.jobs.home, j.Dev.Tool)
+	installed, err = cfg.checkInstalled(j.jobs.home, j.Dev.Tool)
 	if err != nil {
-		return old, err
+		return Tool{}, installed, err
 	}
-	return cfg.candidate(stage, j.Dev.Tool, old)
+	candidate, err = cfg.candidate(stage, j.Dev.Tool, installed)
+	return candidate, installed, err
 }
 
 func (p Policy) candidate(stage, name string, old Tool) (Tool, error) {

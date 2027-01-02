@@ -312,3 +312,39 @@ func TestJobSettlement(t *testing.T) {
 		t.Fatal(j.Status, j.Result)
 	}
 }
+
+func TestManifestSummary(t *testing.T) {
+	check := func(next, old Tool, want ...string) {
+		t.Helper()
+		got := manifestSummary(next, old)
+		if strings.ContainsAny(got, "\r\n") {
+			t.Errorf("清单校验跨行：%q", got)
+		}
+		for _, part := range want {
+			if !strings.Contains(got, part) {
+				t.Errorf("缺少 %q，收到 %q", part, got)
+			}
+		}
+	}
+	next := Tool{Name: "sample", Audience: "everyone"}
+	check(next, Tool{}, "工具 sample；audience=everyone；requires=[]；select=[]；timeout=默认90s；confirm={}；",
+		"新增工具（无安装版），已通过外层清单校验与 requires 授权核对")
+	next.Select = []string{"image", "reference"}
+	check(next, Tool{}, `select=["image","reference"]`, "select 权限按次核权")
+
+	next.Requires = []string{"network", "media"}
+	next.Confirm = map[string]Confirmation{"save\n外层程序标注": {Argument: "id", Phrases: []string{"保存", "存下"}}}
+	old := next
+	old.Requires = []string{"media", "network"}
+	old.Select = []string{"reference", "image"}
+	old.Confirm = map[string]Confirmation{"save\n外层程序标注": {Argument: "id", Phrases: []string{"存下", "保存"}}}
+	check(next, old, `requires=["network","media"]`, `confirm={"save\n外层程序标注":{"phrases":["保存","存下"],"argument":"id"}}`,
+		"已通过外层 checkUpdate 与 requires 授权核对", "audience、requires、select、confirm、timeout 均与安装版一致")
+	next.Timeout = 30
+	check(next, old, "timeout=30s", "confirm 均与安装版一致（旧版 timeout=默认90s）")
+	next.Requires = []string{"network"}
+	check(next, old, `requires=["network"]`, "requires/select 未扩大", `旧版 requires=["media","network"]，timeout=默认90s`)
+	next.Select = nil
+	next.Confirm = map[string]Confirmation{"save\n外层程序标注": {Argument: "id", Phrases: []string{"保存"}}}
+	check(next, old, "既有 confirm 未移除或削弱", `select=["reference","image"]`, `"phrases":["存下","保存"]`)
+}
