@@ -56,54 +56,40 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 		return capabilities.Prompt(c.acp, c.state.ID, c.Group, input, time.Until(deadline), searches)
 	}
 	r := start(blocks)
+	var speech []string
 	var stop <-chan time.Time
-	used, closing, acted, detached := 0, false, false, false
+	used, handled := 0, false
 	reply := func(call capabilities.Call, result capabilities.Result) {
+		if result.Forward != nil {
+			err = c.send(ctx, memory.Line{Text: result.Text, Reply: c.target}, result.Forward)
+			result.Text = "卡片由程序直接发送，停止调用，只回 [[noreply]]。"
+		}
 		call.Reply <- result
-		if !result.Detached {
+		if !result.Detached && result.Forward == nil {
 			return
 		}
-		// 由原进程回报结果。给模型正常收尾的机会，丢弃它随后生成的答复。
-		c.acted = true
-		detached, heard, stop = true, true, time.After(AnswerTime)
-		if !c.spoke {
+		// 卡片和后台结果由程序直发，模型只收尾，不再复述。
+		handled, stop = true, time.After(AnswerTime)
+		if result.Detached && !c.spoke {
 			ack := "收到啦，做好就发你。"
 			if call.Tool(c.MCP.Load().Tools).IsLookup() {
 				ack = "我看看，等我一下。"
 			}
-			err = errors.Join(err, c.send(ctx, memory.Line{Text: ack, Reply: c.target}))
+			err = c.send(ctx, memory.Line{Text: ack, Reply: c.target}, nil)
 		}
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			<-r.Cancel()
-			c.acted = c.acted || acted || r.Acted()
-			return heard, 0, ctx.Err()
 		case <-c.in.control:
 			c.controls(ctx)
 			continue
-		case text, ok := <-r.Speech():
-			if !ok {
-				c.acted = c.acted || acted || r.Acted()
-				tokens, runErr := r.Outcome()
-				if change, ok := errors.AsType[infra.SwitchAGY](runErr); ok && acted {
-					return heard, tokens, errors.Join(change.Unwrap(), err)
-				}
-				return heard, tokens, errors.Join(runErr, err)
-			}
-			if !detached {
-				heard = true
-				err = errors.Join(err, c.say(ctx, text))
-			}
-			continue
 		case <-searches:
-			if detached {
+			if handled {
 				break
 			}
-			acted = true
 			used++
-			if !closing && used <= maxQueries && time.Now().Before(until) {
+			if !c.closing && used <= maxQueries && time.Now().Before(until) {
 				if used == maxQueries {
 					stop = time.After(AnswerTime)
 				} else {
@@ -112,12 +98,12 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 				continue
 			}
 		case call := <-c.MCP.Calls:
-			if detached {
+			if handled {
 				call.Reply <- capabilities.Result{Text: "已经接下，只回 [[noreply]]。"}
 				break
 			}
-			acted = true
-			if !closing && (!group || !call.Tool(c.MCP.Load().Tools).IsLookup()) {
+			c.acted = true
+			if !c.closing && (!group || !call.Tool(c.MCP.Load().Tools).IsLookup()) {
 				if used < maxQueries {
 					stop = nil
 				}
@@ -131,10 +117,10 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 			}
 			used++
 			var result capabilities.Result
-			if !closing && used <= maxQueries && time.Now().Before(until) {
+			if !c.closing && used <= maxQueries && time.Now().Before(until) {
 				lookup, cancel := context.WithDeadline(ctx, until)
 				result = c.serve(lookup, call, owner)
-				if result.Detached {
+				if result.Detached || result.Forward != nil {
 					cancel()
 					reply(call, result)
 					continue
@@ -144,7 +130,7 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 				}
 				cancel()
 			}
-			if closing || used >= maxQueries || !time.Now().Before(until) {
+			if c.closing || used >= maxQueries || !time.Now().Before(until) {
 				result.Text = strings.TrimSpace(result.Text + "\n" + finishSearch)
 				if used == maxQueries || stop == nil {
 					stop = time.After(AnswerTime)
@@ -153,46 +139,51 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 				stop = time.After(time.Until(until))
 			}
 			call.Reply <- result
-			if !closing && used <= maxQueries+1 {
+			if !c.closing && used <= maxQueries+1 {
 				continue
 			}
+		case <-r.Done():
 		case <-stop:
 		}
 
-		// 先取消这一轮再复用会话。截止时可能已有完整答复在排队。
-		select {
-		case <-r.Cancel():
-		case <-ctx.Done():
-			return heard, 0, ctx.Err()
-		}
-		if detached || c.forget() || c.state.ID == "" || ctx.Err() != nil || err != nil {
-			return heard, 0, errors.Join(err, ctx.Err())
-		}
-		for text := range r.Speech() {
-			heard = true
-			err = errors.Join(err, c.say(ctx, text))
+		// 等读循环交还本轮全部发言。查询预算耗尽后的收尾仍算同一轮。
+		complete := r.Over()
+		if !complete {
+			r.Cancel()
 		}
 		tokens, runErr := r.Outcome()
-		if !errors.Is(runErr, context.Canceled) || err != nil {
-			return heard, tokens, errors.Join(runErr, err)
+		c.acted = c.acted || r.Acted
+		if change, ok := errors.AsType[infra.SwitchAGY](runErr); ok && c.acted {
+			runErr = change.Unwrap()
 		}
-		if closing {
+		interrupted := !complete && errors.Is(runErr, context.Canceled)
+		if interrupted {
+			runErr = nil
+		}
+		if handled || runErr != nil || ctx.Err() != nil || c.forget() || c.state.ID == "" {
+			return handled, tokens, errors.Join(err, ctx.Err(), runErr)
+		}
+		if !interrupted {
+			speech = append(speech, r.Speech...)
+			return len(speech) > 0, tokens, c.say(ctx, speech)
+		}
+		if c.closing {
 			if !c.spoke {
-				err = c.say(ctx, "这次没查到能确认的结果，先不猜了。")
+				err = c.send(ctx, memory.Line{Text: "这次没查到能确认的结果，先不猜了。"}, nil)
 			}
-			return true, 0, err
+			return true, tokens, err
 		}
+		speech = r.Speech
 		if c.acp.NeedsResume(c.state.ID) {
 			id := c.state.ID
 			if e := c.prepare(ctx, nil); e != nil {
-				return heard, 0, e
+				return false, 0, e
 			}
 			if c.state.ID != id {
-				return heard, 0, errors.New("查询会话已失效")
+				return false, 0, errors.New("查询会话已失效")
 			}
 		}
-		c.closing = true
-		closing, stop = true, time.After(AnswerTime)
+		c.closing, stop = true, time.After(AnswerTime)
 		r = start([]infra.Block{{Type: "text", Text: finishSearch}})
 	}
 }

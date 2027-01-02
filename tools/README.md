@@ -33,7 +33,7 @@ Use a unique folder name matching `[a-z][a-z0-9_]{0,47}`. Built-in names are res
 
 Read one JSON object from stdin. Write text to stdout. On error, exit nonzero with a safe explanation on the final stderr line. The host keeps the first 64 KiB of stdout and the last 64 KiB of stderr. Returned text is limited to 4,000 characters. Resolve bundled files relative to the executable. The working directory is temporary.
 
-- `SOYO_OUT` delivers files in name order. Use `.wav` or `.mp3` for voice and images otherwise. `SOYO_SEE` is for model-only images up to 10,000 bytes each.
+- `SOYO_OUT` delivers media in name order. Use `.wav` or `.mp3` for voice and images otherwise. For one [text card](../docs/tool-protocol.md#sending-a-text-card), write only `forward.json` with a JSON array of 1 to 50 nonblank strings, up to 1,000 characters each. Each string becomes a separate message in that card. `SOYO_SEE` is for model-only images up to 10,000 bytes each.
 - Use regular files without links. Each directory accepts 16 files. Each file is limited to 8 MiB and delivery to 32 MiB per call. The host handles delivery and receipts.
 - Calls normally have 90 seconds. Set `timeout` in the manifest to request up to 3600 seconds. The [operator cap](../README.md#reply-and-tool-settings) and group lookup budget still apply. After 15 seconds for a network lookup or two seconds for other tools, the host tracks the same call in the background. The original chat receives the interpreted result or attachments. Keep output suitable for that audience.
 
@@ -80,7 +80,7 @@ For a protected action pass only `action`, the signed integer message number `so
 
 Use an original example and a nearby case. For the tool above, use `[{"input":{"n":21},"want":["42"]},{"input":{"n":-2},"want":["-4"]}]`. Trusted [examples](../examples/) live outside the editor's scope.
 
-`want` lists required text fragments. `files` checks ordered `image` or `record` attachments. Registered cases may name original JPEGs under `assets/`. Use `image: true` for a synthetic JPEG and `frames: true` to check decodable JPEG frames. Examples use the regular sandbox with a temporary cache shared across the batch. They receive no chat identity, login or secret environment values. Review privileged changes before execution and review the tested diff before installation.
+`want` lists required text fragments. `files` checks ordered `image` or `record` attachments. For a text card, set `"files":["forward"]` and use `want` to check the text in the card. Registered cases may name original JPEGs under `assets/`. Use `image: true` for a synthetic JPEG and `frames: true` to check decodable JPEG frames. Examples use the regular sandbox with a temporary cache shared across the batch. They receive no chat identity, login or secret environment values. Review privileged changes before execution and review the tested diff before installation.
 
 ## Bundled tools
 

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 type Confirmation struct {
@@ -84,6 +85,7 @@ type Result struct {
 	Text     string
 	Frames   [][]byte
 	Files    []File
+	Forward  []string // 一张纯文字合并转发，由当前聊天投递。
 }
 
 type File struct {
@@ -253,7 +255,7 @@ func (t Tool) execute(ctx context.Context, args json.RawMessage, in Invocation, 
 
 func collect(text, see, out string) (Result, error) {
 	result := Result{Text: text}
-	total := 0
+	total, hasPreview := 0, false
 	for _, dir := range []string{see, out} {
 		const limit = 16
 		names, err := readNames(dir, limit+1)
@@ -270,12 +272,28 @@ func collect(text, see, out string) (Result, error) {
 				return Result{}, err
 			}
 			if dir == see {
+				hasPreview = true
 				if len(data) > 10000 {
 					result.Text += "\n" + name + " 超过 10000 字节，你看不到，得让工具把图缩小"
 				} else {
 					result.Frames = append(result.Frames, data)
 				}
 				continue
+			}
+			if name == "forward.json" {
+				if len(names) != 1 || hasPreview {
+					return Result{}, errors.New("forward.json 须单独输出，不能混用图片或语音")
+				}
+				if !jsontext.Value(data).IsValid() || json.Unmarshal(data, &result.Forward) != nil || len(result.Forward) == 0 || len(result.Forward) > 50 {
+					return Result{}, errors.New("forward.json 须为 1 到 50 条文字的 JSON 数组")
+				}
+				for _, node := range result.Forward {
+					if strings.TrimSpace(node) == "" || utf8.RuneCountInString(node) > 1000 {
+						return Result{}, errors.New("forward.json 每条须有正文且不超过 1000 字")
+					}
+				}
+				result.Text = strings.Join(result.Forward, "\n\n")
+				return result, nil
 			}
 			total += len(data)
 			if total > 32<<20 {

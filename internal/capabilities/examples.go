@@ -44,8 +44,8 @@ func loadExamples(home, name string, supplied []Example) ([]Example, error) {
 	registered := len(cases)
 	cases = append(cases, supplied...)
 	for i, x := range cases {
-		if i >= registered && slices.ContainsFunc(x.Files, func(f string) bool { return f != "image" && f != "record" }) {
-			return nil, errors.New("临时样例只能指定图片或语音类型")
+		if i >= registered && slices.ContainsFunc(x.Files, func(f string) bool { return f != "image" && f != "record" && f != "forward" }) {
+			return nil, errors.New("临时样例只能指定图片、语音或合并转发")
 		}
 		if len(x.Input) == 0 || x.Input[0] != '{' || len(x.Want) == 0 || slices.ContainsFunc(x.Want, func(s string) bool { return strings.TrimSpace(s) == "" }) {
 			return nil, errors.New("样例需要工具参数和预期文字")
@@ -60,7 +60,7 @@ func (t Tool) originals(home string, cases []Example) (map[string][]byte, error)
 	installed := physical(filepath.Join(home, "repo/tools"))
 	for _, x := range cases {
 		for _, name := range x.Files {
-			if name == "image" || name == "record" || refs[name] != nil {
+			if name == "image" || name == "record" || name == "forward" || refs[name] != nil {
 				continue
 			}
 			if !filepath.IsLocal(name) || filepath.Clean(name) != name {
@@ -135,6 +135,9 @@ func (j *job) runExamples(ctx context.Context, t Tool) (string, error) {
 			}
 		}
 		text, got := result.Text, result.Files
+		if result.Forward != nil {
+			got = []File{{Kind: "forward"}}
+		}
 		for _, part := range x.Want {
 			if !strings.Contains(text, part) {
 				return "", mismatch{fmt.Errorf("%s 结果缺少 %q", x.Input, part), text}
@@ -146,7 +149,7 @@ func (j *job) runExamples(ctx context.Context, t Tool) (string, error) {
 		for i, name := range x.Files {
 			file := got[i]
 			mime, _, _ := strings.Cut(http.DetectContentType(file.Data), "/")
-			if name == "image" && file.Kind == "image" && mime == "image" || name == "record" && file.Kind == "record" && mime == "audio" {
+			if name == file.Kind && (name == "forward" || name == "image" && mime == "image" || name == "record" && mime == "audio") {
 				continue
 			}
 			if file.Kind != "image" || refs[name] == nil || !bytes.Equal(file.Data, refs[name]) {

@@ -15,10 +15,10 @@ import (
 type Run struct {
 	since  time.Time
 	cancel context.CancelFunc
-	acted  atomic.Bool
+	Acted  bool         // 与 Speech 一起在 Done 后读取
 	step   atomic.Value // 在做什么
 	words  string
-	said   chan string   // 每想完一步说的话
+	Speech []string      // 聊天按模型发言分段
 	done   chan struct{} // 关上以后，才能读取结果
 	took   time.Duration
 	tokens int
@@ -28,15 +28,14 @@ type Run struct {
 }
 
 func Prompt(acp *infra.ACP, id string, group int64, blocks []infra.Block, limit time.Duration, search chan<- struct{}) *Run {
-	r := &Run{said: make(chan string, 100)}
+	r := &Run{Speech: []string{}}
 	r.start(limit, func(ctx context.Context) error {
 		return r.speak(ctx, acp, id, group, blocks, search)
 	})
 	return r
 }
 
-func (r *Run) Acted() bool           { return r.acted.Load() }
-func (r *Run) Speech() <-chan string { return r.said }
+func (r *Run) Done() <-chan struct{} { return r.done }
 
 func (r *Run) Outcome() (int, error) {
 	<-r.done
@@ -80,14 +79,10 @@ func (r *Run) start(limit time.Duration, work func(context.Context) error) {
 	r.since, r.done = time.Now(), make(chan struct{})
 	r.step.Store("开始")
 	go func() {
-		if r.said != nil {
-			defer close(r.said)
-		}
 		defer close(r.done)
 		defer r.cancel()
-		err := work(ctx)
-		r.err = err
-		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		r.err = work(ctx)
+		if errors.Is(r.err, context.Canceled) && ctx.Err() != nil {
 			r.err = ctx.Err()
 		}
 		r.took = time.Since(r.since)
@@ -100,7 +95,7 @@ func (r *Run) start(limit time.Duration, work func(context.Context) error) {
 func (r *Run) speak(ctx context.Context, acp *infra.ACP, id string, group int64, blocks []infra.Block, searches chan<- struct{}) (err error) {
 	r.words = ""
 	r.tokens, err = acp.Prompt(ctx, id, blocks, func(title string, search bool) {
-		r.acted.Store(true)
+		r.Acted = true
 		if search && searches != nil {
 			// ACP 读循环由多个会话共用，超出上限的重复通知不必排队。
 			select {
@@ -112,13 +107,10 @@ func (r *Run) speak(ctx context.Context, acp *infra.ACP, id string, group int64,
 		log.Printf("聊天 %d 在做：%s", group, title)
 		r.step.Store(title)
 	}, func(text string) {
-		if r.said == nil {
+		if r.Speech == nil {
 			r.words += text + "\n"
-			return
-		}
-		select {
-		case r.said <- text:
-		case <-ctx.Done():
+		} else {
+			r.Speech = append(r.Speech, text)
 		}
 	})
 	return err

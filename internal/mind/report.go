@@ -74,6 +74,9 @@ func (c *Chat) toolReport(ctx context.Context, r *capabilities.Report) error {
 	}
 	c.Used = map[int64]bool{}
 	c.Cite(t.Sources...)
+	if r.Status == "完成" && t.Forward != nil {
+		return c.send(ctx, memory.Line{Text: t.Text, Reply: t.Target}, t.Forward)
+	}
 	body := ""
 	if r.Status == "完成" && (len(t.Frames) > 0 || len(t.Files) == 0 && t.Text != "") {
 		answer, err := c.interpret(ctx, t)
@@ -108,7 +111,7 @@ func (c *Chat) toolReport(ctx context.Context, r *capabilities.Report) error {
 	if body == "" {
 		body = "没找到能确认的内容。"
 	}
-	return c.send(ctx, memory.Line{Text: body, Reply: t.Target})
+	return c.send(ctx, memory.Line{Text: body, Reply: t.Target}, nil)
 }
 
 func (c *Chat) interpret(ctx context.Context, t *capabilities.ToolResult) (answer string, err error) {

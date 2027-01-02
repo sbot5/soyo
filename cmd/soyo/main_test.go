@@ -359,6 +359,7 @@ func echo(p *turn) string {
 	case p.ends("先等等"):
 		p.say("还在等")
 		p.act()
+		p.paused <- *p
 		return ""
 	case p.ends("没有就 [[noreply]]）"):
 		return "我也想吃"
@@ -567,7 +568,23 @@ func (s *stage) message(group, user, id int, nick, text string, extra ...fields)
 
 func (s *stage) receive(group int, want string) string {
 	s.t.Helper()
-	f := take(s, s.frames)
+	// 群任务的私报可能先到，等群消息时留给 card 单独核对。
+	var f frame
+	if group != 0 {
+		f = take(s, s.frames)
+	} else {
+		select {
+		case f = <-s.frames:
+		case f = <-s.cards:
+			nodes := s.nodes(f, group, want)
+			if len([]rune(strings.Join(nodes, "\n\n"))) <= 300 {
+				s.t.Fatalf("短回复意外折叠：%q", nodes)
+			}
+			return strings.Join(nodes, "")
+		case <-s.ctx.Done():
+			s.t.Fatal(s.ctx.Err())
+		}
+	}
 	p := f.Params
 	body := string(p.Messages)
 	for _, part := range p.Message {
@@ -612,10 +629,30 @@ func (s *stage) ask(q, want string) string {
 
 func (s *stage) card(want string) []string {
 	s.t.Helper()
-	f := take(s, s.cards)
+	texts := s.forward(0, want)
+	if len(texts) < 2 || !strings.Contains(texts[0], "号活") {
+		s.t.Fatal(texts)
+	}
+	return texts
+}
+
+func (s *stage) forward(group int, want string) []string {
+	s.t.Helper()
+	if group == 0 {
+		return s.nodes(take(s, s.cards), group, want)
+	}
+	return s.nodes(take(s, s.frames), group, want)
+}
+
+func (s *stage) nodes(f frame, group int, want string) []string {
+	s.t.Helper()
+	action := "send_group_forward_msg"
+	if group == 0 {
+		action = "send_private_forward_msg"
+	}
 	p := f.Params
-	if p.Group != 0 || p.User != 1 || !strings.Contains(string(p.Messages), want) {
-		s.t.Fatalf("等私报 %q，收到 %s", want, p.Messages)
+	if f.Action != action || p.Group != group || group == 0 && p.User != 1 || !strings.Contains(string(p.Messages), want) {
+		s.t.Fatalf("等 %s %q，收到 %s %s", action, want, f.Action, p.Messages)
 	}
 	var nodes []struct {
 		Type string
@@ -632,9 +669,6 @@ func (s *stage) card(want string) []string {
 			s.t.Fatal(string(p.Messages))
 		}
 		texts = append(texts, d.Content[0].Data.Text)
-	}
-	if len(texts) < 2 || !strings.Contains(texts[0], "号活") {
-		s.t.Fatal(texts)
 	}
 	s.ack(f, want)
 	return texts
@@ -877,6 +911,8 @@ func TestChat(t *testing.T) {
 			return ""
 		case p.ends("发表情"):
 			return "前[[表情：开心]]后"
+		case p.ends("长文配表情"):
+			return strings.Repeat("前", 151) + "[[表情：开心]]" + strings.Repeat("后", 150)
 		case p.ends("叫人"):
 			return "[[贴:捂脸]]@同学5 看[这里](https://example.org/)"
 		case p.ends("长篇"):
@@ -916,7 +952,8 @@ func TestChat(t *testing.T) {
 	ban := func(seconds int) {
 		s.event(fields{"post_type": "notice", "notice_type": "group_ban", "self_id": 9, "user_id": 9, "group_id": 3, "duration": seconds})
 	}
-	s.chat(3, 5, "小禾先等等", "还在等")
+	s.send(3, 5, "小禾先等等")
+	take(s, s.paused)
 	ban(60)
 	s.send(3, 5, "小禾不该看到")
 	ban(0)
@@ -965,7 +1002,7 @@ func TestChat(t *testing.T) {
 		if name == "claude" {
 			s.chat(3, 11, "小禾追出处", "没找到可靠出处")
 		}
-		s.chat(3, 5, "小禾额度", "我看看")
+		s.send(3, 5, "小禾额度")
 		s.receive(0, "群 3 那轮没跑成：额度用完了，")
 	}
 	s.chat(3, 5, "小禾断线", "断线")
@@ -1017,6 +1054,9 @@ func TestChat(t *testing.T) {
 	s.ask("发表情", "前")
 	contains(t, s.receive(0, `"sub_type":1`), "base64://R0lGODlh")
 	s.receive(0, "后")
+	s.send(0, 1, "长文配表情")
+	equal(t, strings.Join(s.forward(0, "前"), "|"), strings.Repeat("前", 151)+"|"+strings.Repeat("后", 150))
+	contains(t, s.receive(0, `"sub_type":1`), "base64://R0lGODlh")
 	for i := range 3 {
 		text := fmt.Sprint("当次", i)
 		s.chat(2, 13, text, text, at("9"))
@@ -1175,6 +1215,9 @@ func TestAGYAccounts(t *testing.T) {
 		if filepath.Base(p.Home) == "agy-backup" && !p.ends("双耗尽") {
 			return "来自备用号 " + p.text
 		}
+		if p.ends("换号") {
+			p.say("只说了一半")
+		}
 		reset := "15m"
 		if p.ends("短限额") {
 			reset = "0s"
@@ -1201,7 +1244,7 @@ func TestAGYAccounts(t *testing.T) {
 	s.chat(2, 5, "小禾换号", "来自 Codex")
 	s.stop()
 	s.start()
-	s.chat(2, 5, "小禾额度", "我看看")
+	s.send(2, 5, "小禾额度")
 	s.receive(0, "群 2 那轮没跑成：AGY 主号额度用完了")
 	s.ask("换号", "来自备用号")
 	s.stop()
@@ -1389,7 +1432,8 @@ func TestHeardInterest(t *testing.T) {
 func TestHeartbeat(t *testing.T) {
 	s := newStage(t)
 	s.start()
-	s.chat(2, 7, "小禾先等等", "还在等")
+	s.send(2, 7, "小禾先等等")
+	take(s, s.paused)
 	// 桥还连着，但从这一包以后不再发心跳。不能一直等模型。
 	s.event(fields{"post_type": "meta_event", "meta_event_type": "heartbeat", "interval": 100, "status": fields{"online": true, "good": true}})
 	done := make(chan error, 1)
@@ -1822,11 +1866,11 @@ print("计数", n+1, "缓存", topic)
 
 	equal(t, strings.Count(s.chat(2, 1, "小禾查询预算", "停止查询"), "缓存 主题甲"), 4)
 	// 工具清单已经发给模型。后台真正启动前单独撤权。
-	s.ask("缓存慢活", "在做了")
-
-	s.grant(`{}`)
+	s.send(0, 1, "缓存慢活")
 	slow := take(s, s.paused)
+	s.grant(`{}`)
 	slow.finish(slow.call("topics", fields{"query": "不该写入"}))
+	s.receive(0, "在做了")
 	s.receive(0, "缺少 network 授权")
 	s.ask("在吗", "在吗")
 	s.ask(read, "没有工具")
@@ -1906,7 +1950,8 @@ for i in range(n):
     (Path(os.environ["SOYO_OUT"])/str(i)).write_text("one" if i == 0 else "two")
 `, nil)
 	s.ask(`试用 pages {"n":-1}`, "最后一行")
-	equal(t, strings.Count(s.ask(`试用 pages {"n":0}`, "字"), "字"), 4000)
+	s.send(0, 1, `试用 pages {"n":0}`)
+	equal(t, strings.Join(s.forward(0, "字"), ""), strings.Repeat("字", 4000))
 	s.ask(`试用 pages {"n":17}`, "16")
 	s.ask(`试用 pages {"n":2}`, "base64://b25l")
 	s.receive(0, "base64://dHdv")
@@ -1923,7 +1968,20 @@ func (s *stage) recall(group, id int) {
 }
 
 func TestQQText(t *testing.T) {
+	first, second := strings.Repeat("上", 180), strings.Repeat("下", 180)
 	s := playStage(t, func(p *turn) string {
+		switch {
+		case p.ends("分两段"):
+			return "**" + first + "**[[split]]" + second
+		case p.ends("查完继续"):
+			p.say(first)
+			p.act()
+			return second
+		case p.ends("刚好三百"):
+			return first + "[[split]]" + strings.Repeat("中", 120)
+		case p.ends("自然分段"):
+			return strings.Repeat("段", 150) + "\n\n" + strings.Repeat("落", 150)
+		}
 		return "## **短评**\n- 看[视频](https://example.org/a_b) **挺有趣**，2 * 3 = 6，-1[[split]]## **补充**"
 	})
 	s.start()
@@ -1931,6 +1989,57 @@ func TestQQText(t *testing.T) {
 	contains(t, got, "短评", "视频 https://example.org/a_b", "2 * 3 = 6，-1")
 	excludes(t, got, "##", "**", "- ")
 	equal(t, s.receive(2, "补充"), "补充")
+	s.send(0, 1, "分两段")
+	equal(t, strings.Join(s.forward(0, "上"), "|"), first+"|"+second)
+	s.send(2, 7, "小禾查完继续")
+	equal(t, strings.Join(s.forward(2, "下"), "|"), first+"|"+second)
+	equal(t, s.ask("刚好三百", "上"), first)
+	equal(t, s.receive(0, "中"), strings.Repeat("中", 120))
+	contains(t, s.ask("自然分段", "段"), strings.Repeat("落", 150))
+	s.stop()
+}
+
+func TestToolForward(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		if p.ends("配图说明") {
+			p.say("看右下角的标注")
+			p.act()
+			contains(t, p.call("paint", fields{"color": "red"}), "[[noreply]]")
+			return "[[noreply]]"
+		}
+		if p.ends("查书单") {
+			p.say("我翻一下")
+			p.act()
+			p.call("books", fields{})
+			return "重复的书单"
+		}
+		return echo(p)
+	})
+	want := []string{"本周书单\n\n五本", "第一本", "第二本", "第三本", "第四本", "第五本"}
+	s.tool("books", `#!/bin/sh
+case "$(cat)" in
+  *slow*) sleep 2.4 ;;
+  *short*) echo '["选读", "第一本"]' >"$SOYO_OUT/forward.json"; exit ;;
+  *bad*) echo '["书单", "  "]' >"$SOYO_OUT/forward.json"; exit ;;
+esac
+printf '%s' '`+string(must(json.Marshal(want)))+`' >"$SOYO_OUT/forward.json"
+`, nil)
+	s.write("repo/examples/books.json", `[
+{"input":{},"files":["forward"],"want":["本周书单","第五本"]},
+{"input":{"short":true},"files":["forward"],"want":["选读"]}]`)
+	s.start()
+	s.ask(`试用 fault {"tool":"books"}`, "未复现")
+	s.send(2, 7, "小禾查书单")
+	equal(t, strings.Join(s.forward(2, "书单"), "|"), strings.Join(want, "|"))
+	s.chat(2, 1, "/model", "现在是")
+	s.ask(`试用 books {"slow":true}`, "收到")
+	equal(t, strings.Join(s.forward(0, "书单"), "|"), strings.Join(want, "|"))
+	s.ask(`试用 jobs {"id":1}`, "第五本")
+	s.ask("配图说明", "base64://cmVk")
+	s.send(0, 1, `试用 books {"bad":true}`)
+	s.receive(0, "看右下角的标注")
+	s.receive(0, "forward.json")
 	s.stop()
 }
 
@@ -2112,6 +2221,10 @@ func TestUnsent(t *testing.T) {
 	cancel()
 	if _, err := q.Send(ctx, 7, 1, "已取消", infra.Text("已取消")); !errors.Is(err, infra.ErrUnsent) || !errors.Is(err, context.Canceled) {
 		t.Fatal("未发送不能记为回执不明", err)
+	}
+	var terminal *infra.QQ
+	if _, err := terminal.Fold(ctx, 0, 1, "小禾", []string{"已取消"}); !errors.Is(err, infra.ErrUnsent) || !errors.Is(err, context.Canceled) {
+		t.Fatal("已取消的转发不能打印到终端", err)
 	}
 }
 

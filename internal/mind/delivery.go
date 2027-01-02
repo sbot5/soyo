@@ -33,29 +33,41 @@ func plain(text string) string {
 	return strings.TrimSpace(heading.ReplaceAllString(bold.ReplaceAllString(text, "$1"), ""))
 }
 
-func (c *Chat) say(ctx context.Context, reply string) error {
-	for _, match := range react.FindAllStringSubmatch(reply, -1) {
-		if c.Group == 0 || ctx.Err() != nil || c.forget() {
-			break // 私聊贴不了
+func (c *Chat) say(ctx context.Context, speech []string) error {
+	var parts, texts []string
+	size := 0
+	for _, reply := range speech {
+		for _, match := range react.FindAllStringSubmatch(reply, -1) {
+			if c.Group == 0 || ctx.Err() != nil || c.forget() {
+				break // 私聊贴不了
+			}
+			if err := c.QQ.React(ctx, c.target, match[1]); err != nil {
+				log.Printf("表情没贴上: %v", err)
+				continue
+			}
+			c.spoke = true
+			if err := c.record(memory.Line{Name: c.Names[0], Text: "[贴表情] " + match[1]}); err != nil {
+				return err
+			}
 		}
-		if err := c.QQ.React(ctx, c.target, match[1]); err != nil {
-			log.Printf("表情没贴上: %v", err)
+		// 工具后的静默只管这一段，前面的正文仍要发。
+		reply = react.ReplaceAllString(reply, "")
+		if strings.Contains(reply, "[[noreply]]") {
 			continue
 		}
-		c.spoke = true
-		if err := c.record(memory.Line{Name: c.Names[0], Text: "[贴表情] " + match[1]}); err != nil {
-			return err
+		reply = sticker.ReplaceAllString(reply, "[[split]]$0[[split]]")
+		for part := range strings.SplitSeq(reply, "[[split]]") {
+			if part = plain(part); part != "" {
+				parts = append(parts, part)
+				if !sticker.MatchString(part) {
+					texts = append(texts, part)
+					size += utf8.RuneCountInString(part)
+				}
+			}
 		}
 	}
-	reply = react.ReplaceAllString(reply, "")
-	if strings.Contains(reply, "[[noreply]]") {
-		return nil
-	}
-	reply = sticker.ReplaceAllString(reply, "[[split]]$0[[split]]")
-	for i, part := range strings.Split(reply, "[[split]]") {
-		if part = plain(part); part == "" {
-			continue
-		}
+	// 长回复在首段位置发一次，表情仍独立发送。
+	for i, part := range parts {
 		if match := sticker.FindStringSubmatch(part); match != nil {
 			name := match[1]
 			path, ok := c.stickers[name]
@@ -67,12 +79,17 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			if err != nil {
 				return err
 			}
-			if err = c.send(ctx, memory.Line{Text: "[表情] " + name}, infra.File("sticker", data)); err != nil {
+			if err = c.send(ctx, memory.Line{Text: "[表情] " + name}, nil, infra.File("sticker", data)); err != nil {
 				return err
 			}
 			continue
 		}
-		if i > 0 {
+		if size > long {
+			if texts == nil {
+				continue
+			}
+			part, texts = strings.Join(texts, "\n\n"), nil
+		} else if i > 0 {
 			// 像打字一样停一下
 			select {
 			case <-time.After(min(3*time.Second, time.Duration(utf8.RuneCountInString(part))*100*time.Millisecond)):
@@ -80,62 +97,50 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 				return ctx.Err()
 			}
 		}
-		if err := c.send(ctx, memory.Line{Text: part}); err != nil {
+		if err := c.send(ctx, memory.Line{Text: part}, nil); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// 群里一条比这还长，就折成一张聊天记录，免得刷屏。
 const long = 300
 
 var errWithdrawn = fmt.Errorf("消息已撤回，%w", infra.ErrUnsent)
 
-// send 发一条。不给 parts 就发 text 本身。
-func (c *Chat) send(ctx context.Context, line memory.Line, parts ...infra.Part) (err error) {
-	if c.forget() {
+// 工具指定的节点逐条原样转发。普通长回复沿用自然段。
+func (c *Chat) send(ctx context.Context, line memory.Line, nodes []string, parts ...infra.Part) (err error) {
+	line.Sources = slices.Sorted(maps.Keys(c.Used))
+	if c.forget() || c.Room.View().Recalled(line) {
 		return errWithdrawn
 	}
-	if line.Sources == nil {
-		line.Sources = slices.Sorted(maps.Keys(c.Used))
+	if nodes == nil && parts == nil && utf8.RuneCountInString(line.Text) > long {
+		nodes = reportNodes(strings.Split(line.Text, "\n\n"))
 	}
-	if c.Room.View().Recalled(line) {
-		return errWithdrawn
+	if nodes != nil {
+		line.ID, err = c.QQ.Fold(ctx, c.Group, c.Owner, c.Names[0], nodes)
+		err = c.sent(line, err)
+	} else {
+		err = c.deliver(ctx, line, parts...)
 	}
-	if err = c.deliver(ctx, line, parts...); !errors.Is(err, infra.ErrUnsent) {
-		c.spoke = true
-	}
+	c.spoke = c.spoke || !errors.Is(err, infra.ErrUnsent)
 	return err
 }
 
 // 主动分享和上线回执独立于聊天回复，保留禁言取消和发送记录。
-func (c *Chat) deliver(ctx context.Context, line memory.Line, parts ...infra.Part) (err error) {
-	text := line.Text
-	if err := ctx.Err(); err != nil {
-		return errors.Join(infra.ErrUnsent, err)
+func (c *Chat) deliver(ctx context.Context, line memory.Line, parts ...infra.Part) error {
+	if parts == nil {
+		parts = c.address(line.Text)
 	}
-	if parts == nil && c.Group != 0 && utf8.RuneCountInString(text) > long {
-		line.ID, err = c.QQ.Fold(ctx, c.Group, c.Owner, c.Names[0], strings.Split(text, "\n\n"))
-	} else {
-		if parts == nil {
-			if c.Group != 0 && len(c.calls) == 0 {
-				parts = []infra.Part{infra.Text(text)}
-			} else {
-				parts = c.address(text)
-			}
-		}
-		if c.Primary != nil && c.target != 0 {
-			line.Reply = c.target
-		}
-		if c.Group != 0 && line.Reply != 0 {
-			parts = append([]infra.Part{infra.Reply(line.Reply)}, parts...)
-		}
-		var id int64
-		id, err = c.QQ.Send(ctx, c.Group, c.Owner, text, parts...)
-		if c.Group != 0 || line.ImageFor != 0 {
-			line.ID = id
-		}
+	if c.Primary != nil && c.target != 0 {
+		line.Reply = c.target
+	}
+	if c.Group != 0 && line.Reply != 0 {
+		parts = append([]infra.Part{infra.Reply(line.Reply)}, parts...)
+	}
+	id, err := c.QQ.Send(ctx, c.Group, c.Owner, line.Text, parts...)
+	if c.Group != 0 || line.ImageFor != 0 {
+		line.ID = id
 	}
 	return c.sent(line, err)
 }
@@ -155,7 +160,7 @@ func (c *Chat) sent(l memory.Line, err error) error {
 func (c *Chat) address(text string) (parts []infra.Part) {
 	from := 0
 	for i := range text {
-		if i < from || text[i] != '@' {
+		if i < from || text[i] != '@' || len(c.calls) == 0 {
 			continue
 		}
 		var who infra.Member
@@ -181,9 +186,7 @@ func (c *Chat) sendFiles(ctx context.Context, result capabilities.Result, recipi
 			line = memory.Line{Text: "[语音] " + title}
 		}
 		line.Reply = target
-		part := infra.File(file.Kind, file.Data)
-		err := c.send(ctx, line, part)
-		if err != nil {
+		if err := c.send(ctx, line, nil, infra.File(file.Kind, file.Data)); err != nil {
 			log.Print(err)
 			state := "不确定发没发出去"
 			if errors.Is(err, infra.ErrUnsent) {

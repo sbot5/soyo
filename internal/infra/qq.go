@@ -248,6 +248,9 @@ func File(kind string, data []byte) Part {
 }
 
 func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ...Part) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, errors.Join(ErrUnsent, err)
+	}
 	if q == nil {
 		_, err := fmt.Println(text)
 		return 0, err
@@ -264,8 +267,7 @@ func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ..
 // Fold 把几段话合成一张聊天记录。私聊只发给本人。
 func (q *QQ) Fold(ctx context.Context, group, owner int64, name string, texts []string) (int64, error) {
 	if q == nil {
-		_, err := fmt.Println(strings.Join(texts, "\n\n"))
-		return 0, err
+		return q.Send(ctx, group, owner, strings.Join(texts, "\n\n"))
 	}
 	self := q.self.Load()
 	if self <= 0 {

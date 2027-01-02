@@ -11,10 +11,20 @@ A tool lives in `tools/<name>/`. Adding a tool that uses existing capabilities r
 | Channel | Purpose |
 | --- | --- |
 | `SOYO_IMAGE` | One authorized image. With the reference grant, `reference` can select `original` or `result` in this chat |
-| `SOYO_OUT` | Ordered attachments for delivery to the chat |
+| `SOYO_OUT` | Ordered media attachments or one plain-text forward for the current chat |
 | `SOYO_SEE` | Images for the model only. After a slow call, the chat model interprets them in a separate session without tools. Only its answer goes to the chat. |
 | `SOYO_DATA` | Persistent storage for this tool, shared across calls when granted |
 | `SOYO_CHAT_TYPE`, `SOYO_GROUP_ID`, `SOYO_USER_ID`, `SOYO_MENTION_IDS` | Verified context when identity access is granted |
+
+### Sending a text card
+
+Write a JSON array of strings to `$SOYO_OUT/forward.json` as the only output file. Leave `SOYO_SEE` empty.
+
+```sh
+printf '%s\n' '["Overview", "First entry", "Second entry"]' > "$SOYO_OUT/forward.json"
+```
+
+Each string becomes one text node, in order, even when the whole card is short. Use 1 to 50 nonblank strings of at most 1,000 Unicode code points each. Embedded line breaks stay inside a node. The host supplies the sender and destination. It sends the card directly and ends the reply without a model summary. The card text also supplies the background job result and the text checked in examples. You can leave stdout empty.
 
 ## Authority
 

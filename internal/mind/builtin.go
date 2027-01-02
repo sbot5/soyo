@@ -72,7 +72,7 @@ func (c *Chat) keep(_ context.Context, o struct{ Name string }) (string, error) 
 	return "存好了", os.WriteFile(path, c.image.Data, 0600)
 }
 
-const developArgs = `"tool":{"type":"string"},"task":{"type":"string"},"examples":{"type":"array","items":{"type":"object","properties":{"input":{"type":"object"},"image":{"type":"boolean","description":"提供合成参考图"},"frames":{"type":"boolean","description":"核对可解码的视频帧"},"want":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"enum":["image","record"]}}},"required":["input","want"]}}`
+const developArgs = `"tool":{"type":"string"},"task":{"type":"string"},"examples":{"type":"array","items":{"type":"object","properties":{"input":{"type":"object"},"image":{"type":"boolean","description":"提供合成参考图"},"frames":{"type":"boolean","description":"核对可解码的视频帧"},"want":{"type":"array","items":{"type":"string"}},"files":{"type":"array","items":{"enum":["image","record","forward"]}}},"required":["input","want"]}}`
 
 func (r *Runtime) fault(group int64) capabilities.Tool {
 	return capabilities.Tool{Name: "fault", Audience: "everyone", Description: "核查已有工具故障。只传名称，不传群友的话。只实跑维护者登记的样例，复现后仅询问本人是否修复。", Input: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"}},"required":["tool"],"additionalProperties":false}`),

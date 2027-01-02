@@ -78,7 +78,9 @@ Each agent connection requests [ACP v2](https://agentclientprotocol.com/protocol
 
 The owner can use `/model` to inspect the current choice or `/codex` and other configured aliases to switch. Append `all` to switch all chats. For an optional second Gemini login, create a private `agy-backup/` under the data directory and run `HOME="$SOYO_HOME/agy-backup" agy login --no-browser` as the service user. When the primary runs out, the backup needs at least half its weekly quota and available short-term quota. Otherwise chats use `models.codex`.
 
-Approve or reject invitations and applications privately with `/approve CODE` or `/reject CODE`. Add a group to `groups` separately. A busy group can handle one extra mention. Group research allows four lookups in 90 seconds. After the fourth lookup the model has 25 seconds to finish before the host asks it to wrap up. Downloads of individual QQ images are limited to 8 MiB. Long replies are folded into one card.
+Approve or reject invitations and applications privately with `/approve CODE` or `/reject CODE`. Add a group to `groups` separately. A busy group can handle one extra mention. Group research allows four lookups in 90 seconds. After the fourth lookup the model has 25 seconds to finish before the host asks it to wrap up. Downloads of individual QQ images are limited to 8 MiB.
+
+In private and group chats, soyo waits for a complete reply before sending its text. More than 300 characters across all parts become one forwarded message. Replies of 300 characters or fewer keep their original splits. Stickers and progress notices for background work are separate.
 
 ## Memory and independent activity
 
