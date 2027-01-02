@@ -28,7 +28,7 @@ Each string becomes one text node, in order, even when the whole card is short. 
 
 ## Authority
 
-The owner grants resources per unique tool in the private `config.json`. Missing required grants hide the tool. Extra grants expose nothing. Each launch, including background calls, rechecks authority. A process can use at most one login.
+The owner grants resources per unique tool in the private `grants.json`. Tool roots and local resource values stay in `config.json`. Missing required grants hide the tool. Extra grants expose nothing. Each launch, including background calls, rechecks authority. A process can use at most one login.
 
 The host verifies the sender, action and value for protected commands. The tool validates its own identifiers and separates records by group and sender. Tool code cannot grant itself access.
 

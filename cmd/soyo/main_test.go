@@ -401,7 +401,11 @@ func (s *stage) edit(changes fields) {
 	s.check(os.Rename("new.json", "config.json"))
 }
 
-func (s *stage) grant(body string) { s.edit(fields{"grants": json.RawMessage(body)}) }
+func (s *stage) grant(body string) {
+	s.t.Helper()
+	s.write("new-grants.json", `{"grants":`+body+`}`)
+	s.check(os.Rename("new-grants.json", "grants.json"))
+}
 
 func newStage(t *testing.T) *stage { return playStage(t, echo) }
 
@@ -712,7 +716,7 @@ func TestReplyConfig(t *testing.T) {
 	s.ask("/config 1 followupSeconds default", "followupSeconds=60 ")
 	s.edit(fields{"grant": fields{}, "chime": 35})
 	s.ask("/config", "chime=45 ")
-	s.receive(0, "config.json 未生效")
+	s.receive(0, "配置未生效")
 	s.ask("/reload", "未知设置")
 	s.ask("/config chime 9", "未生效")
 	s.edit(fields{"grant": nil, "chimeMessages": 1})
@@ -736,6 +740,33 @@ func sandbox(t *testing.T) {
 	if testing.Short() {
 		t.Skip("试跑环境不能再启动工具沙箱")
 	}
+}
+
+func TestGrantFiles(t *testing.T) {
+	s := newStage(t)
+	s.tool("reader", "#!/bin/sh\necho ok\n", fields{"requires": []string{"network"}})
+	s.grant(`{"reader":["network"]}`)
+	s.start()
+	s.ask("看清单", "reader")
+	s.check(os.Rename("grants.json", "saved.json"))
+	excludes(t, s.ask("看清单", "paint"), "reader")
+	s.check(os.Symlink("saved.json", "grants.json"))
+	s.reloadNotice("资源权限已暂停")
+	s.check(os.Rename("grants.json", "link.json"))
+	s.write("grants.json", "")
+	s.reloadNotice("grants.json")
+	s.write("grants.json", `{"grants":{"reader":["network"]},"env":{}}`)
+	s.reloadNotice("grants.json")
+	s.grant(`{"reader":[],"reader":["network"]}`)
+	s.reloadNotice("grants.json")
+	s.check(os.Rename("saved.json", "grants.json"))
+	s.edit(fields{"grants": fields{"reader": []string{"network"}}})
+	s.reloadNotice("移到独立的 grants.json")
+	excludes(t, s.ask("看清单", "paint"), "reader")
+	s.edit(fields{"grants": nil})
+	s.reloadNotice("配置已恢复")
+	s.ask("看清单", "reader")
+	s.stop()
 }
 
 func TestReference(t *testing.T) {
@@ -1806,6 +1837,7 @@ func TestHotTools(t *testing.T) {
 		}
 		return echo(p)
 	})
+	s.grant(`{}`)
 	s.start()
 	s.ask("看清单", "paint")
 	common := fmt.Sprintf(`#!/usr/bin/env python3
@@ -1820,6 +1852,7 @@ def denied(action, *args):
         return
     raise AssertionError((action, args))
 denied((home/"config.json").read_text)
+denied((home/"grants.json").read_text)
 denied(socket.create_connection, ("127.0.0.1", %s), 2)
 `, s.home, s.url[strings.LastIndex(s.url, ":")+1:])
 
@@ -1882,13 +1915,14 @@ print("计数", n+1, "缓存", topic)
 	s.ask(read, "计数 8 缓存 主题甲")
 	s.chat(2, 1, "小禾最后一次查询", "已按预算收尾")
 	s.edit(fields{"quietSeconds": 0})
-	s.reloadNotice("config.json 未生效")
+	s.reloadNotice("配置未生效")
 	s.ask(read, "缓存 主题甲")
 	s.grant(`{"topics":["network","identity"]}`)
 	s.reloadNotice("资源权限已暂停")
 	s.ask(read, "没有工具")
 	s.ask(`试用 double {"n":6}`, "翻倍 12")
-	s.edit(fields{"quietSeconds": 1, "grants": fields{"topics": []string{"network", "storage"}}})
+	s.edit(fields{"quietSeconds": 1})
+	s.grant(`{"topics":["network","storage"]}`)
 	s.reloadNotice("配置已恢复")
 	s.check(os.Rename("tool-data/topics", "old-data"))
 	s.check(os.Symlink(s.home, "tool-data/topics"))
@@ -1898,7 +1932,8 @@ print("计数", n+1, "缓存", topic)
 		s.check(os.MkdirAll(name+"/raw", 0700))
 		s.write(name+"/raw/name", name+"天")
 	}
-	s.edit(fields{"tools": []string{s.home + "/repo/tools", s.home + "/more/"}, "env": fields{"SOYO_CS": "~/春"}, "grants": fields{"samples": []string{"read:SOYO_CS/raw"}}})
+	s.edit(fields{"tools": []string{s.home + "/repo/tools", s.home + "/more/"}, "env": fields{"SOYO_CS": "~/春"}})
+	s.grant(`{"samples":["read:SOYO_CS/raw"]}`)
 	s.ask("试用 samples {}", "春天")
 	s.edit(fields{"env": fields{"SOYO_CS": "~/秋"}})
 	s.ask("/config chime 32", "已保存")
@@ -2252,7 +2287,8 @@ with wave.open(sys.argv[-1],"wb") as f:
 	grants := must(os.ReadFile(s.root + "/docs/grants.example.json"))
 	var sample struct{ Grants map[string][]string }
 	s.check(json.Unmarshal(grants, &sample))
-	s.edit(fields{"env": fields{"SOYO_TTS": "~/tts"}, "grants": fields{"voice": sample.Grants["voice"]}})
+	s.edit(fields{"env": fields{"SOYO_TTS": "~/tts"}})
+	s.grant(string(must(json.Marshal(fields{"voice": sample.Grants["voice"]}))))
 	s.start()
 	contains(t, s.chat(2, 5, `小禾试用 voice {"text":"还有 12 分钟。"}`, `"type":"record"`), "base64://UklG")
 	s.receive(2, "用月之森口音念了")

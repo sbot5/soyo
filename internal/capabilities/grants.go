@@ -17,7 +17,7 @@ type Policy struct {
 	Builtins []string            `json:"-"`
 	Tools    []string            `json:"tools"`
 	Env      map[string]string   `json:"env"`
-	Grants   map[string][]string `json:"grants"`
+	Grants   map[string][]string `json:"-"`
 }
 
 var toolName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
@@ -156,10 +156,10 @@ func toolRoot(root string, list bool) (os.FileInfo, []os.DirEntry, error) {
 func (p Policy) Validate() error {
 	for name, permissions := range p.Grants {
 		if !p.ValidName(name) || permissions == nil {
-			return errors.New("grants 的工具名或权限列表无效")
+			return errors.New("grants.json 的工具名或权限列表无效")
 		}
 		if err := validateResources(permissions, nil); err != nil {
-			return fmt.Errorf("grants：%w", err)
+			return fmt.Errorf("grants.json：%w", err)
 		}
 	}
 	var roots []os.FileInfo

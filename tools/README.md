@@ -39,7 +39,7 @@ Read one JSON object from stdin. Write text to stdout. On error, exit nonzero wi
 
 ## Permissions
 
-The macOS sandbox gives each call its own temporary home. An offline tool needs no grant. To request a network connection and cache, add `"requires": ["network", "storage"]` to its manifest. The owner grants both under the tool name in [config.json](../README.md#tool-grants). Missing required grants hide the tool. Access is checked again before each launch.
+The macOS sandbox gives each call its own temporary home. An offline tool needs no grant. To request a network connection and cache, add `"requires": ["network", "storage"]` to its manifest. The owner grants both under the tool name in [grants.json](../README.md#tool-grants). Missing required grants hide the tool. Access is checked again before each launch.
 
 | Permission | Access |
 | --- | --- |

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -38,7 +39,7 @@ type Config struct {
 	capabilities.Policy `json:",embed"`
 
 	replies map[int64]pace
-	source  []byte
+	source  configFiles
 	changed chan struct{}
 	fault   error
 }
@@ -53,32 +54,60 @@ type replyFields struct {
 
 var errOwner = errors.New("此数据目录已绑定原主人，换主人请使用独立的 SOYO_HOME")
 
-func configFile(home string) ([]byte, error) {
-	return capabilities.ReadTrusted(filepath.Join(home, "config.json"))
+type configFiles struct {
+	main, grants []byte
+}
+
+type grantFile struct {
+	Grants map[string][]string `json:"grants"`
+}
+
+func readConfigFiles(home string) (configFiles, error) {
+	var f configFiles
+	var err error
+	f.main, err = capabilities.ReadTrusted(filepath.Join(home, "config.json"))
+	if err == nil {
+		f.grants, err = capabilities.ReadTrusted(filepath.Join(home, "grants.json"))
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil // 没有授权文件就没有任何授权。
+		}
+	}
+	return f, err
+}
+
+func (f configFiles) same(other configFiles) bool {
+	// 空文件是错误，缺文件是撤销全部授权。
+	return (f.grants == nil) == (other.grants == nil) && bytes.Equal(f.main, other.main) && bytes.Equal(f.grants, other.grants)
 }
 
 func ReadConfig(home string, talk bool) (*Config, error) {
-	data, err := configFile(home)
+	files, err := readConfigFiles(home)
 	if err != nil {
 		return nil, err
 	}
-	return parseConfig(data, talk)
+	return files.parse(talk)
 }
 
-func parseConfig(data []byte, talk bool) (*Config, error) {
-	cfg := &Config{source: data}
-	cfg.Grants = map[string][]string{}
+func (f configFiles) parse(talk bool) (*Config, error) {
+	cfg := &Config{source: f}
 	cfg.Builtins = builtinNames
 	// 余下的顶层键只能是回复设置，和群覆盖共用同一份白名单。
 	file := struct {
 		*Config
 		replyFields
 	}{Config: cfg, replyFields: replyFields{Overrides: map[string]settings{}}}
-	if err := json.Unmarshal(data, &file); err != nil || file.Config == nil {
-		return nil, errors.New("请核对 JSON 格式、重复字段和字段类型")
+	if err := json.Unmarshal(f.main, &file); err != nil || file.Config == nil {
+		return nil, errors.New("请核对 config.json 的 JSON 格式、重复字段和字段类型")
 	}
-	if cfg.Grants == nil {
-		return nil, errors.New("grants 须为按工具名授权的对象")
+	if _, legacy := file.Global["grants"]; legacy {
+		return nil, errors.New("请将 config.json 中的 grants 移到独立的 grants.json，不可同时保留")
+	}
+	if f.grants != nil {
+		var g grantFile
+		if err := json.Unmarshal(f.grants, &g, json.RejectUnknownMembers(true)); err != nil || g.Grants == nil {
+			return nil, errors.New("grants.json 须只含按工具名授权的 grants 对象，请核对格式和重复字段")
+		}
+		cfg.Grants = g.Grants
 	}
 	if err := cfg.Policy.Validate(); err != nil {
 		return nil, err
@@ -140,7 +169,7 @@ func (r *Runtime) policy() capabilities.Policy { return r.refresh().Policy }
 
 func (r *Runtime) refresh() *Config {
 	old := r.current.Load()
-	if data, err := configFile(r.home); err == nil && bytes.Equal(old.source, data) {
+	if data, err := readConfigFiles(r.home); err == nil && old.fault == nil && old.source.same(data) {
 		return old
 	}
 	r.mu.Lock()
@@ -151,21 +180,22 @@ func (r *Runtime) refresh() *Config {
 // 持锁后重读，避免用旧文件覆盖同时发生的 /config。
 func (r *Runtime) reload() *Config {
 	old := r.current.Load()
-	data, err := configFile(r.home)
+	data, err := readConfigFiles(r.home)
 	var next *Config
 	if err == nil {
-		next, err = parseConfig(data, r.talk)
+		next, err = data.parse(r.talk)
 		if err == nil && next.Owner != old.Owner {
 			err = errOwner
 		}
 	}
 	if err != nil {
-		if old.fault != nil && bytes.Equal(data, old.source) {
+		err = fmt.Errorf("配置未生效：%w", err)
+		if old.fault != nil && data.same(old.source) && old.fault.Error() == err.Error() {
 			return old
 		}
 		// 回复设置写错不影响原授权。授权无法证明未变时，立即暂停资源访问。
 		bad := *old
-		bad.source, bad.fault = data, fmt.Errorf("config.json 未生效：%w", err)
+		bad.source, bad.fault = data, err
 		notice := "。保留上次聊天设置。"
 		if next == nil || next.Owner != old.Owner || !reflect.DeepEqual(next.Policy, old.Policy) {
 			bad.Grants, bad.Env = nil, nil
@@ -174,7 +204,7 @@ func (r *Runtime) reload() *Config {
 		r.privateInbox().Push(message{Outgoing: bad.fault.Error() + notice})
 		next = &bad
 	} else if old.fault != nil {
-		r.privateInbox().Push(message{Outgoing: "config.json 配置已恢复。"})
+		r.privateInbox().Push(message{Outgoing: "配置已恢复。"})
 	}
 	r.publish(next)
 	return next

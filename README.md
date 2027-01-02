@@ -39,22 +39,30 @@ Run `"$SOYO_HOME/bin/run.sh" talk` for the terminal. To connect QQ, add the OneB
 | `models`, `model` | Alias map and default alias. Model IDs starting with `claude-` or `gpt-` use Claude or Codex. Other IDs use AGY. |
 | `heavy`, `worker` | Nightly model and tool or core development model. They default to the chat model and then `heavy`. Development needs a Codex worker and uses high effort. |
 | `planner`, `life` | Core planning uses `gemini-4-neon-xhigh`. Omit `life` to disable independent activity. |
-| `tools`, `grants`, `env` | Absolute tool roots, grants by tool name and named local resources. |
+| `tools`, `env` | Absolute tool roots and named local resources. Per-tool grants live in a separate `grants.json`. |
 | `groupOverrides` | Reply settings and requested tool time limits by group ID. Missing values inherit the global settings. |
 
 ### When changes take effect
 
-Replace `config.json` by atomic rename. The next turn reads the persona, tool roots, manifests, grants, local resources and reply settings. Each tool launch checks the files and grants again, including calls from a background task. Revoking access stops the next launch. An already running process keeps its original limits.
+Replace `config.json` or `grants.json` by atomic rename. The next turn reads the persona, tool roots, manifests, grants, local resources and reply settings. Each tool launch checks the files and grants again, including calls from a background task. Revoking access stops the next launch. An already running process keeps its original limits.
 
 Restart for changes to the QQ bridge, groups, ignored accounts, names, model configuration or independent life. The owner can still switch models in chat. A different owner needs a separate home.
 
-Invalid edits leave the last working chat settings in place and notify the owner on the next read. If the owner or resource policy cannot be verified as unchanged, resource grants are suspended. Offline tools remain available. Use `/reload` in private to recheck the file.
+Invalid edits leave the last working chat settings in place and notify the owner on the next read. If the owner or resource policy cannot be verified as unchanged, resource grants are suspended. Offline tools remain available. Use `/reload` in private to recheck both files. Startup requires valid files.
 
 ### Tool grants
 
-Review the [bundled example](docs/grants.example.json). Copy only the entries you intend to authorize into `grants`. For example, a reader might need `{"reader":["network","storage"]}`. Keep roots and tools owned by the service user and protected from other writers. See [permissions](tools/README.md#permissions) for local resources. Install matching tool folders with this build. Existing per-tool data stays in `tool-data/`.
+Store the grants in `$SOYO_HOME/grants.json` with mode `0600`. This example allows a reader to connect to the network and keep data.
+
+```json
+{"grants": {"reader": ["network", "storage"]}}
+```
+
+Review the [bundled example](docs/grants.example.json) and copy only the entries you intend to authorize. A missing file or `{"grants":{}}` grants nothing. The file must contain only the `grants` object. Keep credentials, paths, `env` and `tools` in `config.json`. Keep roots and tools owned by the service user and protected from other writers. See [permissions](tools/README.md#permissions) for local resources. Install matching tool folders with this build. Existing per-tool data stays in `tool-data/`.
 
 ### Migrating an existing installation
+
+Back up the private configuration before the switch. With the service idle, move the entire `grants` object from `config.json` into `grants.json` using the format above. Check that each entry is preserved. Remove the old key from `config.json` before starting the new build. The new loader rejects inline grants even when a separate file exists. Keep a previous build that reads both files. If you need to return to an older single-file build, merge the **current** grants into the main file while stopped so revoked permissions stay revoked.
 
 Update the tool folders and private configuration together before restarting. The previous grant labels and timeout key are rejected. Keep existing `env` paths and values. The following table maps the previous settings to the new ones.
 
@@ -120,7 +128,7 @@ A stable release merges into `main` and pushes unless held. Finish a pending swi
 
 `/back` restores the previous local executable first. It cancels any ongoing publication and gives Git cleanup a short deadline. A busy checkout, a changed remote or a missing receipt can leave the repository and the running program at different revisions. If cleanup is unconfirmed, inspect the local log, the saved job and the local and remote revisions before retrying. Interrupted installations check their original commit against the remote before continuing.
 
-The launcher shares `config.json`, tools and data across builds. Test the previous executable against copies of the intended settings and tools before switching. Older builds can reject `toolTimeoutSeconds` inside `groupOverrides` and may lack the current permission checks. Keep a compatible previous build and matching backups.
+The launcher shares `config.json`, `grants.json`, tools and data across builds. Test the previous executable against copies of the intended settings and tools before switching. Older builds can reject `toolTimeoutSeconds` inside `groupOverrides` and may lack the current permission checks. Keep a compatible previous build and matching backups.
 
 ## Credits
 

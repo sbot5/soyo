@@ -1,7 +1,6 @@
 package mind
 
 import (
-	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -65,10 +64,10 @@ func replyNumber(key, text string) (int, error) {
 	return n, nil
 }
 
-// 仅更新本人的这一个设置。保留原文件中其他字段，尤其是授权和连接凭据。
+// 仅更新本人的这一个设置。保留原文件中其他字段，包括连接凭据。
 func (cfg *Config) edit(id int64, key, value string) (*Config, error) {
 	file := replyFields{Overrides: map[string]settings{}}
-	if err := json.Unmarshal(cfg.source, &file); err != nil {
+	if err := json.Unmarshal(cfg.source.main, &file); err != nil {
 		return nil, err
 	}
 	group := strconv.FormatInt(id, 10)
@@ -99,7 +98,9 @@ func (cfg *Config) edit(id int64, key, value string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseConfig(append(data, '\n'), false)
+	files := cfg.source
+	files.main = append(data, '\n')
+	return files.parse(false)
 }
 
 func (c *Chat) configure(cmd []string) (string, error) {
@@ -153,12 +154,12 @@ func (c *Chat) configure(cmd []string) (string, error) {
 		return "", err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(next.source)
+	_, err = tmp.Write(next.source.main)
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return "", err
 	}
-	latest, err := configFile(c.Home)
-	if err != nil || !bytes.Equal(latest, cfg.source) {
+	latest, err := readConfigFiles(c.Home)
+	if err != nil || !latest.same(cfg.source) {
 		return "配置文件刚有改动，未覆盖，请重新确认设置", nil
 	}
 	if err = os.Rename(tmp.Name(), filepath.Join(c.Home, "config.json")); err != nil {
