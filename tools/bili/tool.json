@@ -29,5 +29,6 @@
     ],
     "additionalProperties": false
   },
+  "requires": ["network", "media"],
   "audience": "everyone"
 }

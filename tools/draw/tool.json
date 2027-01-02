@@ -39,5 +39,8 @@
     ],
     "additionalProperties": false
   },
+  "requires": ["network-job"],
+  "select": ["codex-login", "agy-login", "image", "reference", "ffmpeg"],
+  "timeout": 3600,
   "audience": "everyone"
 }

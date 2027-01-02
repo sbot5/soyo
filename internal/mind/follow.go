@@ -14,7 +14,7 @@ import (
 )
 
 // 只有公开分享和已复验的工具名能进来。原群自己判断有没有兑现约定，生活和开发会话拿不到名单。
-func (c *Chat) follow(ctx context.Context, m infra.Message) error {
+func (c *Chat) follow(ctx context.Context, m message) error {
 	var choices []memory.Card
 	var prompt strings.Builder
 	for _, x := range c.Room.View().Cards {
@@ -32,12 +32,7 @@ func (c *Chat) follow(ctx context.Context, m infra.Message) error {
 	if m.Outgoing != "" {
 		fmt.Fprintf(&prompt, "准备分享到本群的内容 %q", m.Outgoing)
 	} else {
-		installation.RLock()
-		tools, err := capabilities.Discover(c.Tools, false)
-		installation.RUnlock()
-		if err != nil {
-			return err
-		}
+		tools := c.discover(c.config())
 		i := slices.IndexFunc(tools, func(t capabilities.Tool) bool { return t.Name == m.News && t.Audience == "everyone" })
 		if i < 0 {
 			return nil
@@ -73,22 +68,12 @@ func (c *Chat) follow(ctx context.Context, m infra.Message) error {
 		return err
 	}
 	// 先落盘消掉这一次。离群、撤回、禁言和回执不明都不补发。
-	var send bool
-	err = c.Room.Edit(func(b *memory.Book) error {
-		for i, v := range b.Cards {
-			if v.User == x.User && v.Invite == x.Invite && v.Title == x.Title {
-				b.Cards[i].Invite = 0
-				b.Cards[i].Kind = "done"
-				send = !b.Quiet[v.User]
-			}
-		}
-		return nil
-	})
+	send, err := c.Room.ConsumeInvite(x)
 	if err != nil {
 		return err
 	}
 	member, here := members[x.User]
-	_, gone := c.in.Gone.Load(x.Invite)
+	gone := c.Room.View().Hidden[x.Invite]
 	if !send || !here || gone || c.in.Has(x.User) {
 		return nil
 	}
@@ -100,21 +85,9 @@ const followPrompt = `你在原群里决定这次要不要履行事先约好的�
 只输出 JSON {"pick":0}。匹配时填对应序号。工具回访另填 text，用一句话讲清能怎么用，不写名字或 @，别提内部流程。公开分享会直接发原文。`
 
 // 独立的群聊会话，不提供任何工具，也不把回访材料留在常用会话。
-func (c Chat) choose(ctx context.Context, text string) (int, string, error) {
-	acp, model, err := c.Agents.Route(ctx, c.Models[c.using()], infra.Guest, c.Models["codex"], nil)
-	if err != nil {
-		return 0, "", err
-	}
-	c.acp = acp
-	c.MCP.Publish(ctx, nil)
-	id, err := acp.Open(ctx, "", c.Dir, model, c.MCP.URL, []byte(followPrompt))
-	if err != nil {
-		return 0, "", err
-	}
-	c.state = Session{ID: id}
-	c.history = memory.History{Lines: []memory.Line{{Text: text}}}
-	var answer strings.Builder
-	_, _, err = c.prompt(ctx, []infra.Block{{Type: "text", Text: text}}, false, func(_ context.Context, s string) error { answer.WriteString(s); return nil })
+func (c *Chat) choose(ctx context.Context, text string) (int, string, error) {
+	tmp := *c
+	answer, err := tmp.consult(ctx, c.Models[c.using()], []byte(followPrompt), text, nil)
 	if err != nil {
 		return 0, "", err
 	}
@@ -122,6 +95,6 @@ func (c Chat) choose(ctx context.Context, text string) (int, string, error) {
 		Pick int
 		Text string
 	}
-	err = json.Unmarshal([]byte(answer.String()), &result)
+	err = json.Unmarshal([]byte(answer), &result)
 	return result.Pick, result.Text, err
 }

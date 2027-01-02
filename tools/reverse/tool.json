@@ -7,5 +7,6 @@
     "required": [],
     "additionalProperties": false
   },
+  "requires": ["network", "image", "uv"],
   "audience": "everyone"
 }

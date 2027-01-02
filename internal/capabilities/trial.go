@@ -1,4 +1,4 @@
-package mind
+package capabilities
 
 import (
 	"context"
@@ -33,16 +33,25 @@ for line in sys.stdin:
     if "id" not in req:
         continue
     result={}
+    def update(kind, **fields):
+        msg = {"sessionUpdate":kind, **fields}
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"trial","update":msg}}),flush=True)
+    if req["method"]=="initialize":
+        assert req["params"]["protocolVersion"]==2
+        result={"protocolVersion":2,"info":{"name":"trial","version":"1"},"capabilities":{"session":{}}}
     if req["method"]=="session/new":
-        result={"sessionId":"trial"}
+        result={"sessionId":"trial","configOptions":[{"category":"model","configId":"model"}]}
     if req["method"]=="session/prompt":
-        msg={"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"试跑正常"}}
-        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"trial","update":msg}}))
-        result={"stopReason":"end_turn"}
+        update("state_update",state="running",background=[])
+        update("user_message",messageId="usr",content=req["params"]["prompt"])
+        print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"messageId":"usr"}}),flush=True)
+        update("agent_message",messageId="reply",content=[{"type":"text","text":"试跑正常"}])
+        update("state_update",state="idle",stopReason="end_turn",background=[])
+        continue
     print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}),flush=True)
 `
 
-func (c *Chat) try(ctx context.Context, room, program string) error {
+func tryCore(ctx context.Context, room, program string) error {
 	dir, err := os.MkdirTemp("", "soyo-try-")
 	if err != nil {
 		return err

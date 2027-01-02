@@ -27,5 +27,10 @@
     "required": ["action"],
     "additionalProperties": false
   },
+  "requires": ["identity", "storage"],
+  "confirm": {
+    "bind": {"phrases": ["绑定海斗", "改绑海斗", "海斗绑定", "海斗改绑"], "argument": "game_id"},
+    "unbind": {"phrases": ["解绑海斗", "海斗解绑"]}
+  },
   "audience": "everyone"
 }

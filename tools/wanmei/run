@@ -111,7 +111,11 @@ def main(args):
 
 
 try:
-    main(json.load(sys.stdin))
+    args = json.load(sys.stdin)
+    if sys.argv[1:] == ["--resources"]:
+        print(json.dumps(["env:SOYO_WANMEI_TOKEN", "env:SOYO_WANMEI_STEAMID"] if args["source"] == "平台" else []))
+    else:
+        main(args)
 except (OSError, HTTPException):
     sys.exit("连接完美接口失败")
 except (ValueError, KeyError, AttributeError, TypeError):

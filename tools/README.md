@@ -1,116 +1,92 @@
-# How to add a tool
+# Tools
 
-A tool is a folder. Put it in any directory listed under `tools` in `config.json` and she can use it from the next message. There is no Go code to change and nothing to restart.
+Give a tool its own directory in a configured root. The host discovers it on the next message. The [protocol](../docs/tool-protocol.md) covers the process boundary. Use Chinese for installed descriptions and output. Keep fixtures and private data outside tool folders.
 
-```
-dice/
-  tool.json   its name, when to use it, its parameters and who may use it
-  run         an executable that can run inside the sandbox
-```
+## Minimal tool
 
-## tool.json
+Save this as `tools/double/tool.json`. The escaped description reads "double an integer" in Chinese.
 
 ```json
 {
-  "name": "dice",
-  "description": "Roll one die.",
-  "input": {
-    "type": "object",
-    "properties": {"sides": {"type": "integer", "description": "Number of sides"}},
-    "required": ["sides"]
-  },
-  "audience": "everyone"
+  "name": "double",
+  "description": "\u5c06\u6574\u6570\u7ffb\u500d",
+  "audience": "everyone",
+  "input": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
 }
 ```
 
-She decides whether to use a tool from `description` alone, so say clearly what it finds and when to use it. The tools here describe themselves in Chinese, because that is what she reads. `input` is the JSON Schema of the parameters.
+Save this as `tools/double/run` and make it executable with `chmod +x tools/double/run`. For `{"n":21}` it prints `42`.
 
-| `audience` | Who can use it |
-| --- | --- |
-| `everyone` | Anyone who calls her |
-| `owner` | Turns where the owner calls her, in direct messages and in groups |
-| `private` | Only the owner's direct messages. Use this for anything that changes things or touches private content |
+```python
+#!/usr/bin/env python3
+import json, sys
 
-## run
+n = json.load(sys.stdin).get("n")
+if type(n) is not int:
+    sys.exit("\u8bf7\u8f93\u5165\u6574\u6570")
+print(n * 2)
+```
 
-- Parameters arrive as JSON on standard input.
-- Write the result as text to standard output. Anything past 4,000 characters is cut off.
-- If it cannot be done, exit with a non-zero status and put the reason on the last line of standard error, where she will see it. All of standard error goes to the log.
-- A run is stopped after 90 seconds, including its child processes. Drawing uses [`drawTimeoutSeconds`](../README.md#reply-and-drawing-settings), five minutes by default. A group turn that calls `draw` gets that allowance once on top of its usual three minutes.
+Use a unique folder name matching `[a-z][a-z0-9_]{0,47}`. Built-in names are reserved. Choose `everyone`, `owner` for owner-triggered turns, or `private` for the owner's private chat only.
 
-| Environment variable | Purpose |
-| --- | --- |
-| `SOYO_IMAGE` | Temporary input path for the last image attached to the triggering message. Only an explicit draw edit can also use a quoted or recent reference. |
-| `SOYO_OUT` | A temporary folder. Images, `.wav` and `.mp3` files put here are sent straight to the chat |
-| `SOYO_SEE` | A temporary folder. Images put here are shown only to her. Each can be at most 10,000 bytes, but there can be several |
-| `SOYO_DATA` | Absolute path to the tool's persistent directory under `$SOYO_HOME/tool-data/<name>`. Example runs share a temporary directory for one batch. |
-| `SOYO_CHAT_TYPE` | `private` or `group`. Empty outside chat. |
-| `SOYO_GROUP_ID` | Decimal group ID. Empty outside a group. |
-| `SOYO_USER_ID` | Decimal QQ ID of the sender who triggered the turn. Empty for unsolicited replies, background reports and example runs. |
-| `SOYO_MENTION_IDS` | Comma-separated QQ IDs directly mentioned by that sender, in order without duplicates. Excludes the bot, `@all`, quotes and forwards. Empty if none. |
+## Run
+
+Read one JSON object from stdin. Write text to stdout. On error, exit nonzero with a safe explanation on the final stderr line. The host keeps the first 64 KiB of stdout and the last 64 KiB of stderr. Returned text is limited to 4,000 characters. Resolve bundled files relative to the executable. The working directory is temporary.
+
+- `SOYO_OUT` delivers files in name order. Use `.wav` or `.mp3` for voice and images otherwise. `SOYO_SEE` is for model-only images up to 10,000 bytes each.
+- Use regular files without links. Each directory accepts 16 files. Each file is limited to 8 MiB and delivery to 32 MiB per call. The host handles delivery and receipts.
+- Calls normally have 90 seconds. Set `timeout` in the manifest to request up to 3600 seconds. The [operator cap](../README.md#reply-and-tool-settings) and group lookup budget still apply. After two seconds the host tracks the same call as a numbered job. Its text and attachments can go straight to the chat. Keep output suitable for that audience.
 
 ## Permissions
 
-The core assigns access by directory under a trusted tool root. The folder name must match `name`. A manifest cannot grant permissions. Use real directories and regular files for `tool.json`, `run` and the files returned through `SOYO_OUT` and `SOYO_SEE`. Links and special files are rejected. The core reads up to 8 MiB per manifest or output file. Larger files fail the call or prevent discovery.
+The macOS sandbox gives each call its own temporary home. An offline tool needs no grant. To request a network connection and cache, add `"requires": ["network", "storage"]` to its manifest. The owner grants both under the tool name in [config.json](../README.md#tool-grants). Missing required grants hide the tool. Access is checked again before each launch.
 
-Each invocation runs in a macOS sandbox. A new tool can read its own directory and use system commands, libraries and the Command Line Tools Python. Its working directory, home and temporary storage are private to the call. It has no network access and inherits neither the service environment nor arbitrary `config.json` variables. Use paths relative to the script for bundled data. Only ordinary tools, `draw` and `reverse` get the current attachment.
-
-| Directory | Extra access |
+| Permission | Access |
 | --- | --- |
-| `cs` | Read-only samples in `$SOYO_CS/raw`. Local lineup images stay under `cs/assets`. |
-| `voice` | Read the virtual environment, model and `data/chat.wav` and `data/chat.txt` under `SOYO_TTS`. Use the local Python runtime, Metal and IOSurface shared events, offline. |
-| `github`, `meme`, `x` | Outbound web requests. |
-| `haidou` | Web requests to fixed public data sources only. Never accept a user-supplied URL. Read and write its own `SOYO_DATA` directory, with no execute grant or access to the parent. No chat context. |
-| `haidou_player` | Current chat identity and its own persistent directory. No network or attachments. |
-| `wanmei` | Web requests and the configured `SOYO_WANMEI_TOKEN` and `SOYO_WANMEI_STEAMID`. |
-| `bili`, `douyin` | Web requests, the parent directory listing, `frames.py`, Homebrew ffmpeg and its CA bundle. |
-| `reverse`, `web`, `xiaoheihe` | Web requests, Homebrew uv and its managed Python. Each tool has a separate writable dependency cache under `~/Library/Caches/soyo/uv/<name>`. Only `web` and `xiaoheihe` can launch the installed Playwright browser and register or look up its Chromium process ports. |
-| `draw` | Web requests. Edits can use ffmpeg and ffprobe for GIFs. GPT uses Node, the bundled Codex CLI, a temporary Codex home linked to the login, macOS user lookup and the system CA bundle. Nano Banana uses `agy`, its existing `~/.gemini/antigravity-cli` state, the SSH connection hint when present, system certificate verification and a local TCP listener. Only the AGY executable can open that listener. |
+| `network` | Outbound TCP and DNS. Localhost is blocked. Validate public destinations. Group searches share four calls in 90 seconds, even with a longer `timeout`. |
+| `network-job` | Same connectivity for an explicitly approved non-search task such as image generation. Requires its own grant. |
+| `storage` | `SOYO_DATA` persists across calls. All chats share the tool's directory. Separate records by group and sender. |
+| `identity` | `SOYO_CHAT_TYPE`, `SOYO_GROUP_ID`, `SOYO_USER_ID` and `SOYO_MENTION_IDS`. May only be combined with `storage`. |
+| `image` | `SOYO_IMAGE` points to the calling message's last direct image, if available. |
+| `reference` | With `image`, allows one eligible quoted or historical image. See below. |
+| `media` | Shared `frames.py` and ffmpeg. |
+| `ffmpeg` | ffmpeg and ffprobe without the shared helper. |
+| `uv` | Homebrew uv, managed Python and a per-tool cache. |
+| `browser` | Playwright Chromium. |
+| `read:SOYO_KEY/path` | Read just this path beneath the directory configured in `env.SOYO_KEY`. |
+| `local-model:SOYO_KEY` | Execute the local `.venv`, managed Python and Metal runtime. Combine only with `read` paths under the same key. |
+| `env:SOYO_KEY` | Pass this configured value only on installed calls. Reserved protocol variables cannot be set this way. |
+| `codex-login`, `agy-login` | The selected CLI and its login on installed calls. Mutually exclusive at launch. |
 
-The network grant allows outbound TCP and DNS resolution. It blocks outbound connections to localhost but does not isolate the entire LAN. Check public addresses in tools that fetch user-supplied URLs.
+### Per-call resources
 
-Storage and chat context require separate grants. Only `haidou_player` receives the four chat variables. The core derives them from QQ events and refuses calls to context-enabled tools when multiple senders trigger one turn. Never take identity from prompts, arguments or configuration. A tool with both network and chat access must never send QQ identities, group IDs or mentions to external services.
+Most tools need only `requires`. A tool with `select` also implements `run --resources`. The host runs it with the same input in a separate offline sandbox without grants. Print a JSON array of the options needed for this call. The normal `run` receives only the required and selected grants. An undeclared, ungranted or conflicting selection stops the call.
 
-The sandbox isolates tools. All chats using a tool share its directory. Keep group data separate by chat type and group ID. Scope personal data to the verified sender. Bind and unbind accounts only for `SOYO_USER_ID`. Refuse personal reads and writes when it is empty.
+Choose from `image`, `reference`, `ffmpeg`, `env:SOYO_KEY` and the two login grants. For example, [draw](draw/run) requests a single login and adds image access and media utilities for edits. [wanmei](wanmei/run) requests account values only for platform queries. Keep provider and action logic inside the tool.
 
-Set the named resource variables under `env` in `config.json`. Keep local paths and secrets out of the tool. Tools with network, storage or chat access and `voice` require a full review before trial calls. A new tool cannot claim one of those names or the read-only sample grant for `cs`. Changing any grant requires a core change.
+### Image references
 
-Tools have no test files. Run it once by hand and look at what comes out.
+A tool with `image` and `reference` gets one image. The requester's direct attachment wins, followed by a direct image quoted from that person or the bot in the same chat. An ineligible quote prevents history lookup. Forwarded images are for reading only.
 
-## ARAM Mayhem
+With no attachment or quote, pass `"reference":"original"` for the requester's last direct image or `"reference":"result"` for a result returned to them by a reference tool in this chat. The window is three hours. Only an explicit per-call request for `reference` can default to the newer one when the argument is omitted.
 
-`haidou` uses [AramHex](https://github.com/czgreat/aramhex-data) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Credit the source and use it only for noncommercial purposes. The tool reads the normal ruleset for mainland China, checks each file against the published SHA-256 and checks for a new snapshot hourly on demand. It receives neither player bindings nor QQ identity.
+### Direct commands
 
-- Use `{}` for the top ten champions by win rate. Set `hero` to a Chinese name, title or supported nickname for the rank, options by rarity and three-item builds.
-- For up to three choices, pass their names in `augments` alongside `hero`. The chat model reads the screenshot. The tool receives names only. It ranks choices by historical outcomes with that champion, excludes small samples and reports sample sizes. Compare playstyles and team needs. End-of-game holdings alone cannot show what caused a win.
+Use the verified sender and direct mentions. Ignore IDs supplied as claims in text. For tools with both `identity` and `storage`, declare `confirm` in the manifest. See [player bindings](haidou_player/tool.json) for exact phrases and prefixes with a single named value.
 
-### Player links and group bindings
+For a protected action pass only `action`, the signed integer message number `source` and the required value. The host matches the current speaker's direct request. Quotes, forwards, withdrawn messages and terminal input cannot authorize a change. Validate game IDs in the tool.
 
-`haidou_player` builds a direct [ARAMKit link](https://aramkit.cn/zh-CN/rating) for a mainland China game name and five-digit tag. It never fetches a record. Opening the link sends the game name and tag to ARAMKit. Keep the link intact and do not infer results from it. For screenshots, the chat model reads only the requested player's visible Mayhem results. It sends one win or loss per distinct game to `summary`, adding kills/deaths/assists only for complete rows. The win rate covers visible results only. Totals state how many rows had all three numbers. Neither links nor summaries write a binding.
+## Checking a tool
 
-- `{"action":"player","game_id":"Test Dummy#00001"}` works without a binding, including in private. It never changes a binding.
-- `bind` with `game_id` sets or replaces the sender's one ID in this group. This is a self-declared ID. It becomes visible to group members who mention the sender. `unbind` removes only that binding.
-- `self` uses the sender's binding. `mention` requires one directly mentioned member. Mention soyo as well to trigger the request. Do not supply a QQ number or a group ID.
+Use an original example and a nearby case. For the tool above, use `[{"input":{"n":21},"want":["42"]},{"input":{"n":-2},"want":["-4"]}]`. Trusted [examples](../examples/) live outside the editor's scope.
 
-For `bind` and `unbind`, pass the signed message number as `source`. The core checks the current sender's direct request, the requested operation, and the full game ID against the message text. Use the explicit phrasing in the tool description. Quotes, forwards and other speakers' unread lines cannot authorize changes. The tool gets no message body. Names can contain spaces and punctuation, subject to display safety checks.
+`want` lists required text fragments. `files` checks ordered `image` or `record` attachments. Registered cases may name original JPEGs under `assets/`. Use `image: true` for a synthetic JPEG and `frames: true` to check decodable JPEG frames. Examples use the regular sandbox with a temporary cache shared across the batch. They receive no chat identity, login or secret environment values. Review privileged changes before execution and review the tested diff before installation.
 
-Only a triggered group turn with one sender can use stored bindings. They live in `$SOYO_HOME/tool-data/haidou_player/bindings.db`, keyed by group and sender. The online statistics tool cannot read them.
+## Bundled tools
 
-## Lookups and images
-
-| Tool | Scope and setup |
-| --- | --- |
-| `x` | Read public posts, conversations, profiles and trends via FxTwitter. No account or keyword search. |
-| `xiaoheihe` | Read the public Xiaoheihe feed, search posts and PC games, or open a shared post or game page. Uses the headless Chromium installation below. No account. A verification prompt stops the lookup. |
-| `github` | Search public repositories or read an overview, README, tree or source lines on the default branch. Uses the anonymous GitHub API. |
-| `web` | Read a public page or use `render: true` for a static image of up to three pages. Rendering skips JavaScript and uses the same public-address checks for resources. Install the headless browser with `uv run --with playwright python -m playwright install --only-shell chromium`. |
-| `reverse` | For explicit reverse searches, send the image attached to that message to Baidu via PicImageSearch. Results are possible sources. |
-| `draw` | GPT by default via the local Codex CLI bundled with the ACP install. For an explicit Nano Banana request use `model: nanobanana`. This uses the signed-in [Antigravity image generator](https://antigravity.google/blog/nano-banana-3/). AGY chooses the image model. |
-| [`cs`](cs/README.md) | Send local CS2 lineup images and look up pro positions, plants and throws. Set `SOYO_CS` to the directory containing `raw`. |
-| [`wanmei`](wanmei/README.md) | Public Perfect World profiles and Valve matchmaking stats. Recent platform matches need a local login and a public match list. |
-
-For edits, `draw` uses the attached image first, then a direct image in a reply to the requester or soyo in this chat. A failed or ineligible reply never selects another image. Without either, `reference` can select the requester's latest upload (`original`) or the latest drawing returned to that person (`result`). The more recent one is the default. Every chat tracks these references for three hours, beyond the 30-message text window. The journal stores message IDs and who requested the image. The bridge retrieves the original file on demand. Forwarded images and other people's uploads are excluded.
-
-For Nano Banana, sign in to `agy` with a personal Google account. Each call uses a temporary home for its project and the bundled image-only profile (`draw/agent.md` or `draw/edit.md`). The AGY state directory stays shared. Drawing uses the existing subscription. AGY selects the image model.
-
-Install `uv` on the Mac for Python script dependencies. For `reverse`, install Python 3.12 with `uv python install 3.12` so that `lxml` can use a prebuilt wheel inside the sandbox. Keep credentials out of chat, prompts and Git. External searches and drawing send the query, image or prompt to their respective providers.
+- [CS2](cs/README.md) and [Perfect World](wanmei/README.md) describe the local inputs. Set resource paths and secrets under `env` in the private configuration.
+- `haidou` uses [AramHex](https://github.com/czgreat/aramhex-data) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Credit the source and use it only for noncommercial purposes. It checks snapshot hashes and refreshes on demand after an hour.
+- `haidou_player` stores a sender's binding per group. It builds [ARAMKit](https://aramkit.cn/zh-CN/rating) links and summarizes visible results. Opening a link discloses the game ID to ARAMKit. The tool does not fetch match history.
+- `bili` and `douyin` use ffmpeg for frames. `meme`, `github` and `x` read public sources. `web` rendering and `xiaoheihe` use Chromium. Install it with `uv run --with playwright python -m playwright install --only-shell chromium`.
+- `reverse` sends the requested attachment to Baidu. Install Python 3.12 with `uv python install 3.12` for PicImageSearch. External tools can send queries, prompts or images to their providers.
+- `voice` uses a local Qwen3-TTS installation. Keep samples outside Git. `draw` uses the Codex CLI by default or AGY for Nano Banana. Sign in to the selected provider. AGY uses separate [generation](draw/agent.md) and [editing](draw/edit.md) profiles.

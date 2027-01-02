@@ -28,13 +28,19 @@ type Card struct {
 }
 
 type Book struct {
-	Hidden map[int64]bool
-	Quiet  map[int64]bool
-	Cards  []Card `json:"-"`
+	PublicRevision int64 `json:",omitempty"` // 只在私聊来源从公共笔记中移除时更新。
+	Hidden         map[int64]bool
+	Withdrawn      map[int64]bool `json:",omitempty"`
+	Quiet          map[int64]bool
+	Cards          []Card `json:"-"`
 }
 
 func (b Book) Hides(l Line) bool {
 	return b.Hidden[l.ID] || b.Hidden[l.Reply] || slices.ContainsFunc(l.Sources, func(id int64) bool { return b.Hidden[id] })
+}
+
+func (b Book) Recalled(l Line) bool {
+	return (Book{Hidden: b.Withdrawn}).Hides(l)
 }
 
 // 只有同群的主会话、分流和夜间整理共享这一份。快照发布后不再修改。
@@ -86,10 +92,10 @@ func (r *Room) View() Book {
 	return r.book
 }
 
-func (r *Room) Edit(change func(*Book) error) error {
+func (r *Room) edit(change func(*Book) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	b := Book{maps.Clone(r.book.Hidden), maps.Clone(r.book.Quiet), slices.Clone(r.book.Cards)}
+	b := Book{PublicRevision: r.book.PublicRevision, Hidden: maps.Clone(r.book.Hidden), Withdrawn: maps.Clone(r.book.Withdrawn), Quiet: maps.Clone(r.book.Quiet), Cards: slices.Clone(r.book.Cards)}
 	if err := change(&b); err != nil {
 		return err
 	}
@@ -121,33 +127,58 @@ func (r *Room) Edit(change func(*Book) error) error {
 
 // 退群或禁言时结束约定。重新入群或解除禁言不会补发。
 func (r *Room) Stop(user int64) error {
-	targets := func(c Card) bool { return c.Invite != 0 && (user == 0 || user == c.User) }
-	if !slices.ContainsFunc(r.View().Cards, targets) {
+	if !slices.ContainsFunc(r.View().Cards, func(c Card) bool {
+		return c.Invite != 0 && (user == 0 || user == c.User)
+	}) {
 		return nil
 	}
-	return r.Edit(func(b *Book) error {
-		for i, c := range b.Cards {
-			if targets(c) {
-				b.Cards[i].Invite = 0
-			}
-		}
+	return r.edit(func(b *Book) error {
+		b.stop(user)
 		return nil
 	})
 }
 
+func (b *Book) stop(user int64) {
+	for i, c := range b.Cards {
+		if user == 0 || c.User == user {
+			b.Cards[i].Invite = 0
+		}
+	}
+}
+
+// 选择回访时用的是旧快照。只有原约定仍在，才允许发送一次。
+func (r *Room) ConsumeInvite(x Card) (bool, error) {
+	var send bool
+	err := r.edit(func(b *Book) error {
+		for i, v := range b.Cards {
+			if v.User == x.User && v.Title == x.Title && v.Invite == x.Invite {
+				b.Cards[i].Invite, b.Cards[i].Kind = 0, "done"
+				send = !b.Quiet[x.User]
+				break
+			}
+		}
+		return nil
+	})
+	return send, err
+}
+
 func (r *Room) Withdraw(id int64) error {
-	if r.View().Hidden[id] {
+	if r.View().Withdrawn[id] {
 		return nil
 	}
-	return r.Edit(func(b *Book) error {
+	return r.edit(func(b *Book) error {
+		if b.Withdrawn == nil {
+			b.Withdrawn = map[int64]bool{}
+		}
+		b.Withdrawn[id] = true
 		b.Hidden[id] = true
-		b.Prune()
+		b.prune()
 		return nil
 	})
 }
 
 // 一本记录可以修订多次。撤回旧依据只影响旧版本，不让它以后继续污染新回复。
-func (b *Book) Prune() {
+func (b *Book) prune() {
 	b.Cards = slices.DeleteFunc(b.Cards, func(x Card) bool { return b.Hidden[x.Sources[len(x.Sources)-1]] })
 	for i, c := range b.Cards {
 		if b.Hidden[c.Invite] {

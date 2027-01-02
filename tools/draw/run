@@ -186,6 +186,12 @@ if not isinstance(static, bool):
     sys.exit("静图参数 static 请填 true 或 false")
 if not 1 <= len(prompt) <= 3000 or model not in ("gpt", "nanobanana"):
     sys.exit("请给出画面要求，模型可用 gpt 或 nanobanana")
+if sys.argv[1:] == ["--resources"]:
+    resources = ["codex-login" if model == "gpt" else "agy-login"]
+    if edit:
+        resources.extend(["image", "reference", "ffmpeg"])
+    print(json.dumps(resources))
+    sys.exit()
 out = Path(os.environ["SOYO_OUT"])
 with tempfile.TemporaryDirectory() as room:
     room = Path(room)

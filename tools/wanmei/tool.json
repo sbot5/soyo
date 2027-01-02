@@ -10,5 +10,7 @@
     "required": ["player", "source"],
     "additionalProperties": false
   },
+  "requires": ["network"],
+  "select": ["env:SOYO_WANMEI_TOKEN", "env:SOYO_WANMEI_STEAMID"],
   "audience": "everyone"
 }

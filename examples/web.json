@@ -1,0 +1,4 @@
+[
+  {"input": {"url": "https://example.org/"}, "want": ["标题：", "Example Domain"]},
+  {"input": {"url": "https://example.org/", "render": true}, "want": ["网页静态渲染"], "files": ["image"]}
+]

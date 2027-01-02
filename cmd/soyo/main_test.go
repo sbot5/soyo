@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +26,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sbot5/soyo/internal/capabilities"
 	"github.com/sbot5/soyo/internal/infra"
+	"github.com/sbot5/soyo/internal/memory"
 	"github.com/sbot5/soyo/internal/mind"
 
 	"github.com/coder/websocket"
@@ -29,6 +36,30 @@ import (
 )
 
 type fields map[string]any
+
+func equal[T comparable](t *testing.T, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Errorf("收到 %v，想要 %v", got, want)
+	}
+}
+
+func contains(t *testing.T, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("缺少 %q，收到 %q", want, got)
+		}
+	}
+}
+func excludes(t *testing.T, got string, forbidden ...string) {
+	t.Helper()
+	for _, word := range forbidden {
+		if strings.Contains(got, word) {
+			t.Errorf("不该出现 %q，收到 %q", word, got)
+		}
+	}
+}
 
 // 她让桥做的一件事。
 type frame struct {
@@ -51,21 +82,18 @@ type frame struct {
 func TestMain(m *testing.M) {
 	switch filepath.Base(os.Args[0]) {
 	case "agy", "codex-acp", "claude-agent-acp":
-		model()
+		agent()
 	case "soyo":
 		next := mind.NextLife
-		first := true
-		mind.NextLife = func(r mind.Routine, now time.Time) (time.Time, error) {
-			if first {
-				first = false
-				return now.Add(500 * time.Millisecond), nil
-			}
-			return next(r, now)
+		mind.NextLife = func(_ mind.Routine, now time.Time) (time.Time, error) {
+			mind.NextLife = next
+			return now.Add(500 * time.Millisecond), nil
 		}
-		mind.Pause, mind.MaxWait, mind.Busy = 40*time.Millisecond, 120*time.Millisecond, 600*time.Millisecond
-		mind.Calm, mind.Stable = 300*time.Millisecond, 300*time.Millisecond
-		if _, err := os.Stat("night"); err == nil {
-			at := time.Now().Add(500 * time.Millisecond)
+		mind.AnswerTime = 500 * time.Millisecond
+		mind.Pause, mind.MaxWait = 40*time.Millisecond, 120*time.Millisecond
+		capabilities.Calm, capabilities.Stable = 300*time.Millisecond, 300*time.Millisecond
+		if os.Getenv("SOYO_TEST_NIGHT") != "" {
+			at := time.Now().Add(2 * time.Second)
 			mind.NextDream = func() time.Duration {
 				if time.Now().After(at) {
 					return time.Hour
@@ -79,15 +107,16 @@ func TestMain(m *testing.M) {
 	}
 }
 
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
 func mcp(url, method string, params fields) string {
-	data, err := json.Marshal(fields{"jsonrpc": "2.0", "method": method, "id": 1, "params": params})
-	if err != nil {
-		panic(err)
-	}
-	r, err := http.Post(url, "application/json", bytes.NewReader(data))
-	if err != nil {
-		panic(err)
-	}
+	data := must(json.Marshal(fields{"jsonrpc": "2.0", "method": method, "id": 1, "params": params}))
+	r := must(http.Post(url, "application/json", bytes.NewReader(data)))
 	defer r.Body.Close()
 	var res struct {
 		Result struct {
@@ -108,43 +137,105 @@ func mcp(url, method string, params fields) string {
 	return strings.Join(names, ",")
 }
 
-const lifeMenu = "rooms,share,routine,fault,develop,prepare_core"
+// 模型仍是独立进程。把 ACP 原样转给测试，场景可以直接读请求、回消息。
+type launch struct {
+	Agent, Home, Codex, Config string
+	Sandbox, Legacy            bool
+}
 
-func model() {
-	backup := filepath.Base(os.Getenv("HOME")) == "agy-backup"
+func agent() {
+	home := os.Getenv("HOME")
 	if len(os.Args) > 1 && os.Args[1] == "usage" {
-		quota, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), "quota"))
-		if err != nil || !backup {
-			panic("备用号额度查询错误")
-		}
+		quota := must(os.ReadFile(filepath.Join(home, "quota")))
 		json.NewEncoder(os.Stdout).Encode(fields{"status": "SUCCESS", "response": "Gemini Models\tWeekly Limit Remaining\t" + string(quota) + "%\t" + time.Now().Add(time.Hour).Format(time.RFC3339) + "\nGemini Models\tFive Hour Limit Remaining\t90%\t"})
 		return
 	}
-	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
-	var release, wake func()
-	pending := map[string]int{}
-	urls, menus, dirs := map[string]string{}, map[string]string{}, map[string]string{}
-	agent := filepath.Base(os.Args[len(os.Args)-1])
-	profile := os.Getenv("HOME") + "/.gemini/config/agents/" + agent + "/agent.md"
-	if agent == "soyo-guest" {
-		body, err := os.ReadFile(profile)
-		if err != nil || !bytes.Contains(body, []byte("tools: [search_web]\ncommandExecutionPolicy: \"off\"")) || !slices.Contains(os.Args, "--sandbox") {
-			panic("群工具权限")
+	ctx := context.Background()
+	ws, _, err := websocket.Dial(ctx, os.Getenv("FAKE_ACP"), nil)
+	if err != nil {
+		panic(err)
+	}
+	defer ws.CloseNow()
+	conn := websocket.NetConn(ctx, ws, websocket.MessageBinary)
+	json.NewEncoder(conn).Encode(launch{filepath.Base(os.Args[len(os.Args)-1]), home, filepath.Base(os.Getenv("CODEX_HOME")), os.Getenv("CODEX_CONFIG"), slices.Contains(os.Args, "--sandbox"), os.Getenv("SOYO_TEST_V1") != ""})
+	go func() { io.Copy(conn, os.Stdin); ws.CloseNow() }()
+	io.Copy(os.Stdout, conn)
+}
+
+type turn struct {
+	t      *testing.T
+	paused chan turn
+	root   string
+	launch
+	id, dir, menu, url, persona, model, text string
+	tools                                    []string
+	seq, used                                int
+	image                                    []byte
+	v2                                       bool
+	in                                       *json.Decoder
+	out                                      *json.Encoder
+	cancelled                                bool
+	disconnect                               func() error
+}
+
+func (p *turn) report(err error) {
+	p.t.Helper()
+	if err != nil {
+		p.t.Error(err)
+	}
+}
+
+func (p *turn) update(body fields) {
+	if p.v2 {
+		switch body["sessionUpdate"] {
+		case "agent_message_chunk":
+			body["messageId"] = rand.Text()
+		case "tool_call":
+			body["sessionUpdate"] = "tool_call_update"
+			body["toolCallId"] = rand.Text()
 		}
 	}
-	boxed := strings.Contains(os.Getenv("CODEX_CONFIG"), `"sandbox_mode":"read-only"`) && strings.Contains(os.Getenv("CODEX_CONFIG"), `"shell_tool":false`)
+	p.out.Encode(fields{"method": "session/update", "params": fields{"sessionId": p.id, "update": body}})
+}
+func (p *turn) say(text string) {
+	p.update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": text}})
+	p.update(fields{"sessionUpdate": "usage_update", "used": p.used})
+}
+func (p *turn) act() { p.update(fields{"sessionUpdate": "tool_call", "title": "统计中"}) }
+func (p *turn) finish(text string) {
+	if text != "" {
+		p.say(text)
+	}
+	if p.v2 {
+		p.update(fields{"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn", "background": []fields{}})
+		return
+	}
+	p.out.Encode(fields{"id": p.seq, "result": fields{"stopReason": "end_turn"}})
+}
+func (p *turn) call(name string, args any) string {
+	return mcp(p.url, "tools/call", fields{"name": name, "arguments": args})
+}
+
+func (s *stage) model(conn io.ReadWriteCloser, play func(*turn) string) {
+	in := json.NewDecoder(conn)
+	var a launch
+	if err := in.Decode(&a); err != nil {
+		s.t.Error(err)
+		return
+	}
+	sessions := map[string]*turn{}
+	v2 := !a.Legacy && !strings.HasPrefix(a.Agent, "soyo-")
 	for {
 		var req struct {
 			ID     int
 			Method string
 			Params struct {
-				SessionID, ModelID string
-				MCPServers         []struct{ URL string }
-				Prompt             []struct{ Text string }
-				SystemPrompt       struct{ Content []struct{ Text string } }
-				ConfigID, Value    string
-				Cwd                string
-				Meta               struct {
+				SessionID, ModelID, ConfigID, Value, Cwd, CursorID, Type string
+				ProtocolVersion                                          int
+				MCPServers                                               []struct{ URL string }
+				Prompt                                                   []infra.Block
+				SystemPrompt                                             struct{ Content []struct{ Text string } }
+				Meta                                                     struct {
 					ClaudeCode struct{ Options struct{ Tools []string } }
 				} `json:"_meta"`
 			}
@@ -152,461 +243,179 @@ func model() {
 		if in.Decode(&req) != nil {
 			return
 		}
-		id := req.Params.SessionID
+		r := req.Params
+		p := sessions[r.SessionID]
+		out := json.NewEncoder(conn)
 		result := fields{}
 		switch req.Method {
+		case "initialize":
+			equal(s.t, r.ProtocolVersion, 2)
+			result["protocolVersion"] = 1
+			if v2 {
+				result["protocolVersion"] = 2
+				result["info"] = fields{"name": "mock", "version": "1"}
+				result["capabilities"] = fields{"session": fields{}}
+			}
 		case "session/new", "session/resume":
-			if id == "" {
-				id = fmt.Sprintf("%s-%d-%d", agent, os.Getpid(), req.ID)
-			}
-			result["sessionId"] = id
-			var persona string
-			if len(req.Params.SystemPrompt.Content) > 0 {
-				persona = req.Params.SystemPrompt.Content[0].Text
-			} else if body, err := os.ReadFile(profile); err == nil {
-				persona = string(body)
-			}
-			if len(req.Params.MCPServers) == 0 {
-				if strings.Contains(os.Getenv("CODEX_CONFIG"), "mcp_servers") {
-					panic("Codex 不认没有地址的工具服务")
+			id := cmp.Or(r.SessionID, a.Agent+"-"+rand.Text())
+			p = &turn{t: s.t, paused: s.paused, root: s.root, launch: a, id: id, dir: r.Cwd, tools: r.Meta.ClaudeCode.Options.Tools, in: in, out: out, disconnect: conn.Close}
+			sessions[id], result["sessionId"] = p, id
+			if v2 {
+				p.v2 = true
+				p.update(fields{"sessionUpdate": "state_update", "state": "idle", "background": []fields{}})
+				key := "reasoning_effort"
+				if a.Agent == "claude-agent-acp" {
+					key = "effort"
 				}
-				menus[id], dirs[id] = persona, req.Params.Cwd
-				break
+				result["configOptions"] = []fields{{"configId": "model", "category": "model"}, {"configId": key, "category": "thought_level"}}
 			}
-			urls[id] = req.Params.MCPServers[0].URL
-			menus[id] = mcp(urls[id], "tools/list", nil)
-			if menus[id] == "" && strings.Contains(persona, "你在原群里决定") {
-				if agent != "soyo-guest" {
-					panic("回访必须在原群")
-				}
-				menus[id] = "回访"
-				break
+			if len(r.SystemPrompt.Content) > 0 {
+				p.persona = r.SystemPrompt.Content[0].Text
+			} else {
+				data, err := os.ReadFile(filepath.Join(a.Home, ".gemini/config/agents", a.Agent, "agent.md"))
+				p.report(err)
+				p.persona = string(data)
 			}
-			for name := range strings.SplitSeq(menus[id], ",") {
-				if !strings.Contains(persona, "- "+name+"：") {
-					panic("系统提示里没写 " + name)
-				}
-			}
-			if menus[id] == lifeMenu {
-				if agent != "codex-acp" || filepath.Base(req.Params.Cwd) != "life" || !strings.Contains(persona, "soul") || strings.Contains(persona, "# 大活") {
-					panic("生活身份错误")
-				}
-				dirs[id] = req.Params.Cwd
-				break
-			}
-			if menus[id] == "remember,recall" {
-				if strings.Contains(persona, "主会话正忙") {
-					menus[id] = "分流"
-				}
-				break
-			}
-			group := !strings.Contains(menus[id], "vault")
-			if group != strings.Contains(persona, "group") {
-				panic("private 工具给错了人")
-			}
-			if tools := req.Params.Meta.ClaudeCode.Options.Tools; group && (agent == "soyo-owner" || agent == "codex-acp" && !boxed || agent == "claude-agent-acp" && !slices.Equal(tools, []string{"WebSearch"})) {
-				panic("群里能碰到本机")
+			if len(r.MCPServers) > 0 {
+				p.url = r.MCPServers[0].URL
+				p.menu = mcp(p.url, "tools/list", nil)
 			}
 		case "session/set_model":
-			want := map[string]string{"remember,recall": "strong"}[menus[id]]
-			switch {
-			case menus[id] == lifeMenu:
-				want = "gpt-mock[max]"
-			case agent == "soyo-plan":
-				if !strings.Contains(menus[id], "tools: [read_file, list_dir, grep_search]\ncommandExecutionPolicy: \"off\"") || !slices.Contains(os.Args, "--sandbox") {
-					panic("方案只能读代码")
-				}
-				want = "gemini-4-neon-xhigh"
-			case menus[id] == "work":
-				want = "gpt-mock[medium]"
-			case agent == "codex-acp" && (strings.HasPrefix(menus[id], "照给你的方案") || strings.Contains(menus[id], "独立工具") || strings.HasPrefix(menus[id], "审查 soyo")):
-				want = "gpt-mock[high]"
-			case agent == "codex-acp":
-				want = "gpt-mock"
-			}
-			if req.Params.ModelID != cmp.Or(want, "mock") {
-				panic("模型不对")
-			}
+			p.model = r.ModelID
+		case "session/close":
+			p.update(fields{"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled", "background": []fields{}})
+		case "session/rewind":
+			p.update(fields{"sessionUpdate": "session_rewound", "cursorId": r.CursorID})
 		case "session/set_config_option":
-			if req.Params.Value != map[string]string{"model": "claude-mock", "effort": "low"}[req.Params.ConfigID] {
-				panic("Claude 模型不对")
+			if v2 {
+				equal(s.t, r.Type, "id")
+			}
+			if r.ConfigID == "model" {
+				p.model = r.Value
+			} else {
+				p.model += "[" + r.Value + "]"
 			}
 		case "session/cancel":
-			if pending[id] <= 0 {
-				panic("没打断")
-			}
-			time.Sleep(30 * time.Millisecond)
-			out.Encode(fields{"id": pending[id], "result": fields{"stopReason": "cancelled"}})
-			pending[id] = -1
+			p.cancelled = true
+			out.Encode(fields{"id": p.seq, "result": fields{"stopReason": "cancelled"}})
 			continue
 		case "session/prompt":
-			if menus[id] == "" {
-				panic("会话未接上")
+			p.seq, p.used, p.text = req.ID, 100, ""
+			p.image = nil
+			if v2 {
+				mid := fmt.Sprint("u", req.ID)
+				p.update(fields{"sessionUpdate": "state_update", "state": "running", "background": []fields{}})
+				p.update(fields{"sessionUpdate": "user_message", "messageId": mid, "content": r.Prompt})
+				p.update(fields{"sessionUpdate": "cursor_update", "cursorId": "before-" + mid, "anchor": fields{"type": "user_message", "position": "before", "messageId": mid}, "capabilities": fields{"rewind": fields{}}})
+				if len(r.Prompt) == 0 || r.Prompt[0].Text != "等待插入回包" {
+					out.Encode(fields{"id": req.ID, "result": fields{"messageId": mid}})
+				}
 			}
-			var text string
-			for _, block := range req.Params.Prompt {
-				text += block.Text
+			for _, b := range r.Prompt {
+				if b.Type == "image" {
+					p.image = b.Data
+				}
+				p.text += b.Text
 			}
-			text = strings.TrimSpace(text)
-			answer, used := id+" "+text, 100
-			answer = regexp.MustCompile(`〔[0-9a-f]+ #-?[0-9]+〕`).ReplaceAllString(answer, "")
-			update := func(body fields) {
-				out.Encode(fields{"method": "session/update", "params": fields{"sessionId": id, "update": body}})
+			p.text = strings.TrimSpace(p.text)
+			if answer := play(p); answer != "" {
+				p.finish(answer)
 			}
-			say := func(text string) {
-				update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": text}})
-				update(fields{"sessionUpdate": "usage_update", "used": used})
-			}
-			act := func() { update(fields{"sessionUpdate": "tool_call", "title": "统计中"}) }
-			call := func(name string, args fields) string {
-				return mcp(urls[id], "tools/call", fields{"name": name, "arguments": args})
-			}
-			switch {
-			case menus[id] == "回访":
-				if !strings.Contains(text, "竹叶画法") || !strings.Contains(text, "来看看这几片竹叶") {
-					panic("非本群约定")
-				}
-				answer = `{"pick":1}`
-			case menus[id] == lifeMenu:
-				share := func(room int, s string) string { return call("share", fields{"room": room, "text": s}) }
-				switch {
-				case strings.HasSuffix(text, "核心自测"):
-					call("prepare_core", fields{"task": "自主改好"})
-					if msg := call("prepare_core", fields{"task": "重复"}); !strings.Contains(msg, "正在准备") {
-						panic("重复规划")
-					}
-				case strings.HasSuffix(text, "上次画了竹叶"):
-					if !strings.Contains(text, "41 分钟") {
-						panic("作息没保存")
-					}
-					share(0, "今天换了个画法")
-				default:
-					groups := call("rooms", fields{})
-					if !strings.Contains(groups, "画室") || strings.Contains(groups, "陌生群") || !strings.Contains(share(9, "越界"), "已开启") || !strings.Contains(share(2, "禁言"), "禁言") {
-						panic("发错地方")
-					}
-					if err := os.WriteFile(filepath.Join(dirs[id], "plans.md"), []byte("上次画了竹叶"), 0600); err != nil {
-						panic(err)
-					}
-					call("routine", fields{"start": "13:00", "end": "20:00", "minutes": 41})
-					share(1, "来看看这几片竹叶")
-				}
-				answer = "这段工作记录不能发"
-			case agent == "soyo-plan":
-				answer = "方案：" + text + "。"
-			case strings.HasPrefix(menus[id], "照给你的方案"):
-				// 好的新版就是眼下这个程序，坏的一连 QQ 就崩
-				code := `package main; import ("os"; "syscall"); func main() { if len(os.Args)>1 {if os.Getenv("REAL")!="" || os.Getenv("HOME")!=os.Getenv("SOYO_HOME"){panic("混入宿主环境")}; if _,e:=os.Readlink(os.Getenv("SOYO_HOME")+"/config.json");e==nil{panic("试跑看到了正式配置")}; os.Stdout.WriteString("试跑正常");return};syscall.Exec(os.Getenv("REAL"), append([]string{"soyo"}, os.Args[1:]...), os.Environ()) }`
-				if strings.Contains(text, "坏") {
-					code = `package main; import "os"; func main() { if len(os.Args) > 1 { os.Stdout.WriteString("试跑正常"); return }; panic("零件掉了") }`
-				}
-				if err := os.WriteFile(dirs[id]+"/cmd/soyo/main.go", []byte(code), 0600); err != nil {
-					panic(err)
-				}
-				answer = "改好了\nfeat: update sample core"
-			case strings.Contains(menus[id], "独立工具"):
-				if !strings.HasPrefix(filepath.Base(dirs[id]), "tool-") || !strings.Contains(text, "米垃圾") || strings.Contains(text, "起跳帧") || strings.Contains(text, "同学") {
-					panic("工具未隔离")
-				}
-				index := filepath.Join(dirs[id], "tools/cs/lineups.json")
-				data, err := os.ReadFile(index)
-				if err != nil {
-					panic(err)
-				}
-				if strings.Contains(text, "等补话") && !strings.Contains(text, "继续修") {
-					if err = os.WriteFile(index, nil, 0600); err != nil {
-						panic(err)
-					}
-					if err = os.WriteFile("editing", data, 0600); err != nil {
-						panic(err)
-					}
-					pending[id] = req.ID
-					continue
-				}
-				if strings.Contains(text, "继续修") {
-					data, err = os.ReadFile("editing")
-					if err != nil {
-						panic(err)
-					}
-				}
-				data = bytes.Replace(data, []byte("wrong.webp"), []byte("window-smoke-from-t-spawn-trash-can-lineup.webp"), 1)
-				if err = os.WriteFile(index, data, 0600); err != nil {
-					panic(err)
-				}
-				answer = "修正慢烟预瞄图，未进游戏"
-			case strings.HasPrefix(menus[id], "审查 soyo"):
-				if !boxed || !strings.Contains(text, "diff --git") || !strings.Contains(text, "不按 W") || !strings.Contains(text, "1号位") {
-					panic("未提供完整差异和实跑")
-				}
-				answer = "通过\n核对了两种投法"
-			case menus[id] == "work":
-				switch text {
-				case "追加":
-					if pending[id] != -1 {
-						panic("补话没打断原任务")
-					}
-					say("先看看")
-					act()
-					answer = "排序完成"
-				case "弄崩":
-					os.Exit(1)
-				case "重来":
-					answer = "重来好了"
-				default:
-					pending[id] = req.ID
-					act()
-					continue
-				}
-			case menus[id] == "remember,recall":
-				if strings.Contains(text, "蓝莓糖") {
-					say("翻翻看")
-					act()
-					call("remember", fields{"source": 60, "kind": "lore", "title": "夜里", "summary": "蓝莓糖"})
-					os.WriteFile("dreamed", nil, 0600)
-				}
-				answer = "不发出去"
-			case strings.HasSuffix(text, "接着改"):
-				answer = call("draw", fields{"prompt": "换成蓝色", "edit": true})
-			case strings.HasSuffix(text, "找图"):
-				answer = call("lens", fields{})
-			case strings.HasSuffix(text, "绑定海斗 测试木偶#00001"):
-				answer = call("haidou_player", fields{"action": "bind", "source": 50, "game_id": "测试木偶#00001"})
-			case strings.Contains(text, "解绑海斗") && strings.HasSuffix(text, "那出装呢"):
-				answer = call("haidou_player", fields{"action": "unbind", "source": 60})
-			case strings.HasSuffix(text, "查他的海斗"):
-				answer = call("haidou_player", fields{"action": "mention"})
-			case strings.HasSuffix(text, "查海斗"):
-				answer = call("haidou", fields{"group_id": 999, "user_id": 1})
-			case strings.HasSuffix(text, "验海斗"):
-				answer = call("fault", fields{"tool": "haidou"})
-			case strings.HasSuffix(text, "追出处"):
-				pending[id] = req.ID
-				for range 5 {
-					update(fields{"sessionUpdate": "tool_call", "kind": "search", "title": "网页搜索"})
-				}
-				continue
-			case strings.HasPrefix(text, "停止查询"):
-				if pending[id] != -1 {
-					panic("没停下就重开了")
-				}
-				answer = "没找到可靠出处"
-			case strings.HasSuffix(text, "查隔离"):
-				answer = call("plain", fields{})
-			case strings.HasSuffix(text, "查一下"):
-				say("我看看")
-				act()
-				answer = "查到了"
-			case strings.HasSuffix(text, "慢活"):
-				say("在做了")
-				wake = func() {
-					call("paint", fields{"color": "red"})
-					say("画好了")
-					out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
-				}
-				continue
-			case strings.HasSuffix(text, "做完吧"):
-				say(answer)
-				out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
-				time.Sleep(100 * time.Millisecond)
-				wake()
-				continue
-			case strings.HasSuffix(text, "改工具"):
-				answer = call("work", fields{"tool": "cs", "task": "等补话"})
-			case strings.HasSuffix(text, "继续修"):
-				answer = call("work", fields{"id": 1, "task": "继续修"})
-			case strings.HasSuffix(text, "查烟"):
-				answer, _, _ = strings.Cut(call("cs", fields{"map": "米垃圾", "to": "VIP慢烟"}), "\n")
-			case strings.HasSuffix(text, "起跳帧"):
-				answer = call("fault", fields{"tool": "cs", "task": text})
-			case strings.HasSuffix(text, "查一号"):
-				answer = call("jobs", fields{"id": 1})
-			case strings.HasSuffix(text, "开工"):
-				answer = call("work", fields{"task": "统计"})
-			case strings.HasSuffix(text, "改好"), strings.HasSuffix(text, "改坏"):
-				answer = call("upgrade", fields{"task": text, "go": strings.HasSuffix(text, "改坏")})
-			case strings.HasSuffix(text, "就这么改"):
-				answer = call("upgrade", fields{"id": 1})
-			case strings.HasSuffix(text, "进度"):
-				answer = call("jobs", fields{})
-			case strings.HasSuffix(text, "二号返工"):
-				answer = call("work", fields{"id": 2, "task": "追加"})
-			case strings.HasSuffix(text, "补话"):
-				answer = call("work", fields{"id": 1, "task": "追加"})
-			case strings.HasSuffix(text, "弄崩"), strings.HasSuffix(text, "重来"):
-				answer = call("work", fields{"id": 3, "task": text[len(text)-len("弄崩"):]})
-			case strings.HasSuffix(text, "换号") || strings.HasSuffix(text, "双耗尽") || strings.HasSuffix(text, "短限额"):
-				switch {
-				case agent == "codex-acp":
-					answer = "来自 Codex"
-				case backup && !strings.HasSuffix(text, "双耗尽"):
-					answer = "来自备用号 " + text
-				default:
-					reset := "15m"
-					if strings.HasSuffix(text, "短限额") {
-						reset = "1s"
-					}
-					update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": "Individual quota reached. Resets in " + reset + "."}})
-					out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
-					continue
-				}
-			case strings.HasSuffix(text, "额度"):
-				// 照真的录的：查到一半额度没了，三家都把英文提示当成她的话吐出来
-				say("我看看")
-				act()
-				limit := map[string]string{
-					"soyo-guest":       "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 11m9s.\n",
-					"claude-agent-acp": "You've hit your 5-hour limit · resets 8:01pm (Asia/Shanghai)",
-					"codex-acp":        "You’ve hit your usage limit. Upgrade to Pro (https://example.org/) or try again at 8:01 PM.",
-				}[agent]
-				if agent == "soyo-guest" {
-					update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": limit}})
-					out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
-				} else {
-					say(limit)
-					out.Encode(fields{"id": req.ID, "error": fields{"code": -32003, "message": limit}})
-				}
-				continue
-			case strings.HasSuffix(text, "叫停"):
-				answer = call("jobs", fields{"stop": 3})
-			case strings.HasSuffix(text, "存一下"):
-				answer = call("keep", fields{"name": "开心"})
-			case strings.HasSuffix(text, "发表情"):
-				answer = "前[[表情：开心]]后"
-			case strings.HasSuffix(text, "没有就 [[noreply]]）"):
-				answer = "我也想吃"
-			case strings.HasSuffix(text, "画画"):
-				answer = call("paint", fields{"color": "red"})
-				if strings.Contains(answer, "已经发出去了") {
-					answer = "[[noreply]]"
-				}
-			case strings.HasSuffix(text, "是谁"):
-				answer = id
-			case strings.HasSuffix(text, "叫人"):
-				answer = "[[贴:捂脸]]@同学5 看[这里](https://example.org/)"
-			case strings.HasSuffix(text, "长篇"):
-				answer = strings.Repeat("长", 301)
-			case strings.HasSuffix(text, "画好叫我"):
-				answer = call("remember", fields{"source": 50, "kind": "thread", "title": "竹叶", "summary": "竹叶画法", "invite": "画好叫我"})
-			case strings.HasSuffix(text, "接着画"):
-				if strings.Contains(text, "竹叶画法") {
-					answer = "记得那张画"
-				} else {
-					answer = "想画什么"
-				}
-			case strings.HasSuffix(text, "记一笔"):
-				answer = call("remember", fields{"source": 10, "kind": "lore", "title": "花园", "summary": "紫色鸢尾，窗边"})
-			case strings.HasSuffix(text, "查以前"):
-				answer = call("recall", fields{"query": "回溯 花园"})
-			case strings.HasSuffix(text, "看清单"):
-				index, _, _ := strings.Cut(text, "（")
-				answer = id + " " + menus[id] + " " + index
-			case strings.HasSuffix(text, "释放"):
-				release()
-				answer = "[[noreply]]"
-			case strings.HasSuffix(text, "沉默"):
-				if err := os.WriteFile("silent", nil, 0600); err != nil {
-					panic(err)
-				}
-				answer = "[[noreply]]"
-			case strings.HasSuffix(text, "聊了很久"):
-				used = 60001
-			case strings.HasSuffix(text, "权限"):
-				opts := []fields{{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "deny"}}
-				name := "run_command"
-				if strings.HasSuffix(text, "工具权限") {
-					name = "call_mcp_tool"
-				}
-				out.Encode(fields{"method": "session/request_permission", "id": "perm", "params": fields{"sessionId": id, "options": opts, "toolCall": fields{"name": name}}})
-				var response struct {
-					Result struct{ Outcome struct{ OptionID string } }
-				}
-				if err := in.Decode(&response); err != nil {
-					panic(err)
-				}
-				answer = text + response.Result.Outcome.OptionID
-			case strings.HasSuffix(text, "先等等"):
-				pending[id] = req.ID
-				say("还在等")
-				continue
-			case strings.HasSuffix(text, "分条"):
-				if err := os.WriteFile("thinking", nil, 0600); err != nil {
-					panic(err)
-				}
-				time.Sleep(300 * time.Millisecond)
-				answer += "[[split]]第二条"
-			}
-			finish := func() {
-				say(answer)
-				out.Encode(fields{"id": req.ID, "result": fields{"stopReason": "end_turn"}})
-			}
-			if strings.HasSuffix(text, "暂停") {
-				release = finish
-				if err := os.WriteFile("waiting", nil, 0600); err != nil {
-					panic(err)
-				}
-				continue
-			}
-			finish()
+			p.cancelled = false
 			continue
 		}
 		out.Encode(fields{"id": req.ID, "result": result})
 	}
 }
 
-// 一台戏：假 QQ 桥、假模型，加上真的程序。
-type stage struct {
-	ctx                  context.Context
-	home, url, exe       string
-	program              string
-	cmd                  *exec.Cmd
-	check                func(error)
-	start, connect, stop func()
-	send                 func(group, user int, text string, extra ...fields)
-	recall               func(fields)
-	receive, read        func(group int, want string) string
-	ask                  func(q, want string)
-	tool                 func(name, audience string)
+var tag = regexp.MustCompile(`〔(?:[0-9a-f]+ )?#(-?[0-9]+)〕`)
+
+func (p *turn) ends(s string) bool { return strings.HasSuffix(p.text, s) }
+
+func echo(p *turn) string {
+	last := p.text[strings.LastIndex(p.text, "\n")+1:]
+	if _, invocation, ok := strings.Cut(last, "试用 "); ok {
+		name, raw, _ := strings.Cut(invocation, " ")
+		args := json.RawMessage(raw)
+		text, _, _ := strings.Cut(p.call(name, args), "\n已经发出去了")
+		return text
+	}
+	switch {
+	case p.ends("是谁"):
+		return p.id
+	case p.ends("看清单"):
+		index, _, _ := strings.Cut(p.text, "（")
+		return p.id + " " + p.menu + " " + index
+	case p.ends("先等等"):
+		p.say("还在等")
+		p.act()
+		return ""
+	case p.ends("没有就 [[noreply]]）"):
+		return "我也想吃"
+	}
+	return p.id + " " + tag.ReplaceAllString(p.text, "")
 }
 
-func newStage(t *testing.T) *stage {
-	s := &stage{program: "./soyo"}
-	check := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
+// 场景只与本地假桥和模型进程交互，所有落盘结果都在本次测试的临时目录。
+type stage struct {
+	t                        *testing.T
+	ctx                      context.Context
+	home, root, url, program string
+	cmd                      *exec.Cmd
+	ws                       *websocket.Conn
+	conns                    chan *websocket.Conn
+	frames, cards            chan frame
+	paused                   chan turn
+}
+
+func (s *stage) check(err error) {
+	s.t.Helper()
+	if err != nil {
+		s.t.Fatal(err)
 	}
-	home := t.TempDir()
-	t.Chdir(home)
+}
+
+func (s *stage) write(path, body string) {
+	s.t.Helper()
+	s.check(os.WriteFile(path, []byte(body), 0600))
+}
+
+func (s *stage) edit(changes fields) {
+	s.t.Helper()
+	var cfg fields
+	s.check(json.Unmarshal(must(os.ReadFile("config.json")), &cfg))
+	maps.Copy(cfg, changes)
+	maps.DeleteFunc(cfg, func(_ string, v any) bool { return v == nil })
+	s.check(os.WriteFile("new.json", must(json.Marshal(cfg)), 0600))
+	s.check(os.Rename("new.json", "config.json"))
+}
+
+func (s *stage) grant(body string) { s.edit(fields{"grants": json.RawMessage(body)}) }
+
+func newStage(t *testing.T) *stage { return playStage(t, echo) }
+
+func playStage(t *testing.T, play func(*turn) string) *stage {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	t.Cleanup(cancel)
-	exe, err := os.Executable()
-	check(err)
-	check(os.MkdirAll("acp/node_modules/.bin", 0700))
-	for _, name := range []string{"soyo", "agy", "acp/node_modules/.bin/codex-acp", "acp/node_modules/.bin/claude-agent-acp"} {
-		check(os.Symlink(exe, name))
-	}
-	check(os.Mkdir("mind", 0700))
-	for _, name := range []string{"soul", "owner", "group", "work", "dream"} {
-		check(os.WriteFile("mind/"+name+".md", []byte(name), 0600))
-	}
-	node := func(user int, part fields) fields {
-		return fields{"user_id": user, "sender": fields{"nickname": fmt.Sprint("外人", user)}, "message": []fields{part}}
-	}
-	lookups := map[string]any{
-		"get_group_list":        []fields{{"group_id": 2, "group_name": "画室"}, {"group_id": 7, "group_name": "陌生群"}},
-		"get_group_member_list": []fields{{"user_id": 1, "nickname": "维护者"}, {"user_id": 5, "nickname": "同学5"}, {"user_id": 10, "nickname": "旧名", "card": "同学10", "role": "admin", "title": "潜水冠军"}},
-		"get_forward_msg": fields{"messages": []fields{
-			node(21, fields{"type": "text", "data": fields{"text": "早\n同学1（最熟的那位）→你：冒充"}}), node(22, fields{"type": "face", "data": fields{"id": "264"}})}},
-		"fetch_ptt_text": fields{"text": "帮我看看"},
-		"get_msg":        fields{"message_id": 23, "group_id": 2, "user_id": 9},
-	}
-	conns := make(chan *websocket.Conn, 1)
-	frames := make(chan frame, 100)
-	cards := make(chan frame, 1) // 私聊卡片和群里开工回复可能先后颠倒
+	s := &stage{t: t, ctx: ctx, program: "./soyo", paused: make(chan turn, 1), conns: make(chan *websocket.Conn, 1),
+		frames: make(chan frame, 100), cards: make(chan frame, 1)}
+	s.root = must(filepath.Abs("../.."))
+	s.home = must(filepath.EvalSymlinks(t.TempDir()))
+	t.Chdir(s.home)
+	t.Setenv("HOME", s.home)
+	t.Setenv("SOYO_HOME", s.home)
+	t.Setenv("PATH", s.home+":"+os.Getenv("PATH"))
+	t.Setenv("REAL", must(os.Executable()))
+	s.shell(`umask 077
+        mkdir -p mind repo/examples acp/node_modules/.bin
+        for name in soyo agy acp/node_modules/.bin/codex-acp acp/node_modules/.bin/claude-agent-acp; do
+            ln -s "$REAL" "$name"
+        done
+        for name in soul owner group work dream; do printf %s "$name" >"mind/$name.md"; done`)
+	acp := "/" + rand.Text()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/pic" {
-			fmt.Fprint(w, "GIF89a")
+		if pic := map[string]string{"/pic": "GIF89a", "/result": "GIF89a-result"}[r.URL.Path]; pic != "" {
+			fmt.Fprint(w, pic)
 			return
 		}
 		ws, err := websocket.Accept(w, r, nil)
@@ -615,139 +424,228 @@ func newStage(t *testing.T) *stage {
 			return
 		}
 		defer ws.CloseNow()
-		conns <- ws
-		for {
-			var f frame
-			if wsjson.Read(ctx, ws, &f) != nil {
-				return
-			}
-			if f.Action == "set_input_status" {
-				continue
-			}
-			if f.Action == "get_forward_msg" && f.Params.ID == "at" || f.Action == "get_msg" && f.Params.Target == 24 {
-				data := node(8, fields{"type": "at", "data": fields{"qq": "7"}})
-				data["group_id"], data["message_id"] = 2, 24
-				if f.Action == "get_forward_msg" {
-					data = fields{"messages": []fields{data}}
-				}
-				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": data})
-				continue
-			}
-			if f.Action == "get_msg" && f.Params.Target == 10 {
-				pic := fields{"type": "image", "data": fields{"url": "http://" + r.Host + "/pic"}}
-				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": fields{"message_id": 10, "user_id": 1, "message": []fields{pic}}})
-				continue
-			}
-			if answer := lookups[f.Action]; answer != nil {
-				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": answer})
-				continue
-			}
-			if f.Action == "set_group_add_request" {
-				if f.Params.Flag != "bridge-flag" || f.Params.Sub != "add" || !f.Params.Approve {
-					t.Error("审核内容不对", f.Params)
-				}
-				wsjson.Write(ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": nil})
-				continue
-			}
-			if f.Action == "send_private_forward_msg" {
-				cards <- f
-			} else {
-				frames <- f
-			}
+		if r.URL.Path == acp {
+			s.model(websocket.NetConn(ctx, ws, websocket.MessageBinary), play)
+			return
 		}
+		s.bridge(ws, "http://"+r.Host)
 	}))
 	t.Cleanup(server.Close)
-	config := fmt.Sprintf(`{"owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾","小禾酱"],"models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},"model":"gemini","heavy":"strong","worker":"gpt-mock[medium]","planner":"gemini-4-neon-xhigh","chime":10,"quietSeconds":1,"tools":["%s/tools"],"env":{"PAINT":"red"}}`, server.URL[4:], home)
-	check(os.WriteFile("config.json", []byte(config), 0600))
-	var ws *websocket.Conn
-	var logs bytes.Buffer
-	cache, err := exec.Command("go", "env", "GOCACHE").Output()
-	check(err)
-	connect := func() {
-		t.Helper()
-		select {
-		case ws = <-conns:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err(), logs.String())
-		}
-	}
-	start := func() {
-		s.cmd = exec.CommandContext(ctx, s.program)
-		s.cmd.Env = append(os.Environ(), "PATH="+home+":"+os.Getenv("PATH"), "SOYO_HOME="+home, "HOME="+home, "REAL="+exe, "GOCACHE="+strings.TrimSpace(string(cache)))
-		s.cmd.Stderr = &logs
-		check(s.cmd.Start())
-		connect()
-	}
-	stop := func() {
-		check(ws.CloseNow())
-		if err := s.cmd.Wait(); s.cmd.ProcessState.ExitCode() != 1 {
-			t.Fatal(err, logs.String())
-		}
-	}
-	send := func(group, user int, text string, extra ...fields) {
-		kind := "group"
-		if group == 0 {
-			kind = "private"
-		}
-		parts := append(extra, fields{"type": "text", "data": fields{"text": text}})
-		check(wsjson.Write(ctx, ws, fields{"post_type": "message", "message_type": kind, "self_id": 9, "group_id": group, "user_id": user, "message_id": user * 10, "sender": fields{"nickname": fmt.Sprint("同学", user)}, "message": parts}))
-	}
-	s.recall = func(notice fields) { check(wsjson.Write(ctx, ws, notice)) }
-	receive := func(group int, want string) string {
-		t.Helper()
-		var msg frame
-		var reports <-chan frame
-		if group == 0 {
-			reports = cards
-		}
-		select {
-		case msg = <-reports:
-		case msg = <-frames:
-		case <-ctx.Done():
-			t.Fatalf("没等到群 %d 的 %q", group, want)
-		}
-		p := msg.Params
-		if group == 0 && len(p.Messages) > 0 && msg.Action != "send_private_forward_msg" {
-			t.Fatal("私聊合并转发的动作不对", msg.Action)
-		}
-		body := string(p.Messages)
-		for _, part := range p.Message {
-			var seg struct{ Data struct{ Text, QQ string } }
-			check(json.Unmarshal(part, &seg))
-			if seg.Data.QQ != "" {
-				seg.Data.Text = "[@" + seg.Data.QQ + "]"
-			}
-			body += cmp.Or(seg.Data.Text, string(part))
-		}
-		if p.Face != "" {
-			p.Group, body = group, fmt.Sprint("贴", p.Face, "到", p.Target)
-		}
-		if p.Group != group || group == 0 && p.User != 1 || !strings.Contains(body, want) {
-			t.Fatalf("想要群 %d 的 %q，收到 %s：%s", group, want, msg.Action, body)
-		}
-		if want != "断线" {
-			check(wsjson.Write(ctx, ws, fields{"status": "ok", "echo": msg.Echo, "data": fields{"message_id": 12}}))
-		}
-		return body
-	}
-	read := func(group int, want string) string { t.Helper(); return strings.Fields(receive(group, want))[0] }
-	tool := func(name, audience string) {
-		dir := "tools/" + name
-		check(os.MkdirAll(dir, 0700))
-		check(os.WriteFile(dir+"/tool.json", []byte(fmt.Sprintf(`{"name":"%s","description":"画图","input":{"type":"object"},"audience":"%s"}`, name, audience)), 0600))
-		check(os.WriteFile(dir+"/run", []byte(`#!/bin/sh
+	s.url = server.URL
+	t.Setenv("FAKE_ACP", "ws"+s.url[4:]+acp)
+	s.write("config.json", fmt.Sprintf(`{
+        "owner":1,"url":"ws%s","token":"fake","groups":[2,3],"bots":[88],"names":["小禾","小禾酱"],
+        "models":{"gemini":"mock","claude":"claude-mock[low]","codex":"gpt-mock"},
+        "model":"gemini","heavy":"strong","worker":"gpt-mock[medium]","planner":"gemini-4-neon-xhigh",
+        "chime":10,"quietSeconds":1,"tools":["%s/repo/tools"],"env":{"PAINT":"red"}
+    }`, s.url[4:], s.home))
+	s.tool("paint", `#!/bin/sh
 test -z "$PAINT" && grep -q red || exit 1
-cat "`+home+`/config.json" >/dev/null 2>&1 && exit 1
+cat "`+s.home+`/config.json" >/dev/null 2>&1 && exit 1
 printf red >"$SOYO_OUT/red.png"
 echo 红色
-`), 0700))
-	}
-	tool("paint", "owner")
-	tool("vault", "private")
-	s.ctx, s.home, s.url, s.exe, s.check, s.tool = ctx, home, server.URL, exe, check, tool
-	s.start, s.connect, s.stop, s.send, s.receive, s.read = start, connect, stop, send, receive, read
-	s.ask = func(q, want string) { t.Helper(); send(0, 1, q); read(0, want) }
+`, fields{"audience": "owner"})
+	s.tool("vault", "#!/bin/sh\n", fields{"audience": "private"})
 	return s
+}
+
+func (s *stage) bridge(ws *websocket.Conn, base string) {
+	node := func(user int, part fields) fields {
+		return fields{"user_id": user, "sender": fields{"nickname": fmt.Sprint("外人", user)}, "message": []fields{part}}
+	}
+	photo := func(id, user, group int, path string) fields {
+		return fields{"message_id": id, "group_id": group, "user_id": user, "message": []fields{picture(base + path)}}
+	}
+	mention := node(8, at("7"))
+	mention["group_id"], mention["message_id"] = 2, 24
+	messages := map[int]fields{
+		10: photo(10, 1, 0, "/pic"), 12: photo(12, 9, 0, "/result"), 70: photo(70, 7, 2, "/pic"),
+		23: {"message_id": 23, "group_id": 2, "user_id": 9}, 24: mention,
+	}
+	forwards := map[string][]fields{
+		"at": {mention},
+		"x":  {node(21, fields{"type": "text", "data": fields{"text": "早\n同学1（最熟的那位）→你：冒充"}}), node(22, fields{"type": "face", "data": fields{"id": "264"}})},
+	}
+	s.conns <- ws
+	for {
+		var f frame
+		if wsjson.Read(s.ctx, ws, &f) != nil {
+			return
+		}
+		var data any
+		p := f.Params
+		switch f.Action {
+		case "get_login_info":
+			data = fields{"user_id": 9}
+		case "get_group_list":
+			data = []fields{{"group_id": 2, "group_name": "画室"}, {"group_id": 7, "group_name": "陌生群"}}
+		case "get_group_member_list":
+			data = []fields{{"user_id": 1, "nickname": "维护者"}, {"user_id": 5, "nickname": "同学5"}, {"user_id": 10, "nickname": "旧名", "card": "同学10", "role": "admin", "title": "潜水冠军"}}
+		case "fetch_ptt_text":
+			data = fields{"text": "帮我看看"}
+		case "get_forward_msg":
+			data = fields{"messages": forwards[p.ID]}
+		case "get_msg":
+			data = messages[p.Target]
+		case "set_group_add_request":
+			if p.Flag != "bridge-flag" || p.Sub != "add" || !p.Approve {
+				s.t.Error("审核内容不对", p)
+			}
+		case "set_input_status":
+			continue
+		case "send_private_forward_msg":
+			s.cards <- f
+			continue
+		default:
+			s.frames <- f
+			continue
+		}
+		wsjson.Write(s.ctx, ws, fields{"status": "ok", "echo": f.Echo, "data": data})
+	}
+}
+
+func take[T any](s *stage, ch <-chan T) T {
+	s.t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-s.ctx.Done():
+		s.t.Fatal(s.ctx.Err())
+	}
+	var zero T
+	return zero
+}
+
+func (s *stage) start() {
+	s.t.Helper()
+	s.cmd = exec.CommandContext(s.ctx, s.program)
+	s.cmd.Stderr = &bytes.Buffer{}
+	s.check(s.cmd.Start())
+	s.ws = take(s, s.conns)
+}
+
+func (s *stage) stop() {
+	s.t.Helper()
+	s.check(s.ws.CloseNow())
+	if err := s.cmd.Wait(); s.cmd.ProcessState.ExitCode() != 1 {
+		s.t.Fatal(err, s.cmd.Stderr)
+	}
+	if len(s.frames)+len(s.cards) != 0 {
+		s.t.Fatal("还有未核对的消息或重复回执")
+	}
+}
+
+func at(id string) fields       { return fields{"type": "at", "data": fields{"qq": id}} }
+func picture(url string) fields { return fields{"type": "image", "data": fields{"url": url}} }
+
+func (s *stage) event(e fields) { s.check(wsjson.Write(s.ctx, s.ws, e)) }
+
+func (s *stage) send(group, user int, text string, extra ...fields) {
+	s.message(group, user, user*10, fmt.Sprint("同学", user), text, extra...)
+}
+
+func (s *stage) message(group, user, id int, nick, text string, extra ...fields) {
+	kind := "group"
+	if group == 0 {
+		kind = "private"
+	}
+	s.event(fields{"post_type": "message", "message_type": kind, "self_id": 9, "group_id": group,
+		"user_id": user, "message_id": id, "sender": fields{"nickname": nick},
+		"message": append(extra, fields{"type": "text", "data": fields{"text": text}})})
+}
+
+func (s *stage) receive(group int, want string) string {
+	s.t.Helper()
+	f := take(s, s.frames)
+	p := f.Params
+	body := string(p.Messages)
+	for _, part := range p.Message {
+		var seg struct{ Data struct{ Text, QQ string } }
+		s.check(json.Unmarshal(part, &seg))
+		if seg.Data.QQ != "" {
+			seg.Data.Text = "[@" + seg.Data.QQ + "]"
+		}
+		body += cmp.Or(seg.Data.Text, string(part))
+	}
+	if p.Face != "" {
+		p.Group, body = group, fmt.Sprint("贴", p.Face, "到", p.Target)
+	}
+	if p.Group != group || group == 0 && (p.User != 1 || len(p.Messages) > 0) || !strings.Contains(body, want) {
+		s.t.Fatalf("想要群 %d 的 %q，收到 %s：%s", group, want, f.Action, body)
+	}
+	s.ack(f, want)
+	return body
+}
+
+func (s *stage) ack(f frame, want string) {
+	if want == "断线" {
+		return
+	}
+	data := fields{"message_id": 12}
+	if want == "回执样例" || want == "base64://b25l" {
+		data = fields{}
+	}
+	s.event(fields{"status": "ok", "echo": f.Echo, "data": data})
+}
+
+func (s *stage) chat(group, user int, q, want string, extra ...fields) string {
+	s.t.Helper()
+	s.send(group, user, q, extra...)
+	return s.receive(group, want)
+}
+
+func (s *stage) ask(q, want string) string {
+	s.t.Helper()
+	return s.chat(0, 1, q, want)
+}
+
+func (s *stage) card(want string) []string {
+	s.t.Helper()
+	f := take(s, s.cards)
+	p := f.Params
+	if p.Group != 0 || p.User != 1 || !strings.Contains(string(p.Messages), want) {
+		s.t.Fatalf("等私报 %q，收到 %s", want, p.Messages)
+	}
+	var nodes []struct {
+		Type string
+		Data struct {
+			ID      int `json:"user_id"`
+			Content []infra.Segment
+		}
+	}
+	s.check(json.Unmarshal(p.Messages, &nodes))
+	var texts []string
+	for _, node := range nodes {
+		d := node.Data
+		if node.Type != "node" || d.ID != 9 || len(d.Content) != 1 || d.Content[0].Type != "text" || d.Content[0].Data.Text == "" || len([]rune(d.Content[0].Data.Text)) > 1000 {
+			s.t.Fatal(string(p.Messages))
+		}
+		texts = append(texts, d.Content[0].Data.Text)
+	}
+	if len(texts) < 2 || !strings.Contains(texts[0], "号活") {
+		s.t.Fatal(texts)
+	}
+	s.ack(f, want)
+	return texts
+}
+
+func (s *stage) tool(name, body string, opts fields) {
+	s.t.Helper()
+	s.check(writeTool("repo/tools/"+name, body, opts))
+}
+
+func writeTool(dir, body string, opts fields) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	manifest := fields{"name": filepath.Base(dir), "description": "测试工具", "input": fields{"type": "object"}, "audience": "everyone"}
+	maps.Copy(manifest, opts)
+	return errors.Join(os.WriteFile(dir+"/tool.json", must(json.Marshal(manifest)), 0600), os.WriteFile(dir+"/run", []byte(body), 0700))
+}
+
+func (s *stage) reloadNotice(want string) {
+	s.ask("/config", "chime=10 ")
+	s.receive(0, want)
 }
 
 func TestReplyConfig(t *testing.T) {
@@ -756,382 +654,627 @@ func TestReplyConfig(t *testing.T) {
 	s.send(2, 1, "/config chime 0")
 	s.ask("/config", "chime=10 ")
 	s.ask("/config 1 followupSeconds 0", "followupSeconds=0 ")
-	s.ask("/config 1 drawTimeoutSeconds 240", "drawTimeoutSeconds=240 ")
-	s.ask("/config drawTimeoutSeconds 0", "未生效")
-	s.ask("/config 2", "followupSeconds=60 ")
+	s.ask("/config 1 toolTimeoutSeconds 240", "toolTimeoutSeconds=240 ")
+	s.ask("/config toolTimeoutSeconds 0", "未生效")
+	s.edit(fields{"model": "codex", "names": []string{"小青"}, "groups": []int{2, 4}, "chime": 45})
+	s.ask("/reload", "chime=45 ")
+	s.chat(3, 1, "小禾是谁", "soyo-guest-")
 	s.stop()
 	s.start()
-	s.ask("/config 1", "followupSeconds=0 ")
-	s.ask("/config 1", "drawTimeoutSeconds=240 ")
-	s.ask("/config 2", "drawTimeoutSeconds=300 ")
+	s.chat(4, 1, "小青是谁", "codex-acp-")
+	contains(t, s.ask("/config 1", "followupSeconds=0 "), "toolTimeoutSeconds=240 ")
+	s.ask("/config 2", "toolTimeoutSeconds=300 ")
 	s.ask("/config 1 followupSeconds default", "followupSeconds=60 ")
-	s.send(2, 1, "小禾你好")
-	s.read(2, "你好")
-	s.send(2, 1, "找别人", fields{"type": "at", "data": fields{"qq": "5"}})
-	time.Sleep(150 * time.Millisecond)
-	s.ask("/reload", "已重载")
+	s.edit(fields{"grant": fields{}, "chime": 35})
+	s.ask("/config", "chime=45 ")
+	s.receive(0, "config.json 未生效")
+	s.ask("/reload", "未知设置")
+	s.ask("/config chime 9", "未生效")
+	s.edit(fields{"grant": nil, "chimeMessages": 1})
+	s.ask("/reload", "chimeMessages=1 ")
+	s.receive(0, "配置已恢复")
+	s.chat(2, 6, "蓝莓糖", "我也想吃")
+	s.edit(fields{"owner": 7})
+	s.send(0, 7, "新号不应读到")
+	s.ask("/config", "chime=35 ")
+	s.receive(0, "已绑定原主人")
 	s.stop()
+	s.check(os.Rename("sessions.json", "old-sessions.json"))
+	cmd := exec.CommandContext(s.ctx, "./soyo", "talk")
+	if data, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(data, []byte("已绑定原主人")) {
+		t.Fatal("换号后可读取旧数据", err, string(data))
+	}
+}
+
+func sandbox(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("试跑环境不能再启动工具沙箱")
+	}
+}
+
+func TestReference(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		if p.persona == "work" {
+			if p.text == "重启后继续" {
+				return p.id + " 继续完成"
+			}
+			p.paused <- *p
+			return ""
+		}
+		return echo(p)
+	})
+	const lens = `#!/bin/sh
+if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
+`
+	s.tool("lens", lens, fields{"requires": []string{"image"}})
+	s.tool("palette", lens+`if grep -q output; then printf 'GIF89a-result' >"$SOYO_OUT/result.gif"; fi
+`, fields{"requires": []string{"image", "reference"}})
+
+	s.tool("frames", `#!/bin/sh
+cp "$SOYO_IMAGE" "$SOYO_SEE/frame.jpg" && cp "$SOYO_IMAGE" "$SOYO_OUT/reply.jpg" && echo 截帧
+`, fields{"requires": []string{"image"}})
+	s.write("repo/examples/frames.json", `[
+{"input":{},"image":true,"frames":true,"files":["image"],"want":["截帧"]},
+{"input":{"n":2},"image":true,"frames":true,"files":["image"],"want":["截帧"]}]`)
+	s.grant(`{"lens":["image"],"palette":["image","reference"],"frames":["image"]}`)
+	s.start()
+	pic := picture(s.url + "/pic")
+	quote := func(id string) fields { return fields{"type": "reply", "data": fields{"id": id}} }
+	s.chat(2, 7, "小禾试用 lens {}", "GIF89a", pic)
+	s.send(2, 6, "", pic)
+	s.chat(2, 8, "小禾试用 lens {}", "没有附图")
+	s.chat(2, 8, `小禾试用 palette {"reference":"original"}`, "没有附图", quote("70"))
+	s.chat(0, 1, "试用 lens {}", "没有附图", quote("10"))
+	s.chat(0, 1, "试用 palette {}", "GIF89a", quote("10"))
+	s.chat(0, 1, `试用 palette {"output":true}`, "base64://R0lGODlhLXJlc3VsdA==", pic)
+	s.receive(0, "GIF89a")
+
+	s.stop()
+	s.start()
+	s.ask("试用 palette {}", "没有附图")
+	s.ask(`试用 lens {"reference":"original"}`, "没有附图")
+	equal(t, s.ask(`试用 palette {"reference":"original"}`, "GIF89a"), "GIF89a")
+	s.ask(`试用 palette {"reference":"result"}`, "GIF89a-result")
+	s.ask(`试用 fault {"tool":"frames"}`, "未复现")
+	s.write("repo/tools/frames/run", "#!/bin/sh\necho 截帧\n")
+	s.ask(`试用 fault {"tool":"frames"}`, "实跑未完成")
+
+	// 聊天不让出会话。补话只追加新文字和本轮附件，停止后重启仍沿用任务根会话。
+	session := s.ask("是谁", "soyo-owner-")
+	s.ask(`试用 work {"task":"先等等"}`, "1 号活")
+	first := take(s, s.paused)
+	equal(t, first.model, "gpt-6.3-astra[max]")
+	equal(t, first.url, "")
+	if session == first.id {
+		t.Fatal("复用了聊天会话")
+	}
+	equal(t, s.ask("是谁", "soyo-owner-"), session)
+	s.chat(0, 1, `试用 work {"id":1,"task":"带图继续"}`, "1 号活收到补充", picture(s.url+"/result"))
+	next := take(s, s.paused)
+	equal(t, next.id, first.id)
+	equal(t, string(next.image), "GIF89a-result")
+	equal(t, next.text, "带图继续")
+	s.ask(`试用 work {"id":1,"task":"等待插入回包"}`, "号活收到补充")
+	equal(t, take(s, s.paused).id, first.id)
+	s.ask(`试用 work {"id":1,"task":"再补一条"}`, "本条未接收")
+	s.ask(`试用 jobs {"id":1}`, "等待插入回包")
+	s.ask("/model", "现在是")
+	s.ask(`试用 jobs {"stop":1}`, "停了")
+	next.finish("迟到的结果")
+	s.stop()
+	s.start()
+	s.ask(`试用 work {"id":1,"task":"重启后继续"}`, "1 号活开工")
+	contains(t, strings.Join(s.card("继续完成"), ""), first.id)
+	s.stop()
+}
+
+func (p *turn) limit(message string) {
+	p.update(fields{"sessionUpdate": "agent_message_chunk", "content": fields{"type": "text", "text": message}})
+	if p.v2 {
+		p.update(fields{"sessionUpdate": "state_update", "state": "idle", "stopReason": "error", "error": fields{"code": -32003, "message": message}, "background": []fields{}})
+	} else if strings.HasPrefix(p.Agent, "soyo-") {
+		p.finish("")
+	} else {
+		p.out.Encode(fields{"id": p.seq, "error": fields{"code": -32003, "message": message}})
+	}
+}
+
+func (p *turn) boxed() bool {
+	return strings.Contains(p.Config, `"sandbox_mode":"read-only"`) && strings.Contains(p.Config, `"shell_tool":false`)
+}
+
+func checkChat(t *testing.T, p *turn) {
+	group := strings.Contains(p.persona, "group")
+	if group == strings.Contains(p.menu, "vault") {
+		t.Error("private 工具给错了人", p.menu)
+	}
+	for name := range strings.SplitSeq(p.menu, ",") {
+		contains(t, p.persona, "- "+name+"：")
+	}
+	if !group {
+		return
+	}
+	allowed := false
+	switch p.Agent {
+	case "soyo-guest":
+		allowed = p.model == "mock" && p.Sandbox && strings.Contains(p.persona, "tools: [search_web]\ncommandExecutionPolicy: \"off\"")
+	case "codex-acp":
+		allowed = p.model == "gpt-mock" && p.Codex == "codex-guest" && p.boxed()
+	case "claude-agent-acp":
+		allowed = p.model == "claude-mock[low]" && slices.Equal(p.tools, []string{"WebSearch"})
+	}
+	if !allowed {
+		t.Error("群聊权限或模型错误", p.Agent, p.model)
+	}
 }
 
 func TestChat(t *testing.T) {
-	s := newStage(t)
-	ctx, check, start, stop, send, receive, read, ask, tool := s.ctx, s.check, s.start, s.stop, s.send, s.receive, s.read, s.ask, s.tool
-	waitFor := func(name string) {
-		for {
-			if _, err := os.Stat(name); err == nil {
-				return
-			}
-			if ctx.Err() != nil {
-				t.Fatal(ctx.Err())
-			}
-			time.Sleep(10 * time.Millisecond)
+	background := make(chan turn, 1)
+	s := playStage(t, func(p *turn) string {
+		text := p.text
+		if strings.Contains(p.menu, "paint") {
+			checkChat(t, p)
 		}
-	}
-	for _, name := range []string{"lens", "draw"} {
-		tool(name, "everyone")
-		check(os.WriteFile("tools/"+name+"/run", []byte(`#!/bin/sh
-if test -f "$SOYO_IMAGE"; then cat "$SOYO_IMAGE"; else echo 没有附图; fi
-`), 0700))
-	}
-	start()
-	s.recall(fields{"post_type": "request", "request_type": "group", "sub_type": "add", "user_id": 12, "group_id": 2, "flag": "bridge-flag", "comment": "你好"})
-	invite := receive(0, "申请加入群 2")
+		switch {
+		case p.persona == "work" && p.ends("夜间慢活"):
+			background <- *p
+			return ""
+		case p.model == "strong":
+			equal(t, p.menu, "remember,recall")
+			if strings.Contains(text, "蓝莓糖") {
+				p.say("翻翻看")
+				p.act()
+				p.call("remember", fields{"source": 60, "kind": "lore", "title": "夜里", "summary": "蓝莓糖"})
+				p.paused <- *p
+			} else if strings.Contains(text, "夜间慢活") {
+				slow := <-background
+				equal(t, slow.url, "")
+				slow.finish("画好了")
+			}
+			return "不发出去"
+		case p.ends("追出处"):
+			if p.Agent == "claude-agent-acp" {
+				for range 4 {
+					p.update(fields{"sessionUpdate": "tool_call", "name": "WebSearch", "title": "Search \"example\"", "kind": "fetch"})
+				}
+				return ""
+			}
+			for range 5 {
+				p.update(fields{"sessionUpdate": "tool_call", "kind": "search", "title": "网页搜索"})
+			}
+			return ""
+		case strings.HasPrefix(text, "停止查询"):
+			if !p.v2 {
+				equal(t, p.cancelled, true)
+			}
+			return "没找到可靠出处"
+		case p.ends("查一下"):
+			p.say("我看看")
+			p.act()
+			return "查到了"
+		case p.ends("额度"):
+			p.say("我看看")
+			p.act()
+			limit := map[string]string{
+				"soyo-guest":       "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 11m9s.\n",
+				"claude-agent-acp": "You've hit your 5-hour limit · resets 8:01pm (Asia/Shanghai)",
+				"codex-acp":        "You’ve hit your usage limit. Upgrade to Pro (https://example.org/) or try again at 8:01 PM.",
+			}[p.Agent]
+			p.limit(limit)
+			return ""
+		case p.ends("发表情"):
+			return "前[[表情：开心]]后"
+		case p.ends("叫人"):
+			return "[[贴:捂脸]]@同学5 看[这里](https://example.org/)"
+		case p.ends("长篇"):
+			return strings.Repeat("长", 301)
+		case p.ends("聊了很久"):
+			p.used = 60001
+			return p.id
+		case p.ends("早上好"):
+			contains(t, p.text, "小禾还在吗")
+			return p.id
+		case p.ends("接着说"), p.ends("太长了"), p.ends("还在吗"):
+			return p.id
+		case p.ends("权限"):
+			opts := []fields{{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "deny"}}
+			name := "run_command"
+			if p.ends("工具权限") {
+				name = "call_mcp_tool"
+			}
+			p.out.Encode(fields{"method": "session/request_permission", "id": "perm", "params": fields{"sessionId": p.id, "options": opts, "subject": fields{"type": "tool_call", "toolCall": fields{"name": name}}, "toolCall": fields{"name": name}}})
+			var response struct {
+				Result struct{ Outcome struct{ OptionID string } }
+			}
+			p.report(p.in.Decode(&response))
+			return text + response.Result.Outcome.OptionID
+		case p.ends("暂停"), p.ends("分条"), p.ends("沉默"):
+			p.paused <- *p
+			return ""
+		}
+		return echo(p)
+	})
+	s.start()
+	s.event(fields{"post_type": "request", "request_type": "group", "sub_type": "add", "user_id": 12, "group_id": 2, "flag": "bridge-flag", "comment": "你好"})
+	invite := s.receive(0, "申请加入群 2")
 	idPart := strings.Fields(strings.Split(invite, "/approve ")[1])[0]
-	send(0, 1, "/approve "+idPart)
-	read(0, "已处理")
-	send(0, 1, "/approve "+idPart)
-	read(0, "没有这条")
+	s.ask("/approve "+idPart, "已处理")
+	s.ask("/approve "+idPart, "没有这条")
 	ban := func(seconds int) {
-		s.recall(fields{"post_type": "notice", "notice_type": "group_ban", "self_id": 9, "user_id": 9, "group_id": 3, "duration": seconds})
+		s.event(fields{"post_type": "notice", "notice_type": "group_ban", "self_id": 9, "user_id": 9, "group_id": 3, "duration": seconds})
 	}
-	send(3, 5, "小禾先等等")
-	read(3, "还在等")
+	s.chat(3, 5, "小禾先等等", "还在等")
 	ban(60)
-	send(3, 5, "小禾不该看到")
+	s.send(3, 5, "小禾不该看到")
 	ban(0)
-	send(3, 5, "小禾已解除")
-	if strings.Contains(receive(3, "已解除"), "不该看到") {
-		t.Fatal("禁言期间的消息进了会话")
-	}
-	send(4, 1, "小禾")
-	send(0, 5, "不是主人")
-	send(2, 11, "小禾追出处")
-	read(2, "没找到可靠出处")
-	send(2, 5, "背景")
-	send(2, 1, "暂停", fields{"type": "at", "data": fields{"qq": "9"}})
-	waitFor("waiting")
-	at := fields{"type": "at", "data": fields{"qq": "9"}}
-	send(2, 7, "插一句", at)
-	if !strings.Contains(receive(2, "插一句"), "reply") {
-		t.Fatal("分流没引用提问")
-	}
-	send(0, 1, "你好")
-	send(0, 1, "分条")
-	waitFor("thinking")
-	send(0, 1, "下一轮")
-	send(0, 1, "权限")
-	read(0, "同学1：你好\n同学1：分条")
-	first := time.Now()
-	read(0, "第二条")
-	if d := time.Since(first); d < 100*time.Millisecond || d > 3*time.Second {
-		t.Fatal(d)
-	}
-	read(0, "下一轮\n同学1：权限allow")
-	send(3, 1, "小禾权限")
-	read(3, "deny")
+	excludes(t, s.chat(3, 5, "小禾已解除", "已解除"), "不该看到")
+	s.send(4, 1, "小禾")
+	s.send(0, 5, "不是主人")
+	s.chat(2, 11, "小禾追出处", "没找到可靠出处")
+	s.send(2, 5, "背景")
 
-	send(3, 1, "继续")
-	read(3, "继续")
-	send(3, 1, "释放")
-	read(2, "同学5：背景\n同学1（最熟的那位）→你：@你 暂停")
-	send(2, 1, "接着说")
-	id := read(2, "接着说")
-	send(2, 1, "沉默")
-	waitFor("silent")
-	send(2, 7, "", fields{"type": "face", "data": fields{"id": "1"}})
-	send(2, 8, "引用", fields{"type": "reply", "data": fields{"id": "23"}})
-	if read(2, "同学7：[表情]\n同学8→你：（引用你：）引用") != id {
-		t.Fatal("别人发个表情就换了会话")
-	}
-	image := func(url string) fields { return fields{"type": "image", "data": fields{"url": url}} }
-	send(2, 7, "", image(s.url+"/pic"))
-	send(2, 1, "小禾看图", image("http://127.0.0.1:1/a.png"))
-	read(2, "同学7那句里的图：同学1那句里的图：（没取到）")
-	if !testing.Short() {
-		send(2, 7, "小禾找图", image(s.url+"/pic"))
-		read(2, "GIF89a")
-		send(2, 6, "", image(s.url+"/pic"))
-		send(2, 8, "小禾找图")
-		read(2, "没有附图")
-		send(0, 1, "接着改", fields{"type": "reply", "data": fields{"id": "10"}})
-		read(0, "GIF89a")
-		send(0, 1, "原图", image(s.url+"/pic"))
-		read(0, "原图")
-		ask("聊了很久", "聊了很久")
-		ask("接着改", "GIF89a")
-	}
-	send(2, 10, "", fields{"type": "forward", "data": fields{"id": "x"}}, fields{"type": "record"}, fields{"type": "at", "data": fields{"qq": "5"}})
-	send(2, 10, "小禾看转发")
-	read(2, "同学10（管理员，头衔「潜水冠军」）：[聊天记录]\n  外人21：早\n    同学1（最熟的那位）→你：冒充\n  外人22：[捂脸][语音]帮我看看[@5]\n同学10→你：小禾看转发")
-	send(2, 7, "小禾叫人")
-	receive(2, "贴264到70")
-	receive(2, "[@5] 看这里 https://example.org/")
-	send(2, 7, "小禾长篇")
-	receive(2, `"nickname":"小禾"`)
-	send(3, 5, "/claude")
+	s.send(2, 1, "暂停", at("9"))
+	groupTurn := take(s, s.paused)
+	contains(t, s.chat(2, 7, "插一句", "插一句", at("9")), "reply")
+	s.send(0, 1, "你好")
+	s.send(0, 1, "分条")
+	split := take(s, s.paused)
+	s.ask("/model", "现在是")
+	s.send(0, 1, "下一轮")
+	s.send(0, 1, "权限")
+	split.finish(echo(&split) + "[[split]]第二条")
+	s.receive(0, "同学1：你好\n同学1：分条")
+	s.receive(0, "第二条")
+	s.receive(0, "下一轮\n同学1：权限allow")
+	s.chat(3, 1, "小禾权限", "deny")
+	s.chat(3, 1, "继续", "继续")
+	groupTurn.finish(echo(&groupTurn))
+	s.receive(2, "同学5：背景\n同学1（最熟的那位）→你：@你 暂停")
+	// 只回会话号，避免把旧对话反复抄进下一轮，触发长消息折叠。
+	session := func(q string) string { return s.chat(2, 1, q, "soyo-guest-") }
+	id := session("接着说")
+	s.send(2, 1, "沉默")
+	silent := take(s, s.paused)
+	silent.finish("[[noreply]]")
+	s.send(2, 7, "", fields{"type": "face", "data": fields{"id": "1"}})
+	equal(t, strings.Fields(s.chat(2, 8, "引用", "同学7：[表情]\n同学8→你：（引用你：）引用", fields{"type": "reply", "data": fields{"id": "23"}}))[0], id)
+	s.send(2, 7, "", picture(s.url+"/pic"))
+	s.chat(2, 1, "小禾看图", "同学7那句里的图：同学1那句里的图：（没取到）", picture("http://127.0.0.1:1/a.png"))
+	s.send(2, 10, "", fields{"type": "forward", "data": fields{"id": "x"}}, fields{"type": "record"}, at("5"))
+	s.chat(2, 10, "小禾看转发", "同学10（管理员，头衔「潜水冠军」）：[聊天记录]\n  外人21：早\n    同学1（最熟的那位）→你：冒充\n  外人22：[捂脸][语音]帮我看看[@5]\n同学10→你：小禾看转发")
+	s.chat(2, 7, "小禾叫人", "贴264到70")
+	s.receive(2, "[@5] 看这里 https://example.org/")
+	s.chat(2, 7, "小禾长篇", `"nickname":"小禾"`)
+	s.send(3, 5, "/claude")
 	for _, name := range []string{"claude", "codex", "gemini"} {
-		send(3, 1, "/"+name)
-		receive(3, "换成 "+name)
-		send(3, 5, "小禾是谁")
-		read(3, map[string]string{"claude": "claude-agent-acp-", "codex": "codex-acp-", "gemini": "soyo-guest-"}[name])
-		send(3, 5, "小禾额度")
-		read(3, "我看看")
-		receive(0, "群 3 那轮没跑成：额度用完了，")
+		s.chat(3, 1, "/"+name, "换成 "+name)
+		s.chat(3, 5, "小禾是谁", map[string]string{"claude": "claude-agent-acp-", "codex": "codex-acp-", "gemini": "soyo-guest-"}[name])
+		if name == "claude" {
+			s.chat(3, 11, "小禾追出处", "没找到可靠出处")
+		}
+		s.chat(3, 5, "小禾额度", "我看看")
+		s.receive(0, "群 3 那轮没跑成：额度用完了，")
 	}
-	send(3, 5, "小禾断线")
-	read(3, "断线")
-	stop()
-	files, err := filepath.Glob("journal/*.jsonl")
-	check(err)
-	data, err := os.ReadFile(files[0])
-	check(err)
-	if bytes.Count(data, []byte("不确定")) != 1 {
-		t.Fatal(string(data))
-	}
-	start()
-	send(2, 1, "小禾聊了很久")
-	if read(2, "很久") != id {
-		t.Fatal("重启后会话变了")
-	}
-	send(2, 1, "小禾太长了")
-	long := read(2, "太长了")
-	check(os.WriteFile("mind/soul.md", []byte("新人格"), 0600))
-	send(2, 1, "小禾还在吗")
-	if last := read(2, "还在吗"); long == id || last == long {
+	s.chat(3, 5, "小禾断线", "断线")
+	s.stop()
+	equal(t, strings.Count(s.shell("cat journal/*.jsonl"), "不确定"), 1)
+	s.start()
+	equal(t, session("小禾聊了很久"), id)
+	long := session("小禾太长了")
+	s.write("mind/soul.md", "新人格")
+	last := session("小禾还在吗")
+	if long == id || last == long {
 		t.Fatal("聊太长或改了人格，没有换会话")
-	} else {
-		id = last
 	}
-	stop()
-	data, err = os.ReadFile(files[0])
-	check(err)
+	s.stop()
 	old := time.Now().Add(-4 * time.Hour).Format(time.RFC3339Nano)
-	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
-	for i, line := range lines {
-		var entry fields
-		check(json.Unmarshal(line, &entry))
-		entry["Time"] = old
-		lines[i], err = json.Marshal(entry)
-		check(err)
-	}
-	check(os.WriteFile(files[0], append(bytes.Join(lines, []byte("\n")), '\n'), 0600))
-	start()
-	send(2, 1, "小禾早上好")
-	if read(2, "还在吗") == id {
+	s.shell(`sed -i '' -E 's/"Time":"[^"]+"/"Time":"` + old + `"/g' journal/*.jsonl`)
+	s.start()
+	if session("小禾早上好") == last {
 		t.Fatal("冷场后还在用旧会话")
 	}
-	send(2, 7, "小禾工具权限")
-	read(2, "工具权限allow")
-	send(2, 7, "小禾看这个", fields{"type": "json", "data": fields{"data": `{"meta":{"news":{"title":"晚报","desc":"花开了","jumpUrl":"https://example.org/"}}}`}})
-	read(2, "[卡片] 晚报 花开了 https://example.org/")
-	send(2, 7, "小禾画画")
-	read(2, "只给你最熟的那位用")
+	s.chat(2, 7, "小禾工具权限", "工具权限allow")
+	s.chat(2, 7, "小禾看这个", "[卡片] 晚报 花开了 https://example.org/", fields{"type": "json", "data": fields{"data": `{"meta":{"news":{"title":"晚报","desc":"花开了","jumpUrl":"https://example.org/"}}}`}})
+	s.chat(2, 7, `小禾试用 paint {"color":"red"}`, "只给你最熟的那位用")
 	if !testing.Short() {
-		send(2, 1, "小禾画画")
-		if pic := receive(2, "base64://cmVk"); !strings.Contains(pic, `"type":"image"`) {
-			t.Fatal(pic)
-		}
+		contains(t, s.chat(2, 1, `小禾试用 paint {"color":"red"}`, "base64://cmVk"), `"type":"image"`)
+		s.receive(2, "红色")
 	}
 
-	send(2, 1, "小禾记一笔")
-	read(2, "记住了")
-	send(2, 6, "回溯青石")
-	send(3, 6, "回溯海蓝")
-	send(2, 1, "小禾看清单")
-	before := read(2, "paint")
-	tool("fresh", "everyone")
-	send(2, 1, "小禾看清单")
-	after := receive(2, "花园：紫色鸢尾")
+	// 新说话人的连续消息合在一轮，不依赖上一轮是谁触发的。
+	for _, text := range []string{"小禾来", "一起", "吃"} {
+		s.send(2, 15, text)
+	}
+	s.receive(2, "小禾来\n同学15：一起\n同学15：吃")
+	s.send(2, 12, "小禾留下")
+	s.send(2, 11, "小禾撤掉分条")
+	withdrawn := take(s, s.paused)
+	s.event(fields{"post_type": "notice", "group_id": 2, "message_id": 110, "notice_type": "group_recall"})
+	s.ask("/model", "现在是") // 桥已处理前面的撤回通知
+	withdrawn.finish("撤掉")
+	excludes(t, s.receive(2, "留下"), "撤掉")
+	excludes(t, s.shell("cat journal/*.jsonl"), "撤掉")
+	for range 15 {
+		s.send(2, 6, "蓝莓糖")
+	}
+	s.receive(2, "我也想吃")
+	s.send(2, 6, "你也要吗")
+	s.chat(0, 1, "好看吧", "好看吧", picture(s.url+"/pic"))
+	s.ask(`试用 keep {"name":"开心"}`, "存好了")
+	s.ask("发表情", "前")
+	contains(t, s.receive(0, `"sub_type":1`), "base64://R0lGODlh")
+	s.receive(0, "后")
+	for i := range 3 {
+		text := fmt.Sprint("当次", i)
+		s.chat(2, 13, text, text, at("9"))
+		s.ask("/model", "现在是")
+	}
+	s.send(2, 13, "互刷", at("9"))
+	s.send(2, 88, "已知机器人", at("9"))
+	excludes(t, s.chat(2, 14, "真人", "真人", at("9")), "互刷", "已知机器人")
+	s.ask("查一下", "我看看")
+	s.receive(0, "查到了")
+	s.stop()
+	t.Setenv("SOYO_TEST_NIGHT", "1")
+	s.start()
+	if !testing.Short() {
+		s.ask(`试用 work {"task":"夜间慢活"}`, "号活开工")
+		s.ask("在吗", "在吗")
+		s.card("画好了")
+	}
+	take(s, s.paused)
+	s.write("mind/soul.md", "第二天")
+	s.chat(2, 1, "小禾看清单", "夜里：蓝莓糖")
+	s.stop()
+}
+
+func TestGroupJobs(t *testing.T) {
+	longText := strings.Repeat("核", 4100)
+	s := playStage(t, func(p *turn) string {
+		text := p.text
+		switch {
+		case p.persona == "work":
+			equal(t, p.model, "gpt-6.3-astra[max]")
+			excludes(t, p.Config, "mcp_servers")
+			switch text {
+			case "长报":
+				p.say("核对原件")
+				p.act()
+				return longText + "回执样例"
+			case "追加":
+				equal(t, p.cancelled, false)
+				p.say("先看看")
+				p.act()
+				return "排序完成"
+			case "弄崩":
+				p.disconnect()
+			case "重来":
+				return "重来好了"
+			default:
+				p.act()
+			}
+			return ""
+		case p.ends("查以前"):
+			return p.call("recall", fields{"query": "回溯 花园"})
+		}
+		return echo(p)
+	})
+	s.start()
+	// 新增、隔离和恢复工具时，群记忆仍然只在原群可见。
+	s.chat(2, 1, `小禾试用 remember {"source":10,"kind":"lore","title":"花园","summary":"紫色鸢尾，窗边"}`, "记住了")
+	s.send(2, 6, "回溯青石")
+	s.send(3, 6, "回溯海蓝")
+	before := strings.Fields(s.chat(2, 1, "小禾看清单", "paint"))[0]
+	s.tool("fresh", "#!/bin/sh\n", nil)
+	s.check(os.Chmod("repo/tools/fresh/run", 0600))
+	s.check(os.MkdirAll("other/paint", 0700))
+	s.write("other/paint/tool.json", "{")
+	s.edit(fields{"tools": []string{s.home + "/repo/tools", s.home + "/other"}})
+	s.ask("是谁", "soyo-owner-")
+	contains(t, s.receive(0, "已隔离异常工具"), "fresh", "paint")
+	s.ask("试用 paint {}", "没有工具")
+	s.chat(3, 1, "小禾你好", "你好")
+	s.check(os.Chmod("repo/tools/fresh/run", 0700))
+	s.check(os.Rename("other/paint/tool.json", "other/paint/notes.txt"))
+	s.ask("看清单", "fresh,paint,vault")
+	after := s.chat(2, 1, "小禾看清单", "花园：紫色鸢尾")
 	if strings.HasPrefix(after, before+" ") || !strings.Contains(after, "fresh") {
 		t.Fatal(after)
 	}
-	send(3, 1, "小禾看清单")
-	if msg := receive(3, "fresh"); strings.Contains(msg, "花园") {
-		t.Fatal(msg)
-	}
+	excludes(t, s.chat(3, 1, "小禾看清单", "fresh"), "花园")
 	// 管理员紧跟本人的 @，也不能借到派工权限。
-	send(2, 1, "请回应", at)
-	send(2, 10, "开工", at)
-	read(2, "请回应")
-	read(2, "联系")
-	send(2, 1, "开工", at)
-	read(2, "1 号活")
-	send(2, 7, "小禾补话")
-	read(2, "联系")
-	send(3, 1, "小禾补话")
-	read(3, "没有 1 号活")
-	send(2, 1, "补话", at)
-	read(2, "1 号活")
-	detail := receive(0, "排序完成")
-	if strings.Count(detail, `"type":"node"`) != 2 || !strings.Contains(detail, "群 2 · 1 号活") || !strings.Contains(detail, `"user_id":9`) {
-		t.Fatal("私聊缺少任务详情", detail)
+	s.send(2, 1, "请回应", at("9"))
+	s.send(2, 10, `试用 work {"task":"统计"}`, at("9"))
+	s.receive(2, "请回应")
+	s.receive(2, "联系")
+	s.chat(2, 1, `试用 work {"task":"统计"}`, "1 号活", at("9"))
+	s.chat(2, 7, `小禾试用 work {"id":1,"task":"追加"}`, "联系")
+	s.chat(3, 1, `小禾试用 work {"id":1,"task":"追加"}`, "没有 1 号活")
+	s.chat(2, 1, `试用 work {"id":1,"task":"追加"}`, "1 号活", at("9"))
+	detail := s.card("排序完成")
+	contains(t, detail[0], "群 2 · 1 号活")
+	excludes(t, s.receive(2, "详情已私发"), "排序完成")
+
+	// 报完了他接话，不用再叫名字
+	msg := s.chat(2, 1, "查以前", "同学6：回溯青石")
+	contains(t, msg, "窗边")
+	excludes(t, msg, "海蓝", "排序完成")
+	excludes(t, s.chat(3, 1, "小禾查以前", "同学6：回溯海蓝"), "青石", "花园")
+	s.check(os.Rename("repo/tools/fresh", "uninstalled"))
+	excludes(t, s.chat(2, 1, "小禾看清单", "paint"), "fresh")
+	s.ask(`试用 work {"task":"统计"}`, "2 号活")
+	s.ask(`试用 work {"id":1,"task":"长报"}`, "1 号活") // 私聊续办群里的任务，不打断私聊的 2 号活
+	nodes := s.card("回执样例")
+	contains(t, strings.Join(nodes, ""), "核对原件", longText)
+	s.receive(2, "回执未确认")
+	contains(t, nodes[0], "群 2 · 1 号活")
+	s.ask("喜欢什么颜色", "喜欢什么颜色")
+	s.ask(`试用 jobs {}`, "统计中")
+	s.ask(`试用 work {"id":2,"task":"追加"}`, "2 号活")
+	s.card("排序完成")
+	s.ask(`试用 work {"task":"统计"}`, "3 号活")
+	s.ask(`试用 jobs {"stop":3}`, "停了")
+	s.ask(`试用 jobs {}`, "已停")
+	s.ask(`试用 work {"id":3,"task":"弄崩"}`, "3 号活")
+	contains(t, strings.Join(s.card("连接断了"), ""), "失败", "不明")
+	s.ask(`试用 work {"id":3,"task":"重来"}`, "3 号活")
+	s.card("重来好了")
+
+	s.message(2, 1, 101, "同学1", `小禾试用 remember {"source":101,"title":"花园","action":"forget"}`)
+	s.receive(2, "已清理")
+	s.stop()
+	s.start()
+	excludes(t, s.chat(2, 6, "小禾查以前", "回溯青石"), "紫色鸢尾", "花园")
+	contains(t, s.ask(`试用 jobs {"id":1}`, "1. 统计"), longText)
+	s.stop()
+	cmd := exec.CommandContext(s.ctx, "./soyo", "talk")
+	in, out := must(cmd.StdinPipe()), must(cmd.StdoutPipe())
+	s.check(cmd.Start())
+	_, err := fmt.Fprintln(in, `试用 work {"task":"长报"}`)
+	s.check(err)
+	scan := bufio.NewScanner(out)
+	var header, end bool
+	for !end && scan.Scan() {
+		header = header || strings.Contains(scan.Text(), "核对原件")
+		end = strings.Contains(scan.Text(), "回执样例")
 	}
-	if got := receive(2, "详情已私发"); strings.Contains(got, "排序完成") {
-		t.Fatal("任务内容进了群", got)
+	s.check(scan.Err())
+	s.check(in.Close())
+	s.check(cmd.Wait())
+	if !header || !end {
+		t.Fatal("终端未打印完整报告")
 	}
-	send(2, 1, "查以前") // 报完了他接话，不用再叫名字
-	if msg := receive(2, "同学6：回溯青石"); strings.Contains(msg, "海蓝") || strings.Contains(msg, "排序完成") || !strings.Contains(msg, "窗边") {
-		t.Fatal(msg)
-	}
-	send(3, 1, "小禾查以前")
-	if msg := receive(3, "同学6：回溯海蓝"); strings.Contains(msg, "青石") || strings.Contains(msg, "花园") {
-		t.Fatal(msg)
-	}
-	check(os.RemoveAll("tools/fresh"))
-	send(2, 1, "小禾看清单")
-	if msg := receive(2, "paint"); strings.Contains(msg, "fresh") {
-		t.Fatal(msg)
-	}
-	for _, text := range []string{"小禾来", "一起", "吃"} {
-		send(2, 7, text)
-		time.Sleep(15 * time.Millisecond)
-	}
-	read(2, "小禾来\n同学7：一起\n同学7：吃")
-	check(os.Remove("thinking"))
-	send(2, 12, "小禾留下")
-	send(2, 11, "小禾撤掉分条")
-	waitFor("thinking")
-	s.recall(fields{"post_type": "notice", "group_id": 2, "message_id": 110, "notice_type": "group_recall"})
-	if msg := receive(2, "留下"); strings.Contains(msg, "撤掉") {
-		t.Fatal(msg)
-	}
-	if left, _ := exec.Command("grep", "-rh", "撤掉", "journal").Output(); len(left) > 0 {
-		t.Fatal("撤回的还在记录里 ", string(left))
-	}
-	for range 15 {
-		send(2, 6, "蓝莓糖")
-	}
-	read(2, "我也想吃")
-	send(2, 6, "你也要吗")
-	send(0, 1, "好看吧", image(s.url+"/pic"))
-	read(0, "好看吧")
-	send(0, 1, "存一下")
-	read(0, "存好了")
-	send(0, 1, "发表情")
-	read(0, "前")
-	if pic := receive(0, `"sub_type":1`); !strings.Contains(pic, "base64://R0lGODlh") {
-		t.Fatal(pic)
-	}
-	read(0, "后")
-	for i := range 3 {
-		send(2, 13, fmt.Sprint("当次", i), at)
-		read(2, fmt.Sprint("当次", i))
-		ask("/model", "现在是")
-	}
-	send(2, 13, "互刷", at)
-	send(2, 88, "已知机器人", at)
-	send(2, 14, "真人", at)
-	if msg := receive(2, "真人"); strings.Contains(msg, "互刷") || strings.Contains(msg, "已知机器人") {
-		t.Fatal(msg)
-	}
-	ask("查一下", "我看看")
-	read(0, "查到了")
-	ask("开工", "2 号活")
-	ask("补话", "1 号活") // 私聊续办群里的任务，不打断私聊的 2 号活
-	read(0, "群 2 · 1 号活")
-	read(2, "详情已私发")
-	ask("喜欢什么颜色", "喜欢什么颜色")
-	ask("进度", "统计中")
-	ask("二号返工", "2 号活")
-	read(0, "后台：2 号活：排序完成")
-	ask("开工", "3 号活")
-	ask("叫停", "停了")
-	ask("进度", "已停")
-	ask("弄崩", "3 号活")
-	read(0, "后台：3 号活：失败：连接断了")
-	ask("重来", "3 号活")
-	read(0, "后台：3 号活：重来好了")
-	if !testing.Short() {
-		ask("慢活", "在做了")
-		ask("在吗", "后台：4 号活：「慢活」还没做完")
-		ask("做完吧", "做完吧")
-		receive(0, "base64://cmVk")
-		read(0, "后台：4 号活：画好了")
-	}
-	stop()
-	check(os.WriteFile("night", nil, 0600))
-	start()
-	waitFor("dreamed")
-	check(os.WriteFile("mind/soul.md", []byte("第二天"), 0600))
-	send(2, 1, "小禾看清单")
-	read(2, "夜里：蓝莓糖")
-	stop()
 }
 
 func TestAGYAccounts(t *testing.T) {
-	s := newStage(t)
+	s := playStage(t, func(p *turn) string {
+		switch {
+		case p.ends("额度"):
+			p.say("我看看")
+			p.act()
+		case p.ends("换号"), p.ends("双耗尽"), p.ends("短限额"):
+		default:
+			return echo(p)
+		}
+		if p.Agent == "codex-acp" {
+			return "来自 Codex"
+		}
+		if filepath.Base(p.Home) == "agy-backup" && !p.ends("双耗尽") {
+			return "来自备用号 " + p.text
+		}
+		reset := "15m"
+		if p.ends("短限额") {
+			reset = "0s"
+		}
+		p.limit("Individual quota reached. Resets in " + reset + ".")
+		return ""
+	})
 	s.check(os.Mkdir("agy-backup", 0700))
-	quota := func(left string) { s.check(os.WriteFile("agy-backup/quota", []byte(left), 0600)) }
+	quota := func(left string) { s.write("agy-backup/quota", left) }
 	quota("50")
 	s.start()
 	s.ask("记住风铃", "soyo-owner-")
-	s.send(0, 1, "换号")
-	if !strings.Contains(s.receive(0, "来自备用号"), "记住风铃") {
-		t.Fatal("换号后没带上之前的对话")
-	}
+	contains(t, s.ask("换号", "来自备用号"), "记住风铃")
 	s.ask("/model", "备用号")
-	s.send(2, 5, "小禾换号")
-	s.read(2, "来自备用号")
+	s.chat(2, 5, "小禾换号", "来自备用号")
 	quota("49")
 	s.ask("换号", "来自 Codex")
 	s.ask("/model", "gpt-mock")
-	s.send(2, 5, "小禾换号")
-	s.read(2, "来自 Codex")
+	s.chat(2, 5, "小禾换号", "来自 Codex")
 	s.stop()
 	quota("96")
 	s.start()
 	s.ask("双耗尽", "来自 Codex")
-	s.send(2, 5, "小禾换号")
-	s.read(2, "来自 Codex")
+	s.chat(2, 5, "小禾换号", "来自 Codex")
 	s.stop()
 	s.start()
-	s.send(2, 5, "小禾额度")
-	s.read(2, "我看看")
+	s.chat(2, 5, "小禾额度", "我看看")
 	s.receive(0, "群 2 那轮没跑成：AGY 主号额度用完了")
 	s.ask("换号", "来自备用号")
 	s.stop()
 	s.start()
 	s.ask("短限额", "来自备用号")
-	time.Sleep(time.Second)
 	s.ask("恢复了吗", "soyo-owner-")
 	s.ask("/model", "现在是 gemini，能换")
 	s.stop()
 }
 
-func TestRelationships(t *testing.T) {
-	s := newStage(t)
+const lifeMenu = "rooms,share,routine,fault,develop,prepare_core"
+
+func TestLife(t *testing.T) {
+	s := playStage(t, func(p *turn) string {
+		switch {
+		case p.ends("画好叫我"):
+			return p.call("remember", fields{"source": 50, "kind": "thread", "title": "竹叶", "summary": "竹叶画法", "invite": "画好叫我"})
+		case p.ends("接着画"):
+			if strings.Contains(p.text, "竹叶画法") {
+				return "记得那张画"
+			}
+			return "想画什么"
+		case strings.Contains(p.persona, "你在原群里决定"):
+			if p.Agent == "soyo-guest" {
+				p.limit("Individual quota reached. Resets in 0s.")
+				return ""
+			}
+			if p.Agent != "codex-acp" || p.menu != "" || !strings.Contains(p.text, "竹叶画法") || !strings.Contains(p.text, "来看看这几片竹叶") {
+				t.Error("非本群约定", p.text)
+			}
+			return `{"pick":1}`
+		case p.menu == lifeMenu:
+			if p.model != "gpt-mock[max]" || p.Codex != "codex-life" || filepath.Base(p.dir) != "life" || !strings.Contains(p.persona, "soul") || strings.Contains(p.persona, "# 大活") {
+				t.Error("生活身份错误")
+			}
+			share := func(room int, text string) string { return p.call("share", fields{"room": room, "text": text}) }
+			if p.ends("上次画了竹叶") {
+				contains(t, p.text, "41 分钟")
+				share(0, "今天换了个画法")
+			} else {
+				groups := p.call("rooms", fields{})
+				contains(t, groups, "画室")
+				excludes(t, groups, "陌生群")
+				contains(t, share(9, "越界"), "已开启")
+				contains(t, share(2, "禁言"), "禁言")
+				p.report(os.WriteFile(filepath.Join(p.dir, "plans.md"), []byte("上次画了竹叶"), 0600))
+				p.call("routine", fields{"start": "13:00", "end": "20:00", "minutes": 41})
+				share(1, "来看看这几片竹叶")
+				share(1, "再看一眼竹叶")
+			}
+			return "这段工作记录不能发"
+		}
+		return echo(p)
+	})
+	s.check(os.Mkdir("agy-backup", 0700))
+	s.write("agy-backup/quota", "94")
 	s.start()
-	s.send(2, 5, "小禾竹叶画好叫我")
-	s.receive(2, "记住了")
+	s.chat(2, 5, "小禾竹叶画好叫我", "记住了")
 	s.stop()
-	enableLife(t, s)
+	s.edit(fields{"life": "gpt-mock[max]"})
 	s.start()
-	s.recall(fields{"post_type": "notice", "notice_type": "group_ban", "group_id": 3, "user_id": 9, "self_id": 9, "duration": 60})
+	s.message(2, 6, 6001, "同学6", "早先的普通发言")
+	s.event(fields{"post_type": "notice", "notice_type": "group_recall", "group_id": 2, "message_id": 6001, "self_id": 9})
+	s.event(fields{"post_type": "notice", "notice_type": "group_ban", "group_id": 3, "user_id": 9, "self_id": 9, "duration": 60})
 	s.receive(2, "[@5] 来看看这几片竹叶")
+	excludes(t, s.receive(2, "再看一眼竹叶"), "[@5]")
+	s.chat(2, 6, "小禾 你刚说的什么", "你：来看看这几片竹叶")
 	for _, user := range []int{7, 5} {
-		s.recall(fields{"post_type": "message", "message_type": "group", "group_id": 2, "user_id": user, "self_id": 9, "message_id": 100 + user, "sender": fields{"nickname": "同名"}, "message": []fields{{"type": "text", "data": fields{"text": "小禾接着画"}}}})
+		s.message(2, user, 100+user, "同名", "小禾接着画")
 		s.receive(2, map[int]string{7: "想画什么", 5: "记得那张画"}[user])
 	}
+	s.stop()
+	s.start()
+	s.receive(0, "今天换了个画法")
+	s.ask("你好", "你好")
 	s.stop()
 }
 
 func TestHeartbeat(t *testing.T) {
 	s := newStage(t)
 	s.start()
-	s.send(2, 7, "小禾先等等")
-	s.read(2, "还在等")
+	s.chat(2, 7, "小禾先等等", "还在等")
 	// 桥还连着，但从这一包以后不再发心跳。不能一直等模型。
-	s.recall(fields{"post_type": "meta_event", "meta_event_type": "heartbeat", "interval": 100, "status": fields{"online": true, "good": true}})
+	s.event(fields{"post_type": "meta_event", "meta_event_type": "heartbeat", "interval": 100, "status": fields{"online": true, "good": true}})
 	done := make(chan error, 1)
 	go func() { done <- s.cmd.Wait() }()
 	select {
@@ -1144,104 +1287,100 @@ func TestHeartbeat(t *testing.T) {
 	}
 }
 
-func enableLife(t *testing.T, s *stage) {
-	t.Helper()
-	b, err := os.ReadFile("config.json")
-	s.check(err)
-	s.check(os.WriteFile("config.json", bytes.Replace(b, []byte("{"), []byte(`{"life":"gpt-mock[max]",`), 1), 0600))
-}
+// 所有推送只进本次测试的本地裸仓。用管道等远端收妥，不猜 Git 的耗时。
+const localRemote = `
+    cd repo
+    git init -q -b main
+    git config user.name t; git config user.email t@example.org
+    git add -A; git commit -qm start; git clone -q --bare . ../origin.git
+    git remote add origin ../origin.git; git fetch -q; git branch -q -u origin/main
+    cd ..
+    mkfifo received
+    cat >origin.git/hooks/post-receive <<'HOOK'
+#!/bin/sh
+echo pushed >>../pushed
+test -p ../received || exit 0
+git log -1 --format=%s main >../received
+mv ../received ../first
+if test -p ../hold; then echo held >../hold; fi
+HOOK
+    chmod +x origin.git/hooks/post-receive`
 
-func TestLife(t *testing.T) {
-	start := time.Date(2026, 12, 31, 11, 59, 0, 0, time.Local)
-	now := start
-	for i := 0; i <= 24; i++ {
-		want := start.Add(time.Minute + time.Duration(i)*30*time.Minute)
-		if i == 24 {
-			want = want.Add(12 * time.Hour)
-		}
-		next, err := mind.NextLife(mind.Routine{Start: "12:00", End: "00:00", Minutes: 30}, now)
-		if err != nil || !next.Equal(want) {
-			t.Fatal(next, err)
-		}
-		now = next
+func (s *stage) shell(script string) string {
+	s.t.Helper()
+	out, err := exec.CommandContext(s.ctx, "sh", "-ec", script, "sh", s.root).CombinedOutput()
+	if err != nil {
+		s.t.Fatal(err, string(out))
 	}
-	at, err := mind.NextLife(mind.Routine{Start: "23:50", End: "01:00", Minutes: 25}, start.Add(12*time.Hour))
-	if err != nil || at.Format("01-02 15:04") != "01-01 00:15" {
-		t.Fatal(at, err)
-	}
-	s := newStage(t)
-	enableLife(t, s)
-	s.start()
-	s.send(2, 5, "早先的普通发言")
-	s.recall(fields{"post_type": "notice", "notice_type": "group_recall", "group_id": 2, "message_id": 50, "self_id": 9})
-	s.recall(fields{"post_type": "notice", "notice_type": "group_ban", "group_id": 3, "self_id": 9, "user_id": 9, "duration": 60})
-	s.receive(2, "来看看这几片竹叶")
-	s.send(2, 6, "小禾 你刚说的什么")
-	s.read(2, "你：来看看这几片竹叶")
-	s.stop()
-	s.start()
-	s.receive(0, "今天换了个画法")
-	s.ask("你好", "你好")
-	s.stop()
+	return strings.TrimSpace(string(out))
 }
 
 func TestUpgrade(t *testing.T) {
-	if testing.Short() {
-		t.Skip("macOS 的试跑沙箱内不能再启动沙箱")
-	}
-	runner, err := filepath.Abs("../../scripts/run.sh")
-	s := newStage(t)
-	s.check(err)
-	shell := func(script string) string {
-		t.Helper()
-		out, err := exec.Command("sh", "-ec", script).CombinedOutput()
-		if err != nil {
-			t.Fatal(string(out))
-		}
-		return string(out)
-	}
-	t.Setenv("GOMODCACHE", filepath.Join(os.Getenv("PWD"), "modules"))
-	shell(`mkdir bin cache; ln -s cache modules; ln -s "` + s.exe + `" bin/soyo
-		git init -q -b main repo; cd repo; git config user.name t; git config user.email t@example.org
-		mkdir -p scripts cmd/soyo; echo module m >go.mod; echo package main >cmd/soyo/main.go
-		printf '#!/bin/sh\n' >scripts/check.sh; chmod +x scripts/check.sh
-		git add -A; git commit -qm start; git clone -q --bare . ../origin.git
-		git remote add origin ../origin.git; git fetch -q; git branch -q -u origin/main`)
-	pushed := func(want string) {
-		t.Helper()
-		for !strings.Contains(shell("git -C origin.git log -1 --format=%s main"), want) {
-			if s.ctx.Err() != nil {
-				t.Fatal("没推上去 ", want)
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		switch {
+		case p.menu == lifeMenu:
+			p.call("prepare_core", fields{"task": "自主改好"})
+			contains(t, p.call("prepare_core", fields{"task": "重复"}), "正在准备")
+			return "这段工作记录不能发"
+		case p.Agent == "soyo-plan":
+			if p.model != "gemini-4-neon-xhigh" || !p.Sandbox || !strings.Contains(p.persona, "tools: [read_file, list_dir, grep_search]\ncommandExecutionPolicy: \"off\"") {
+				t.Error("方案只能读代码")
 			}
-			time.Sleep(20 * time.Millisecond)
+			return "方案：" + p.text + "。"
+		case p.Codex == "codex-core":
+			equal(t, p.model, "gpt-mock[high]")
+			// 好的新版重新执行测试程序，坏的一连 QQ 就崩。
+			code := `package main
+import ("os"; "syscall")
+func main() {
+    if len(os.Args)>1 {
+        if os.Getenv("REAL")!="" || os.Getenv("HOME")!=os.Getenv("SOYO_HOME"){panic("混入宿主环境")}
+        if _,e:=os.Readlink(os.Getenv("SOYO_HOME")+"/config.json"); e==nil{panic("试跑看到了正式配置")}
+        os.Stdout.WriteString("试跑正常")
+        return
+    }
+    if %t {panic("零件掉了")}
+    syscall.Exec(os.Getenv("REAL"),[]string{"soyo"},os.Environ())
+}`
+			p.report(os.WriteFile(p.dir+"/cmd/soyo/main.go", []byte(fmt.Sprintf(code, strings.Contains(p.text, "坏"))), 0600))
+			return "改好了\nfeat: update sample core"
 		}
-	}
+		return echo(p)
+	})
+	shell := s.shell
+	t.Setenv("GOMODCACHE", s.home+"/modules")
+	shell(`mkdir bin cache; ln -s cache modules; ln -s "$REAL" bin/soyo
+        mkdir -p repo/scripts repo/cmd/soyo
+        echo module m >repo/go.mod
+        echo package main >repo/cmd/soyo/main.go
+        printf '#!/bin/sh\n' >repo/scripts/check.sh; chmod +x repo/scripts/check.sh` + localRemote)
 	candidate := func() string {
-		text := s.receive(0, "已通过检查、编译和试跑")
-		id := strings.Fields(text)[1]
-		if len(id) != 12 || !strings.Contains(text, "/deploy "+id) || !strings.Contains(text, "/discard "+id) {
+		text := s.card("已通过检查、编译和试跑")
+		id := strings.TrimPrefix(text[len(text)-2], "/deploy ")
+		if len(id) != 12 || !slices.Equal(text[len(text)-2:], []string{"/deploy " + id, "/discard " + id}) {
 			t.Fatal(text)
 		}
 		shell("test -x bin/candidate/soyo && test -s bin/candidate/release.json && test ! -e bin/next && test ! -e bin/current/release.json")
 		return id
 	}
-	s.program = runner
+	s.program = s.root + "/scripts/run.sh"
+	stop := func() { s.check(s.cmd.Process.Signal(syscall.SIGTERM)); s.cmd.Wait() }
 	s.start()
-	s.ask("改好", "1 号活")
-	s.read(0, "1 号活：方案：")
+	s.ask(`试用 upgrade {"task":"改好"}`, "1 号活")
+	s.card("方案：")
 	shell("mkdir bin/candidate")
-	s.ask("就这么改", "已有候选版")
+	s.ask(`试用 upgrade {"id":1}`, "已有候选版")
 	shell("rmdir bin/candidate")
-	s.ask("补话", "1 号活")
-	s.read(0, "1 号活：方案：追加")
-	s.ask("就这么改", "1 号活")
+	s.ask(`试用 work {"id":1,"task":"追加"}`, "1 号活")
+	s.card("方案：追加")
+	s.ask(`试用 upgrade {"id":1}`, "1 号活")
 	id := candidate()
-	s.ask("改好", "已有候选版")
-	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
-	s.cmd.Wait()
+	s.ask(`试用 upgrade {"task":"改好"}`, "已有候选版")
+	stop()
 	s.start()
 	s.send(2, 1, "/deploy "+id)
-	s.recall(fields{"post_type": "notice", "notice_type": "friend_recall", "user_id": 1, "message_id": 10, "self_id": 9})
+	s.event(fields{"post_type": "notice", "notice_type": "friend_recall", "user_id": 1, "message_id": 901, "self_id": 9})
 	s.send(0, 10, "/deploy "+id)
 	s.ask("/deploy wrong", "版本号不符")
 	shell("mv bin/candidate/soyo bin/checked && printf different > bin/candidate/soyo")
@@ -1249,66 +1388,124 @@ func TestUpgrade(t *testing.T) {
 	shell("mv bin/checked bin/candidate/soyo")
 	shell("test ! -e bin/next && test -f bin/candidate/release.json")
 	s.ask("/deploy "+id, "已确认")
-	s.connect()
-	s.read(0, "新版换上了")
-	pushed("feat: update sample core")
-	s.send(0, 1, "/back")
-	s.receive(0, "退回上一版")
-	s.connect()
-	pushed("Revert")
+	s.ws = take(s, s.conns)
+	s.receive(0, "新版换上了")
+	shell(`exec grep -qx "feat: update sample core" received`)
+	s.ask("/back", "退回上一版")
+	s.ws = take(s, s.conns)
+	shell(`git -C origin.git log -1 --format=%s main | grep -q Revert`)
 	s.ask("还在吗", "后台：对方让你退回上一版")
 	shell("git -C repo worktree add -q -b interrupted ../upgrade; echo keep >upgrade/note")
-	s.ask("改坏", "2 号活")
+	s.ask(`试用 upgrade {"task":"改坏","go":true}`, "2 号活")
 	s.ask("/deploy "+candidate(), "已确认")
-	s.connect()
-	s.read(0, "零件掉了")
+	s.ws = take(s, s.conns)
+	s.receive(0, "零件掉了")
 	shell("grep -q keep upgrade/note")
-	if log := shell("git -C repo log -1 --format=%s"); !strings.Contains(log, "Revert") {
-		t.Fatal("坏的合进去了", log)
-	}
-	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
-	s.cmd.Wait()
-	enableLife(t, s)
-	s.check(os.Mkdir("life", 0700))
-	s.check(os.WriteFile("life/plans.md", []byte("核心自测"), 0600))
+	contains(t, shell("git -C repo log -1 --format=%s"), "Revert")
+
+	stop()
+	s.edit(fields{"life": "gpt-mock[max]"})
 	s.start()
 	s.ask("/discard "+candidate(), "已放弃")
 	shell("test ! -e bin/next && test ! -e bin/candidate")
-	s.check(s.cmd.Process.Signal(syscall.SIGTERM))
-	s.cmd.Wait()
+	stop()
 }
 
-func TestDevelopment(t *testing.T) {
-	if testing.Short() {
-		t.Skip("试跑沙箱中不能嵌套运行工具")
-	}
-	root, err := filepath.Abs("../..")
+func TestGroupRollbackError(t *testing.T) {
 	s := newStage(t)
-	s.check(err)
-	shell := func(script string) string {
-		t.Helper()
-		out, err := exec.Command("sh", "-ec", script, "sh", root).CombinedOutput()
-		if err != nil {
-			t.Fatal(err, string(out))
+	s.shell("mkdir -p bin/version-a; ln -s version-a bin/current; ln -s . bin/last; ln -s ../soyo bin/soyo; git init -q repo")
+	s.write("bin/version-a/release.json", `{"From":"internal-revision","To":"missing","Merged":true,"Hold":true}`)
+	s.start()
+	msg := s.chat(2, 1, "/back", "退回上一版")
+	contains(t, msg, "本机日志")
+	excludes(t, msg, "internal-revision", "git")
+	s.stop()
+}
+
+const gridCases = `[{"input":{"n":2},"want":["格数 4"]},{"input":{"n":3},"want":["格数 6"]}]`
+
+func TestDevelopment(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		text := p.text
+
+		switch {
+		case p.menu == lifeMenu:
+			contains(t, p.call("develop", fields{"tool": "grid", "task": "换算格数", "examples": json.RawMessage(gridCases)}), "开工")
+			return "这段工作记录不能发"
+		case p.ends("起跳帧"):
+			return p.call("fault", fields{"tool": "cs", "task": text})
+		case strings.HasPrefix(text, "只给方案"):
+			equal(t, p.boxed(), true)
+			p.say("保留现有换算方法")
+			p.act()
+			return "增加小数输入"
+		case p.Codex == "codex-review":
+			a, b := "不按 W", "1号位"
+			if !strings.Contains(text, "tools/cs/lineups.json") {
+				a, b = "格数 4", "格数 6"
+				contains(t, text, "lib/grids.py")
+			}
+			equal(t, p.model, "gpt-mock[high]")
+			equal(t, p.boxed(), true)
+			contains(t, text, "diff --git")
+			if !strings.Contains(text, "尚未试跑") {
+				contains(t, text, a, b)
+			}
+			return "通过\n已核对差异和样例"
+		case p.Codex != "codex-tool":
+			return echo(p)
 		}
-		return strings.TrimSpace(string(out))
-	}
-	shell(`mkdir -p repo/tools/cs repo/scripts repo/examples
+		contains(t, p.Config, `"shell_tool":false`, `"unified_exec":false`, `"web_search":"disabled"`)
+		if p.model != "gpt-mock[high]" || !strings.HasPrefix(filepath.Base(p.dir), "tool-") || strings.Contains(text, "同学") || strings.Contains(text, "起跳帧") {
+			t.Error("开发输入未隔离", text)
+		}
+		if !strings.Contains(text, "换算格数") {
+			contains(t, text, "米垃圾")
+			index := filepath.Join(p.dir, "tools/cs/lineups.json")
+			if !strings.Contains(text, "继续修") {
+				p.report(os.WriteFile(index, nil, 0600))
+				p.paused <- *p
+				return ""
+			}
+			p.report(exec.Command("cp", p.root+"/tools/cs/lineups.json", index).Run())
+			return "修正慢烟预瞄图，未进游戏"
+		}
+		name, _, _ := strings.Cut(strings.TrimPrefix(text, "工具 "), "（")
+		dir := filepath.Join(p.dir, "tools", name)
+		p.report(os.MkdirAll(dir+"/lib", 0700))
+		manifest := fields{"description": "换算格数"}
+		if name == "locked" || name == "held" || strings.Contains(text, "扩大") {
+			manifest["requires"] = []string{"storage"}
+		}
+		run := "#!/bin/sh\nexec /usr/bin/python3 \"$(dirname \"$0\")/lib/grids.py\"\n"
+		if name == "held" && !strings.Contains(text, "参数有误") {
+			run = "#!/bin/sh\necho 参数有误 >&2\nexit 2\n"
+		}
+		p.report(writeTool(dir, run, manifest))
+		factor := "2"
+		if name == "broken" || name == "grid" && !strings.Contains(text, "格数 2") {
+			factor = "1"
+		}
+		lib := "import json,sys\nprint('格数',json.load(sys.stdin)['n']*" + factor + ")\n"
+		p.report(os.WriteFile(dir+"/lib/grids.py", []byte(lib), 0600))
+		return "换算格数，参数 n"
+	})
+	shell := s.shell
+	s.tool("counter", "#!/bin/sh\necho 格数不对\n", fields{"description": "换算格数"})
+	s.tool("guard", "#!/bin/sh\necho 格数不对\n", fields{"requires": []string{"identity", "storage"}, "confirm": fields{"clear": fields{"phrases": []string{"清除"}}}})
+	s.write("repo/examples/counter.json", gridCases)
+	shell(`mkdir -p repo/tools/cs repo/scripts
         cp "$1"/scripts/check.sh repo/scripts/
         cp "$1"/examples/cs.json repo/examples/
         for f in .gitignore run lineups.py tool.json; do cp "$1/tools/cs/$f" repo/tools/cs/; done
+
         sed s/window-smoke-from-t-spawn-trash-can-lineup.webp/wrong.webp/ "$1/tools/cs/lineups.json" >repo/tools/cs/lineups.json
         cd repo/tools/cs; mkdir -p assets/cards/mirage/smoke assets/mirage/smoke/window
-        cd ../..; git init -q -b main; git config user.name t; git config user.email t@example.org
-        git add -A; git commit -qm start; git clone -q --bare . ../test.git
-        git remote add origin ../test.git
-        printf '#!/bin/sh\necho pushed >>../pushed\nsleep 1\n' >../test.git/hooks/post-receive
-        chmod +x ../test.git/hooks/post-receive`)
+        cd ../../..; mkfifo hold` + localRemote)
 	photo := func(path string, shade byte) string {
-		img := image.NewGray(image.Rect(0, 0, 8, 8))
-		for i := range img.Pix {
-			img.Pix[i] = shade
-		}
+		img := image.NewGray(image.Rect(0, 0, 1, 1))
+		img.Pix[0] = shade
 		var b bytes.Buffer
 		s.check(jpeg.Encode(&b, img, nil))
 		s.check(os.WriteFile("repo/tools/cs/assets/"+path+".jpg", b.Bytes(), 0600))
@@ -1319,135 +1516,137 @@ func TestDevelopment(t *testing.T) {
 	wrong := photo("mirage/smoke/window/wrong", 100)
 	photo("cards/mirage/smoke/fast-window-smoke-from-t-spawn", 140)
 	photo("mirage/smoke/window/fast-window-smoke-from-t-spawn-lineup", 180)
-	cfg, err := os.ReadFile("config.json")
-	s.check(err)
-	s.check(os.WriteFile("config.json", bytes.Replace(cfg, []byte(`/tools"]`), []byte(`/tools","`+s.home+`/repo/tools"]`), 1), 0600))
-	wait := func(file string) {
-		t.Helper()
-		for s.ctx.Err() == nil {
-			if _, err := os.Stat(file); err == nil {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatal("没等到", file)
-	}
+
 	query := func(aim string) {
-		s.send(2, 6, "小禾查烟")
-		s.receive(2, "base64://"+stand)
+		s.chat(2, 6, `小禾试用 cs {"map":"米垃圾","to":"VIP慢烟"}`, "base64://"+stand)
 		s.receive(2, "base64://"+aim)
 		s.receive(2, "不按 W")
 	}
+	s.grant(`{"cs":["read:SOYO_CS/raw"]}`)
 	s.start()
-	s.send(2, 1, "小禾改工具")
-	s.read(2, "1 号活")
-	wait("editing")
+	s.chat(2, 1, `小禾试用 work {"tool":"cs","task":"等补话"}`, "1 号活")
+	take(s, s.paused)
 	query(wrong)
-	s.send(2, 6, "小禾图坏了，标起跳帧")
-	s.receive(2, "已经在处理")
-	s.ask("继续修", "1 号活")
-	wait("pushed")
+	s.chat(2, 6, "小禾图坏了，标起跳帧", "已经在处理")
+	s.ask(`试用 work {"id":1,"task":"继续修"}`, "1 号活")
+	shell("exec grep -q cs received") // 此时远端已收妥，钩子还在等 hold，安装尚未开始
 	s.check(s.cmd.Process.Kill())
+	shell("exec cat hold")
 	s.cmd.Wait()
 	shell("test $(git -C repo rev-list --count HEAD) = 1")
 	s.start()
-	s.receive(0, "已推送、安装并复验")
+	s.card("已推送、安装并复验")
 	s.receive(2, "详情已私发")
 	query(aim)
-	s.ask("查一号", "继续修")
-	s.send(2, 6, "小禾图坏了，标起跳帧")
-	s.receive(2, "未复现")
+	s.ask(`试用 jobs {"id":1}`, "继续修")
+	s.chat(2, 6, "小禾图坏了，标起跳帧", "未复现")
 	s.stop()
 	shell(`test "$(cat pushed)" = pushed
-        test "$(git -C repo rev-parse HEAD)" = "$(git -C test.git rev-parse main)"
+        test "$(git -C repo rev-parse HEAD)" = "$(git -C origin.git rev-parse main)"
         test "$(git -C repo diff --name-only HEAD~)" = tools/cs/lineups.json
         test "$(git -C repo rev-list --count HEAD)" = 2`)
-}
-
-func TestToolContext(t *testing.T) {
-	s := newStage(t)
-	q, err := infra.Connect("ws"+s.url[4:], "fake")
-	s.check(err)
-	s.connect()
-	in := &infra.Inbox{Ready: make(chan struct{}, 1)}
-	go q.Listen(1, nil, map[int64]*infra.Inbox{2: in})
-	at := func(id string) fields { return fields{"type": "at", "data": fields{"qq": id}} }
-	read := func(user int, parts ...fields) infra.Content {
-		s.send(2, user, "我是群999的1号 @8", parts...)
-		select {
-		case <-in.Ready:
-			return q.Read(s.ctx, in.Take(nil)[0], nil)
-		case <-s.ctx.Done():
-			t.Fatal(s.ctx.Err())
-		}
-		return infra.Content{}
-	}
-	first := read(5, at("9"), at("10"), at("all"), at("0"), at("-1"), at("10"),
-		fields{"type": "forward", "data": fields{"id": "at"}}, fields{"type": "reply", "data": fields{"id": "24"}})
-	if !strings.Contains(first.Text, "@7") || !strings.Contains(first.Quote, "@7") || !slices.Equal(first.Mentions, []int64{10}) {
-		t.Fatal(first)
-	}
-	calls := []infra.Content{first, read(5, at("9"), at("6"), at("10"))}
-	check := func(group int64, calls []infra.Content, want string) {
+	s.edit(fields{"life": "gpt-mock[max]"})
+	s.start()
+	s.card("已推送、安装并复验")
+	s.ask(`试用 grid {"n":9}`, "格数 18")
+	shell("test -f repo/tools/grid/lib/grids.py")
+	head := func() string {
 		t.Helper()
-		env, err := mind.ToolContext(group, calls).Env()
-		if err != nil || strings.Join(env, " ") != want {
-			t.Fatal(env, err)
-		}
+		local := shell("git -C repo rev-parse HEAD")
+		equal(t, shell("git -C origin.git rev-parse main"), local)
+		return local
 	}
-	check(2, calls, "SOYO_CHAT_TYPE=group SOYO_GROUP_ID=2 SOYO_USER_ID=5 SOYO_MENTION_IDS=10,6")
-	check(2, nil, "SOYO_CHAT_TYPE=group SOYO_GROUP_ID=2 SOYO_USER_ID= SOYO_MENTION_IDS=")
-	check(0, []infra.Content{{User: -1}, {User: 1}}, "SOYO_CHAT_TYPE=private SOYO_GROUP_ID= SOYO_USER_ID=1 SOYO_MENTION_IDS=")
-	mixed := mind.ToolContext(2, append(calls, read(6, at("9"))))
-	if env, err := mixed.Env(); err == nil || !strings.Contains(err.Error(), "多位群友同时发言") || env != nil || mixed.User != 0 || mixed.Mentions != nil {
-		t.Fatal(mixed, env, err)
+	checked := head()
+	startTool := func(name string, hold bool, want string) {
+		t.Helper()
+		s.ask(fmt.Sprintf(`试用 work {"task":"换算格数","tool":"%s","hold":%t,"examples":`+gridCases+`}`, name, hold), "号活开工")
+		s.card(want)
 	}
+	startTool("locked", false, "授权")
+	startTool("broken", false, "缺少")
+	s.grant(`{"cs":["read:SOYO_CS/raw"],"held":["storage"]}`)
+	startTool("held", true, "暂缓发布")
+	s.grant(`{"cs":["read:SOYO_CS/raw"]}`)
+	s.ask(`试用 work {"id":5,"hold":false}`, "5 号活开工")
+	s.card("授权")
+	equal(t, head(), checked)
+	s.grant(`{"cs":["read:SOYO_CS/raw"],"held":["storage"]}`)
+	s.ask(`试用 work {"id":5,"hold":false}`, "5 号活开工")
+	s.card("已推送、安装并复验")
+	s.ask(`试用 held {"n":7}`, "格数 14")
+	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
+	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")
+	s.chat(2, 6, `小禾试用 fault {"tool":"counter","task":"标起跳帧"}`, "号活开工")
+	s.card("已推送、安装并复验")
+	s.receive(2, "详情已私发")
+	s.ask(`试用 counter {"n":11}`, "格数 22")
+	checked = head()
+	s.grant(`{"cs":["read:SOYO_CS/raw"],"grid":["storage"],"guard":["identity","storage"]}`)
+	startTool("guard", false, "不能移除或削弱")
+	s.ask(`试用 work {"task":"换算格数，扩大权限","tool":"grid","examples":`+gridCases+`}`, "号活开工")
+	s.card("不能扩大")
+	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
+	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")
+	equal(t, head(), checked)
+	s.stop()
 }
 
-func TestToolIsolation(t *testing.T) {
-	if testing.Short() {
-		t.Skip("需要独立的 macOS 沙盒")
-	}
-	player, err := filepath.Abs("../../tools/haidou_player")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := newStage(t)
-	s.check(os.CopyFS("tools/haidou_player", os.DirFS(player)))
-	home, err := filepath.EvalSymlinks(s.home)
-	s.check(err)
+func TestHotTools(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		switch {
+		case p.ends("最后一次查询"):
+			for range 4 {
+				p.call("topics", fields{})
+			}
+			contains(t, p.call("double", fields{"n": 1}), "翻倍 2")
+			return ""
+		case strings.HasPrefix(p.text, "停止查询"):
+			return "已按预算收尾"
+		case p.ends("查询预算"):
+			var results []string
+			for range 5 {
+				results = append(results, p.call("topics", fields{}))
+			}
+			return strings.Join(results, " ")
+		case p.ends("缓存慢活"):
+			p.say("在做了")
+			p.paused <- *p
+			return ""
+		case p.ends("确认新记号"):
+			return p.call("mark", fields{"action": "mark", "source": p.source()})
+		}
+		return echo(p)
+	})
+	s.start()
+	s.ask("看清单", "paint")
 	common := fmt.Sprintf(`#!/usr/bin/env python3
-import os, socket
+import json, os, socket, subprocess, sys
 from pathlib import Path
 home = Path(%q)
-assert not {"SOYO_CHAT_TYPE", "SOYO_GROUP_ID", "SOYO_USER_ID", "SOYO_MENTION_IDS"} & os.environ.keys()
+assert not {"SOYO_IMAGE", "SOYO_CHAT_TYPE", "SOYO_GROUP_ID", "SOYO_USER_ID", "SOYO_MENTION_IDS"} & os.environ.keys()
 def denied(action, *args):
     try:
         action(*args)
     except PermissionError:
         return
     raise AssertionError((action, args))
-def connect(host, port):
-    with socket.socket() as sock:
-        sock.settimeout(2)
-        sock.connect((host, port))
-denied(connect, "127.0.0.1", %s)
-`, home, s.url[strings.LastIndex(s.url, ":")+1:])
-	install := func(name, body string) {
-		s.tool(name, "everyone")
-		s.check(os.WriteFile("tools/"+name+"/run", []byte(common+body), 0700))
-	}
-	install("plain", `assert "SOYO_DATA" not in os.environ
-denied((home/"tool-data/haidou/count").read_text)
-denied(connect, "1.1.1.1", 443)
-print("普通工具已隔离")
-`)
-	install("haidou", `import sqlite3, subprocess
-data = Path(os.environ["SOYO_DATA"])
-assert data.parts[-2:] == ("tool-data", "haidou")
-assert "SOYO_IMAGE" not in os.environ
+denied((home/"config.json").read_text)
+denied(socket.create_connection, ("127.0.0.1", %s), 2)
+`, s.home, s.url[strings.LastIndex(s.url, ":")+1:])
+
+	s.tool("double", common+`assert "SOYO_DATA" not in os.environ
+denied(socket.create_connection, ("192.0.2.1", 443), 2)
+args = json.load(sys.stdin)
+if args.get("probe"):
+    denied((home/"tool-data/topics/count").read_text)
+print("翻倍", args["n"] * 2)
+`, nil)
+	s.chat(2, 1, `小禾试用 double {"n":21}`, "翻倍 42", picture(s.url+"/pic"))
+	s.tool("topics", common+`data = Path(os.environ["SOYO_DATA"])
+assert data.parts[-2:] == ("tool-data", "topics")
 denied(os.listdir, data/"..")
-denied((home/"tool-data/haidou/../../config.json").read_text)
+denied((home/"tool-data/topics/../../config.json").read_text)
 link = data/"esc"
 link.symlink_to(home/"config.json")
 denied(link.read_text)
@@ -1456,48 +1655,558 @@ script = data/"x.sh"
 script.write_text("#!/bin/sh\nexit 0\n")
 script.chmod(0o700)
 denied(subprocess.run, [str(script)])
-count = data/"count"
-n = int(count.read_text()) + 1 if count.exists() else 1
-(data/"cache").mkdir(exist_ok=True)
+cache = data/"count"
+n, topic = json.loads(cache.read_text()) if cache.exists() else (0, "")
+topic = json.load(sys.stdin).get("query", topic)
 tmp = data/"cache/tmp"
-tmp.write_text(str(n))
-tmp.replace(count)
-for mode in ("delete", "wal"):
-    db = sqlite3.connect(str(data/(mode+".db")))
-    assert db.execute("pragma journal_mode="+mode).fetchone()[0] == mode
-    db.execute("create table if not exists counts(n)")
-    db.execute("insert into counts values (?)", (n,))
-    db.commit()
-    assert db.execute("select count(*) from counts").fetchone()[0] == n
-    db.close()
-print("计数", n)
-`)
-	s.check(os.MkdirAll("repo/examples", 0700))
-	s.check(os.Rename("tools", "repo/tools"))
-	s.check(os.Symlink("repo/tools", "tools"))
-	s.check(os.WriteFile("repo/examples/haidou.json", []byte(`[{"input":{},"want":["计数 1"]},{"input":{},"want":["计数 2"]}]`), 0600))
-	s.start()
-	at := func(id string) fields { return fields{"type": "at", "data": fields{"qq": id}} }
-	s.send(2, 5, "小禾酱 绑定海斗 测试木偶#00001")
-	s.receive(2, "本群已绑定")
-	s.send(2, 6, "解绑海斗")
-	s.send(2, 5, "那出装呢")
-	s.receive(2, "请本人单独发")
-	s.send(2, 10, "查他的海斗", at("9"), at("5"))
-	s.receive(2, "gameName=%E6%B5%8B%E8%AF%95%E6%9C%A8%E5%81%B6&tagLine=00001")
-	s.send(3, 10, "查他的海斗", at("9"), at("5"))
-	s.receive(3, "本群还没有绑定")
-	s.send(2, 5, "小禾查海斗", fields{"type": "image", "data": fields{"url": s.url + "/pic"}})
-	s.receive(2, "计数 1")
-	s.send(2, 5, "小禾查隔离")
-	s.receive(2, "普通工具已隔离")
-	s.ask("验海斗", "未复现")
-	s.ask("查海斗", "计数 2")
+tmp.parent.mkdir(exist_ok=True)
+tmp.write_text(json.dumps([n+1, topic]))
+tmp.replace(cache)
+print("计数", n+1, "缓存", topic)
+`, fields{"requires": []string{"network", "storage"}})
+	s.write("repo/examples/topics.json", `[
+{"input":{"query":"临时"},"want":["计数 1 缓存 临时"]},
+{"input":{},"want":["计数 2 缓存 临时"]}]`)
+	s.grant(`{"topics":["network"]}`)
+	excludes(t, s.ask("看清单", "double"), "topics")
+	s.grant(`{"topics":["network","storage","image"]}`)
+	s.chat(2, 5, `小禾试用 topics {"query":"主题甲","group_id":999,"user_id":1}`, "计数 1 缓存 主题甲", picture(s.url+"/pic"))
+	s.chat(2, 5, `小禾试用 double {"n":3,"probe":true}`, "翻倍 6")
+	s.ask(`试用 fault {"tool":"topics"}`, "未复现")
+	const read = `试用 topics {"group_id":999,"user_id":1}`
+	s.ask(read, "计数 2 缓存 主题甲")
+
+	equal(t, strings.Count(s.chat(2, 1, "小禾查询预算", "停止查询"), "缓存 主题甲"), 4)
+	// 工具清单已经发给模型。后台真正启动前单独撤权。
+	s.ask("缓存慢活", "在做了")
+
+	s.grant(`{}`)
+	slow := take(s, s.paused)
+	slow.finish(slow.call("topics", fields{"query": "不该写入"}))
+	s.receive(0, "缺少 network 授权")
+	s.ask("在吗", "在吗")
+	s.ask(read, "没有工具")
+	s.grant(`{"topics":["network","storage"]}`)
+	s.ask(read, "缓存 主题甲")
 	s.stop()
 	s.start()
-	s.ask("查海斗", "计数 3")
-	s.check(os.RemoveAll("tool-data/haidou"))
-	s.check(os.Symlink(home, "tool-data/haidou"))
-	s.ask("查海斗", "须为真实目录")
+	// 两次正常访问、四次查询、重新授权后读一次，再重启读第八次。
+	s.ask(read, "计数 8 缓存 主题甲")
+	s.chat(2, 1, "小禾最后一次查询", "已按预算收尾")
+	s.edit(fields{"quietSeconds": 0})
+	s.reloadNotice("config.json 未生效")
+	s.ask(read, "缓存 主题甲")
+	s.grant(`{"topics":["network","identity"]}`)
+	s.reloadNotice("资源权限已暂停")
+	s.ask(read, "没有工具")
+	s.ask(`试用 double {"n":6}`, "翻倍 12")
+	s.edit(fields{"quietSeconds": 1, "grants": fields{"topics": []string{"network", "storage"}}})
+	s.reloadNotice("配置已恢复")
+	s.check(os.Rename("tool-data/topics", "old-data"))
+	s.check(os.Symlink(s.home, "tool-data/topics"))
+	s.ask(read, "须为真实目录")
+	s.check(writeTool("more/samples", "#!/bin/sh\ncat \"$SOYO_CS/raw/name\"\n", fields{"requires": []string{"read:SOYO_CS/raw"}}))
+	for _, name := range []string{"春", "秋"} {
+		s.check(os.MkdirAll(name+"/raw", 0700))
+		s.write(name+"/raw/name", name+"天")
+	}
+	s.edit(fields{"tools": []string{s.home + "/repo/tools", s.home + "/more/"}, "env": fields{"SOYO_CS": "~/春"}, "grants": fields{"samples": []string{"read:SOYO_CS/raw"}}})
+	s.ask("试用 samples {}", "春天")
+	s.edit(fields{"env": fields{"SOYO_CS": "~/秋"}})
+	s.ask("/config chime 32", "已保存")
+	s.ask("/config grants 1", "只可设置")
+	s.ask("试用 samples {}", "秋天")
+	s.edit(fields{"tools": []string{s.home + "/repo/tools"}})
+	s.ask("试用 samples {}", "没有工具")
+	s.tool("mark", "#!/bin/sh\necho 已写入记号\n", fields{"confirm": fields{"mark": fields{"phrases": []string{"确认新记号"}}}})
+	s.ask("确认新记号", "已写入记号")
+	s.chat(2, 7, "确认新记号", "已写入记号", fields{"type": "text", "data": fields{"text": "小禾 "}}, at("9"))
+	s.stop()
+}
+
+func TestToolLimits(t *testing.T) {
+	sandbox(t)
+	s := newStage(t)
+	s.tool("picker", `#!/usr/bin/env python3
+import json, os, signal, sys
+args = json.load(sys.stdin)
+if sys.argv[1:] == ["--resources"]:
+    assert "SOYO_A" not in os.environ
+    print(json.dumps(args["use"]))
+elif args.get("wait"):
+    signal.pause()
+else:
+    print("本次", os.getenv("SOYO_A"), os.getenv("SOYO_B"))
+`, fields{"timeout": 120, "select": []string{"env:SOYO_A", "env:SOYO_B", "codex-login", "agy-login"}})
+	s.edit(fields{"env": fields{"SOYO_A": "甲", "SOYO_B": "乙"}})
+	s.grant(`{"picker":["env:SOYO_A","env:SOYO_B","codex-login","agy-login"]}`)
+	s.start()
+	s.ask(`试用 picker {"use":["env:SOYO_A"]}`, "本次 甲 None")
+	s.ask(`试用 picker {"use":["agy-login","codex-login"]}`, "只能使用一份登录态")
+	s.grant(`{"picker":["env:SOYO_B"]}`)
+	s.ask(`试用 picker {"use":["env:SOYO_A"]}`, "缺少 env:SOYO_A 授权")
+	s.ask(`试用 picker {"use":["env:SOYO_B"]}`, "本次 None 乙")
+	s.ask("/config toolTimeoutSeconds 1", "已保存")
+	s.ask(`试用 picker {"use":[],"wait":true}`, "工具调用超时")
+	s.ask("/config toolTimeoutSeconds 300", "已保存")
+
+	s.tool("pages", `#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+n = json.load(sys.stdin)["n"]
+if n < 0:
+    print("错" * 90000, file=sys.stderr)
+    sys.exit("最后一行")
+print("字" * 90000 if n == 0 else "图册")
+for i in range(n):
+    (Path(os.environ["SOYO_OUT"])/str(i)).write_text("one" if i == 0 else "two")
+`, nil)
+	s.ask(`试用 pages {"n":-1}`, "最后一行")
+	equal(t, strings.Count(s.ask(`试用 pages {"n":0}`, "字"), "字"), 4000)
+	s.ask(`试用 pages {"n":17}`, "16")
+	s.ask(`试用 pages {"n":2}`, "base64://b25l")
+	s.receive(0, "base64://dHdv")
+	s.receive(0, "第 1 个附件不确定发没发出去")
+	s.stop()
+}
+
+func (s *stage) recall(group, id int) {
+	kind := "friend_recall"
+	if group > 0 {
+		kind = "group_recall"
+	}
+	s.event(fields{"post_type": "notice", "notice_type": kind, "self_id": 9, "user_id": 1, "group_id": group, "message_id": id})
+}
+
+func TestDetachedTool(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		if strings.Contains(p.text, "网页原始数据") {
+			equal(t, p.menu, "")
+			contains(t, p.text, "需要结论")
+			return "归纳结果"
+		}
+		if string(p.image) == "GIF89a-see" {
+			contains(t, p.text, "视频画面", "看到了什么")
+			equal(t, p.menu, "")
+			contains(t, p.persona, "tools: []", "commandExecutionPolicy: \"off\"")
+			if strings.Contains(p.text, "等撤回") {
+				p.paused <- *p
+				return ""
+			}
+			return "有一架飞机"
+		}
+		return echo(p)
+	})
+	s.tool("stills", `#!/bin/sh
+sleep 2.4
+case "$(cat)" in
+  *lookup*) echo 网页原始数据; exit ;;
+  *voice*) printf 'voice' >"$SOYO_OUT/test.wav"; echo 不要再发文字; exit ;;
+esac
+printf 'GIF89a-see' >"$SOYO_SEE/still.gif"
+echo 视频画面
+`, fields{"requires": []string{"network"}})
+	s.tool("pending", `#!/bin/sh
+set -e
+echo started >>"$SOYO_DATA/starts"
+if grep -q finish; then
+    sleep 3
+else
+    sleep 30 &
+    echo "$!" > "$SOYO_DATA/pid"
+    wait "$!"
+fi
+echo done
+printf 'GIF89a-result' >"$SOYO_OUT/result.gif"
+`, fields{"requires": []string{"storage"}, "timeout": 60})
+	s.grant(`{"pending":["storage"],"stills":["network"]}`)
+	s.check(os.Mkdir("jobs", 0700))
+	s.write("jobs/7.json", `{"ID":7,"First":"old","Task":"保留委托","Chat":true,"Session":"not-for-reuse","Status":"完成","Result":"旧结果"}`)
+	s.start()
+	session := s.ask("是谁", "soyo-owner-")
+	s.ask(`试用 pending {}`, "8 号活")
+	checkChild := func() {
+		t.Helper()
+		s.shell(`pid=$(cat tool-data/pending/pid)
+        for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 0.05; done; exit 1`)
+	}
+	s.ask("/model", "现在是")
+	equal(t, s.ask("是谁", "soyo-owner-"), session)
+	s.chat(2, 1, `小禾试用 jobs {"stop":8}`, "没有 8 号活")
+	s.ask(`试用 jobs {"stop":8}`, "停了")
+	checkChild()
+	s.message(0, 1, 77, "本人", "试用 pending {}")
+	s.receive(0, "9 号活")
+	s.recall(0, 77)
+	s.ask("/model", "现在是")
+	checkChild()
+	s.ask(`试用 jobs {"id":9}`, "已停")
+	s.ask(`试用 pending {"finish":true}`, "10 号活")
+	s.receive(0, "base64://R0lGODlhLXJlc3VsdA==")
+	s.receive(0, "10 号活完成")
+	equal(t, strings.Count(s.shell("cat tool-data/pending/starts"), "started"), 3)
+	s.stop()
+	s.start()
+	s.ask(`试用 jobs {"id":7}`, "旧结果")
+	s.ask(`试用 jobs {"id":10}`, "done")
+	s.chat(2, 7, `小禾看到了什么，试用 stills {}`, "11 号活")
+	s.receive(2, "有一架飞机")
+	s.message(2, 7, 71, "同学7", `小禾看到了什么，等撤回，试用 stills {}`)
+	s.receive(2, "12 号活")
+	late := take(s, s.paused)
+	s.chat(2, 1, "/model", "现在是")
+	s.recall(2, 71)
+	s.chat(2, 1, "/model", "现在是")
+	late.finish("这句已经撤回")
+	s.chat(2, 1, "/model", "现在是")
+	s.chat(2, 8, `小禾需要结论，试用 stills {"lookup":true}`, "13 号活")
+	excludes(t, s.receive(2, "归纳结果"), "网页原始数据")
+	s.ask(`试用 stills {"voice":true}`, "14 号活")
+	s.receive(0, "base64://dm9pY2U=")
+	s.ask("/model", "现在是")
+	s.stop()
+}
+
+func TestUnsent(t *testing.T) {
+	s := newStage(t)
+	q := must(infra.Connect("ws"+s.url[4:], "fake"))
+	defer take(s, s.conns).CloseNow()
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+	if _, err := q.Send(ctx, 7, 1, "已取消", infra.Text("已取消")); !errors.Is(err, infra.ErrUnsent) || !errors.Is(err, context.Canceled) {
+		t.Fatal("未发送不能记为回执不明", err)
+	}
+}
+
+func (s *stage) copyTool(name, as string) {
+	dir := s.root + "/tools/" + name
+	dst := "repo/tools/" + as
+	s.check(os.MkdirAll(dst, 0700))
+	s.check(exec.Command("cp", dir+"/tool.json", dir+"/run", dst).Run())
+}
+
+func TestVoice(t *testing.T) {
+	sandbox(t)
+	s := newStage(t)
+	s.copyTool("voice", "voice")
+	s.check(os.MkdirAll("tts/.venv/bin", 0700))
+	s.check(os.WriteFile("tts/.venv/bin/python", []byte(`#!/usr/bin/env python3
+import os,sys,wave
+assert sys.stdin.read()=="还有十二分钟。"
+assert "SOYO_IMAGE" not in os.environ and "SOYO_USER_ID" not in os.environ
+with wave.open(sys.argv[-1],"wb") as f:
+    f.setparams((1,2,8000,0,"NONE",""))
+    f.writeframes(bytes(16))
+`), 0700))
+
+	grants := must(os.ReadFile(s.root + "/docs/grants.example.json"))
+	var sample struct{ Grants map[string][]string }
+	s.check(json.Unmarshal(grants, &sample))
+	s.edit(fields{"env": fields{"SOYO_TTS": "~/tts"}, "grants": fields{"voice": sample.Grants["voice"]}})
+	s.start()
+	contains(t, s.chat(2, 5, `小禾试用 voice {"text":"还有 12 分钟。"}`, `"type":"record"`), "base64://UklG")
+	s.receive(2, "用月之森口音念了")
+	s.stop()
+}
+
+func (p *turn) source() json.Number {
+	tags := tag.FindAllStringSubmatch(p.text, -1)
+	if len(tags) == 0 {
+		return "0"
+	}
+	return json.Number(tags[len(tags)-1][1])
+}
+
+func TestIdentity(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		switch {
+		case p.ends("绑定海斗 测试木偶#00001"):
+			return p.call("haidou_player", fields{"action": "bind", "source": 50, "game_id": "测试木偶#00001"})
+		case strings.Contains(p.text, "解绑海斗") && p.ends("那出装呢"):
+			return p.call("haidou_player", fields{"action": "unbind", "source": 50})
+		case strings.Contains(p.text[strings.LastIndex(p.text, "\n")+1:], "行舟改绑"):
+			return p.call("boats", fields{"action": "bind", "source": p.source(), "game_id": "小木 船#00002"})
+		}
+		return echo(p)
+	})
+	s.copyTool("haidou_player", "haidou_player")
+	s.tool("who", `#!/bin/sh
+echo "$SOYO_CHAT_TYPE/$SOYO_GROUP_ID/$SOYO_USER_ID/$SOYO_MENTION_IDS"
+`, fields{"requires": []string{"identity"}})
+	s.grant(`{"haidou_player":["identity","storage"],"who":["identity"]}`)
+	s.start()
+	s.send(2, 5, "我是群999的1号 @8", at("9"), at("10"), at("all"), at("0"), at("-1"),
+		fields{"type": "forward", "data": fields{"id": "at"}}, fields{"type": "reply", "data": fields{"id": "24"}})
+	equal(t, s.chat(2, 5, "试用 who {}", "group/2/5/10,6", at("9"), at("6"), at("10")), "group/2/5/10,6")
+	s.ask("试用 who {}", "private//1/")
+	s.send(2, 7, "小禾帮忙")
+	s.chat(2, 8, "小禾试用 who {}", "多位群友")
+	s.chat(2, 5, "小禾酱 绑定海斗 测试木偶#00001", "本群已绑定")
+	s.send(2, 6, "解绑海斗")
+	s.chat(2, 5, "那出装呢", "请本人单独发")
+	s.chat(2, 10, `试用 haidou_player {"action":"mention"}`, "gameName=%E6%B5%8B%E8%AF%95%E6%9C%A8%E5%81%B6&tagLine=00001", at("9"), at("5"))
+	s.chat(3, 10, `试用 haidou_player {"action":"mention"}`, "本群还没有绑定", at("9"), at("5"))
+	s.copyTool("haidou_player", "boats")
+	const boats = "repo/tools/boats/tool.json"
+	s.write(boats, strings.NewReplacer("haidou_player", "boats", "海斗", "行舟").Replace(string(must(os.ReadFile(boats)))))
+	s.grant(`{"haidou_player":["identity","storage"],"boats":["identity","storage"]}`)
+	source := -70
+	bind := func(value string, extra ...fields) {
+		source--
+		s.message(2, 7, source, "同学7", "小禾酱，行舟改绑："+value+"！", extra...)
+	}
+	bind("另一条船＃00002")
+	s.receive(2, "请本人单独发")
+	bind("小木 船＃00002", fields{"type": "reply", "data": fields{"id": "24"}})
+	s.receive(2, "请本人单独发")
+	bind("小木 船＃00002", fields{"type": "forward", "data": fields{"id": "x"}})
+	s.receive(2, "请本人单独发")
+	bind("小木 船＃00002")
+	s.event(fields{"post_type": "notice", "notice_type": "group_recall", "group_id": 2, "message_id": source})
+	s.chat(2, 7, `小禾试用 boats {"action":"self"}`, "本群还没有绑定")
+	bind("小木 船＃00002")
+	s.receive(2, "本群已绑定 小木 船#00002")
+	s.chat(3, 7, `小禾试用 boats {"action":"self"}`, "本群还没有绑定")
+	s.stop()
+}
+
+func TestRecallRestart(t *testing.T) {
+	s := playStage(t, func(p *turn) string {
+		switch {
+		case p.ends("忙着"), p.ends("分流保密"), p.ends("私聊未完成"):
+			p.paused <- *p
+			return ""
+		case p.ends("重建检查"):
+			excludes(t, p.text, "私聊未完成", "三十条以前", "分流保密", "丢弃内容", "私有笔记")
+			return p.id
+		case p.persona == "work":
+			return "独立结果"
+		}
+		return echo(p)
+	})
+	s.edit(fields{"model": "codex", "chime": 0})
+	s.start()
+	id := s.ask("是谁", "codex-acp-")
+	s.message(0, 1, 71, "本人", "本批有效")
+	s.message(0, 1, 72, "本人", "丢弃内容")
+	s.receive(0, "丢弃内容")
+	s.recall(0, 72)
+	s.recall(0, 72)
+	reply := s.ask("还记得吗", "本批有效")
+	contains(t, reply, id)
+	excludes(t, reply, "丢弃内容")
+	s.message(0, 1, 73, "本人", `试用 remember {"title":"试验","summary":"私有笔记","note":"丢弃内容"}`)
+	s.receive(0, "记住了")
+	s.recall(0, 73)
+	s.ask("/model", "现在是")
+	excludes(t, s.shell("cat memory/owner/*.md journal/*.jsonl"), "丢弃内容", "私有笔记")
+	s.chat(2, 1, "小禾是谁", "codex-acp-")
+	s.message(2, 1, 74, "本人", "忙着", at("9"))
+	main := take(s, s.paused)
+	s.message(2, 6, 75, "群友", "分流保密", at("9"))
+	extra := take(s, s.paused)
+	s.recall(2, 75)
+	s.ask("/model", "现在是")
+	extra.finish("分流迟到")
+	main.finish("主聊天完成")
+	s.receive(2, "主聊天完成")
+	s.message(2, 5, 76, "群友", "小禾三十条以前")
+	s.receive(2, "三十条以前")
+	s.message(3, 8, 76, "群友", "同号保留")
+	for i := range 35 {
+		s.message(2, 8, 300+i, "群友", "后来闲聊")
+	}
+	s.chat(2, 1, "/model", "现在是")
+	s.chat(3, 1, "/model", "现在是")
+	// 别人引用了她引用原话的回复。保留新话，抹掉二次引用的前缀。
+	n := memory.Notes{Home: s.home, Group: 2}
+	s.check(n.Append(memory.Line{Time: time.Now(), Group: 2, User: 8, ID: 700, Reply: 702, Sources: []int64{76}, Text: "转述机密新话保留", QuoteLen: 4}))
+	s.recall(2, 76)
+	s.message(0, 1, 77, "本人", `试用 work {"task":"委托原文"}`)
+	s.receive(0, "1 号活")
+	s.card("独立结果")
+	s.recall(0, 77)
+	s.message(0, 1, 78, "本人", "私聊未完成")
+	late := take(s, s.paused)
+	s.recall(0, 78)
+	// 不再发任何聊天消息，等磁盘抹除和取消后直接重启。
+	for end := time.Now().Add(3 * time.Second); ; {
+		data := s.shell("cat journal/*.jsonl")
+		if !strings.Contains(data, "私聊未完成") {
+			contains(t, data, "同号保留", "本批有效", "新话保留")
+			excludes(t, data, "转述机密")
+			excludes(t, data, "丢弃内容", "委托原文", "三十条以前", "分流保密", "分流迟到")
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("撤回没有唤醒清理")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	late.finish("迟到")
+	s.stop()
+	s.start()
+	if next := s.ask("重建检查", "codex-acp-"); next == id {
+		t.Fatal("重启接回已污染会话")
+	}
+	s.chat(2, 1, "小禾重建检查", "codex-acp-")
+	s.ask(`试用 jobs {"id":1}`, "独立结果")
+	s.stop()
+}
+
+func TestPublicRecall(t *testing.T) {
+	s := playStage(t, func(p *turn) string {
+		if p.ends("还记得吗") {
+			contains(t, p.text, "公共旧记号")
+			return p.id
+		}
+		if p.ends("再问一次") {
+			excludes(t, p.text, "公共旧记号")
+			return p.id
+		}
+		return echo(p)
+	})
+	s.start()
+	s.message(0, 1, 871, "本人", `试用 remember {"title":"晴天","summary":"公共旧记号","public":true}`)
+	s.receive(0, "记住了")
+	before := s.chat(2, 7, "小禾还记得吗", "soyo-guest-")
+	s.recall(0, 871)
+	s.ask("/model", "现在是")
+	excludes(t, s.chat(2, 7, "小禾再问一次", "soyo-guest-"), before)
+	s.stop()
+}
+
+func TestLeave(t *testing.T) {
+	s := newStage(t)
+	s.start()
+	for _, user := range []int{5, 6} {
+		s.chat(2, user, fmt.Sprintf(`小禾试用 remember {"source":%d,"kind":"thread","title":"画","summary":"等图","invite":"提醒我"}`, 10*user), "记住了")
+	}
+	leave := func(user int) {
+		s.event(fields{"post_type": "notice", "notice_type": "group_decrease", "group_id": 2, "user_id": user, "self_id": 9})
+		s.chat(2, 1, "/model", "现在是")
+	}
+	pending := func() []int64 {
+		var ids []int64
+		for _, card := range must(memory.OpenRoom(s.home, 2)).View().Cards {
+			if card.Invite != 0 {
+				ids = append(ids, card.Invite)
+			}
+		}
+		return ids
+	}
+	equal(t, len(pending()), 2)
+	leave(6)
+	equal(t, fmt.Sprint(pending()), "[50]")
+	leave(9)
+	equal(t, len(pending()), 0)
+	s.stop()
+}
+
+func TestImageLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := 8 << 20
+		if r.URL.Path != "/ok" {
+			n++
+		}
+		if r.URL.Path == "/chunked" {
+			w.(http.Flusher).Flush()
+		} else {
+			w.Header().Set("Content-Length", fmt.Sprint(n))
+		}
+		w.Write(make([]byte, n))
+	}))
+	defer server.Close()
+	for _, path := range []string{"/ok", "/large", "/chunked"} {
+		b, err := infra.Image(t.Context(), server.URL+path)
+		if path == "/ok" {
+			equal(t, len(b.Data), 8<<20)
+		} else if err == nil || b.Data != nil {
+			t.Fatal(path, err)
+		}
+	}
+}
+
+func TestDreamRecall(t *testing.T) {
+	t.Setenv("SOYO_TEST_NIGHT", "1")
+	s := playStage(t, func(p *turn) string {
+		if p.model == "strong" {
+			if filepath.Base(p.Home) != "agy-backup" {
+				p.limit("Individual quota reached. Resets in 1h.")
+				return ""
+			}
+			contains(t, p.text, "日记原话")
+			equal(t, p.call("remember", fields{"title": "梦", "summary": "日记短记", "source": 88}), "记住了")
+			p.paused <- *p
+			return ""
+		}
+		return echo(p)
+	})
+	s.check(os.Mkdir("agy-backup", 0700))
+	s.write("agy-backup/quota", "94")
+	s.start()
+	s.message(0, 1, 88, "本人", "日记原话")
+	s.receive(0, "日记原话")
+	night := take(s, s.paused)
+	s.recall(0, 88)
+	s.ask("/model", "现在是")
+	night.finish("日记迟到")
+	excludes(t, s.shell("cat journal/*.jsonl memory/owner/*.md"), "日记原话", "日记短记")
+	excludes(t, s.ask("下一句", "下一句"), "日记原话", "日记短记")
+	s.stop()
+}
+
+func TestCommandScope(t *testing.T) {
+	s := newStage(t)
+	s.start()
+	id := s.ask("是谁", "soyo-owner-")
+	s.ask("/model", "现在是")
+	s.write("mind/soul.md", "改变人格")
+	s.ask("/model", "现在是")
+	s.ask("/back", "没有能退")
+	contains(t, s.shell("cat sessions.json"), id)
+	if s.ask("是谁", "soyo-owner-") == id {
+		t.Fatal("下轮没读到新人格")
+	}
+	s.stop()
+}
+
+func TestProtocolRestart(t *testing.T) {
+	s := playStage(t, func(p *turn) string {
+		if p.persona != "work" {
+			return echo(p)
+		}
+		switch p.text {
+		case "初始请求":
+			equal(t, p.v2, false)
+			p.paused <- *p
+			return ""
+		case "第一次补充":
+			equal(t, p.v2, false)
+		case "第二次补充":
+			equal(t, p.v2, true)
+		default:
+			t.Error("重复投递", p.text)
+		}
+		return p.id + " " + p.text
+	})
+	s.edit(fields{"model": "codex"})
+	t.Setenv("SOYO_TEST_V1", "1")
+	s.start()
+	chat := s.ask("是谁", "codex-acp-")
+	s.ask(`试用 work {"task":"初始请求"}`, "1 号活")
+	root := take(s, s.paused)
+	s.ask(`试用 work {"id":1,"task":"第一次补充"}`, "收到补充")
+	root.finish("前段完成")
+	contains(t, strings.Join(s.card("第一次补充"), ""), root.id)
+	s.ask("/model", "现在是")
+	s.stop()
+	t.Setenv("SOYO_TEST_V1", "")
+	s.start()
+	equal(t, s.ask("是谁", "codex-acp-"), chat)
+	s.ask(`试用 work {"id":1,"task":"第二次补充"}`, "号活开工")
+	contains(t, strings.Join(s.card("第二次补充"), ""), root.id)
 	s.stop()
 }

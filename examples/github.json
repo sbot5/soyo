@@ -1,0 +1,4 @@
+[
+  {"input": {"action": "overview", "repo": "golang/go"}, "want": ["golang/go", "默认分支", "许可"]},
+  {"input": {"action": "tree", "repo": "golang/go", "path": "src/fmt"}, "want": ["golang/go", "src/fmt/print.go"]}
+]

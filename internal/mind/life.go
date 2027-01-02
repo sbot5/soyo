@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -53,24 +52,30 @@ const freeTime = `现在是你自己的时间。可以继续之前的事，也�
 把想做、在做、想停的事和理由简短记在 plans.md，下次看实测结果决定继续、改进或放弃，没价值就放下。
 有想分享的才用 share，先用 rooms 查群编号。分享只写公开内容，不写群友或点名，通知约定由原群处理。普通输出只留给自己。想换作息时用 routine。`
 
+// 生活会话独立于聊天，只拿公开群列表和自己的工具菜单。
+type life struct {
+	*Runtime
+	agents *infra.Agents
+	mcp    *capabilities.MCP
+	qq     *infra.QQ
+	groups []int64
+	model  string
+	dir    string
+}
+
 // 每台机器只有一份生活。上次还在忙就跳过这次，断线后不补发。
-func (c *Chat) Live(ctx context.Context, rooms map[int64]*infra.Inbox) error {
-	c.Dir = filepath.Join(c.Home, "life")
+func (l *life) live(ctx context.Context) error {
+	l.dir = filepath.Join(l.home, "life")
 	for _, name := range []string{"diary", "interests", "reading", "projects", "blog"} {
-		if err := os.MkdirAll(filepath.Join(c.Dir, name), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Join(l.dir, name), 0700); err != nil {
 			return err
 		}
 	}
-	clock := filepath.Join(c.Home, "routine.json")
+	clock := filepath.Join(l.home, "routine.json")
 	var r Routine
-	data, err := os.ReadFile(clock)
-	if err == nil {
-		if err = json.Unmarshal(data, &r); err != nil {
-			return err
-		}
-	} else if os.IsNotExist(err) {
+	if err := loadJSON(clock, &r); os.IsNotExist(err) {
 		r = Routine{"12:00", "00:00", 30}
-	} else {
+	} else if err != nil {
 		return err
 	}
 	for {
@@ -83,121 +88,113 @@ func (c *Chat) Live(ctx context.Context, rooms map[int64]*infra.Inbox) error {
 			return nil
 		case <-time.After(time.Until(next)):
 		}
-		if err := c.wake(ctx, rooms, clock, &r); err != nil && ctx.Err() == nil {
+		if err := l.wake(ctx, clock, &r); err != nil && ctx.Err() == nil {
 			log.Printf("自主生活：%v", err)
 		}
 	}
 }
 
-func (c *Chat) wake(parent context.Context, rooms map[int64]*infra.Inbox, clock string, r *Routine) error {
+func (l *life) wake(parent context.Context, clock string, r *Routine) error {
 	ctx, cancel := context.WithTimeout(parent, time.Hour)
 	defer cancel()
-	tools := c.lifeTools(rooms, clock, r)
-	c.MCP.Publish(ctx, tools)
-	persona, err := c.character()
+	tools := l.lifeTools(clock, r)
+	l.mcp.Publish(ctx, tools)
+	persona, err := character(l.home, true)
 	if err != nil {
 		return err
 	}
-	acp, err := c.Agents.Get(c.Life, infra.Life)
+	acp, err := l.agents.Get(l.model, lifeProfile)
 	if err != nil {
 		return err
 	}
-	id, err := acp.Open(ctx, "", c.Dir, c.Life, c.MCP.URL, withTools(append(persona, freeTime...), tools))
+	id, err := acp.Open(ctx, "", l.dir, l.model, l.mcp.URL, withTools(append(persona, freeTime...), tools))
 	if err != nil {
 		return err
 	}
-	plans, err := lifeNote(c.Home, "plans.md")
+	plans, err := lifeNote(l.home, "plans.md")
 	if err != nil {
 		return err
 	}
-	for _, j := range slices.Backward(c.jobs()) {
-		j.mu.Lock()
-		if j.over() && j.Dev != nil && j.Dev.Source == "兴趣" {
-			plans = fmt.Appendf(plans, "\n自主工具 %s · %s · %s", j.Dev.Tool, j.Status, capabilities.Clip(j.Result))
-			j.mu.Unlock()
-			break
-		}
-		j.mu.Unlock()
+	if name, status, result := l.jobs.LatestInterest(); name != "" {
+		plans = fmt.Appendf(plans, "\n自主工具 %s · %s · %s", name, status, capabilities.Clip(result))
 	}
 	prompt := fmt.Sprintf("现在是 %s。作息 %s 至 %s，每 %d 分钟醒一次。\n%s", time.Now().Format("2006-01-02 15:04"), r.Start, r.End, r.Minutes, plans)
-	done := make(chan error, 1)
-	go func() {
-		_, err := acp.Prompt(ctx, id, []infra.Block{{Type: "text", Text: prompt}}, func(string, bool) {}, func(string) {})
-		done <- err
-	}()
+	done := quiet(ctx, acp, id, prompt)
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
 		case err := <-done:
 			return err
-		case call := <-c.MCP.Calls:
-			call.Reply <- c.serve(ctx, call, true)
+		case call := <-l.mcp.Calls:
+			t := call.Tool(tools)
+			if t.Do == nil {
+				call.Reply <- capabilities.Result{Text: "没有工具 " + call.Name}
+				continue
+			}
+			result, err := t.Run(ctx, call.Arguments, capabilities.Invocation{Owner: true})
+			if err != nil {
+				result.Text = err.Error()
+			}
+			call.Reply <- result
 		}
 	}
 }
 
-func (c *Chat) lifeTools(rooms map[int64]*infra.Inbox, clock string, r *Routine) []capabilities.Tool {
+func (l *life) lifeTools(clock string, r *Routine) []capabilities.Tool {
+	var listed bool
 	return []capabilities.Tool{
 		{Name: "rooms", Description: "查看可以找的群及其编号，群名由群友填写。", Input: json.RawMessage(`{"type":"object","properties":{}}`),
-			Do: func(ctx context.Context, _ json.RawMessage) (string, error) { return c.QQ.GroupNames(ctx, c.Groups) }},
+			Do: func(ctx context.Context, _ json.RawMessage) (string, error) {
+				names, err := l.qq.GroupNames(ctx, l.groups)
+				listed = err == nil
+				return names, err
+			}},
 		{Name: "share", Description: "分享一条消息。room 填 0 私聊最熟的人，聊群里的事填 rooms 里的群编号。", Input: json.RawMessage(`{"type":"object","properties":{"room":{"type":"integer","minimum":0},"text":{"type":"string"}},"required":["room","text"]}`),
-			Do: func(ctx context.Context, data json.RawMessage) (string, error) {
-				var a struct {
-					Room *int
-					Text string
-				}
-				if err := json.Unmarshal(data, &a); err != nil {
-					return "", err
-				}
-				if a.Room == nil || *a.Room < 0 || *a.Room > len(c.Groups) || strings.TrimSpace(a.Text) == "" {
+			Do: arguments(func(ctx context.Context, a struct {
+				Room *int
+				Text string
+			}) (string, error) {
+				if a.Room == nil || *a.Room < 0 || strings.TrimSpace(a.Text) == "" {
 					return "", errors.New("请选本人或已开启的群，消息不能为空")
+				}
+				if ctx.Err() != nil {
+					return "", ctx.Err()
 				}
 				var id int64
 				if *a.Room > 0 {
-					id = c.Groups[*a.Room-1]
+					if !listed || *a.Room > len(l.groups) {
+						return "", errors.New("请用 rooms 确认已开启的群编号，没有发送")
+					}
+					id = l.groups[*a.Room-1]
 				}
-				m := infra.Message{Outgoing: a.Text}
+				m := message{Outgoing: a.Text}
 				if id != 0 {
 					m.News = "share"
 				}
-				if !rooms[id].Push(m) {
+				if !l.rooms[id].Push(m) {
 					return "", errors.New("禁言或已断开，没有发送")
 				}
 				return "已排到那边，不要重复发", nil
-			}},
+			})},
 		{Name: "routine", Description: "调整每天的作息。起止时间用本地 HH:MM，结束时刻不含在内，minutes 是间隔分钟数。", Input: json.RawMessage(`{"type":"object","properties":{"start":{"type":"string"},"end":{"type":"string"},"minutes":{"type":"integer"}},"required":["start","end","minutes"]}`),
-			Do: func(ctx context.Context, data json.RawMessage) (string, error) {
-				var next Routine
-				if err := json.Unmarshal(data, &next); err != nil {
-					return "", err
-				}
+			Do: arguments(func(_ context.Context, next Routine) (string, error) {
 				at, err := NextLife(next, time.Now())
 				if err != nil {
 					return "", err
 				}
-				if err = os.WriteFile(clock, data, 0600); err != nil {
+				if err = saveJSON(clock, next); err != nil {
 					return "", err
 				}
 				*r = next
 				return "新作息下一个时刻 " + at.Format("01-02 15:04"), nil
-			}},
-		c.fault(),
+			})},
+		l.fault(0),
 		{Name: "develop", Description: "新建自己的公开离线工具，已有工具故障用 fault，tool 填英文名，task 写用途，examples 填原例和相邻用法。", Input: json.RawMessage(`{"type":"object","properties":{` + developArgs + `},"required":["tool","task","examples"]}`),
-			Do: func(ctx context.Context, data json.RawMessage) (string, error) {
-				var o order
-				if err := json.Unmarshal(data, &o); err != nil {
-					return "", err
-				}
-				return c.develop(ctx, o, "兴趣")
-			}},
+			Do: arguments(func(ctx context.Context, o capabilities.Order) (string, error) {
+				return l.jobs.Develop(ctx, 0, o, capabilities.Interest)
+			})},
 		{Name: "prepare_core", Description: "给自己的核心程序提一个改进。后台出方案、开发和试跑，候选版私聊交给本人。", Input: json.RawMessage(`{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}`),
-			Do: func(ctx context.Context, data json.RawMessage) (string, error) {
-				var a struct{ Task string }
-				if err := json.Unmarshal(data, &a); err != nil {
-					return "", err
-				}
-				return c.upgrade(order{Task: a.Task, Go: true})
-			}},
+			Do: arguments(func(ctx context.Context, a struct{ Task string }) (string, error) {
+				return l.jobs.Upgrade(0, capabilities.Upgrade{Task: a.Task, Go: true, FromLife: true})
+			})},
 	}
 }

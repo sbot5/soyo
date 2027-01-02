@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,7 +46,7 @@ func ValidName(s string) bool {
 }
 
 // 旧的群词条没有作者。不能凭一个标题替其他人删，也不能说已经忘干净。
-func (n Notes) Unattributed(title string) (bool, error) {
+func (n Notes) unattributed(title string) (bool, error) {
 	_, err := os.Stat(filepath.Join(n.Home, "memory", n.scope(), title+".md"))
 	if os.IsNotExist(err) {
 		return false, nil
@@ -52,13 +54,65 @@ func (n Notes) Unattributed(title string) (bool, error) {
 	return err == nil, err
 }
 
-func (n Notes) Remember(args []byte) error {
-	var a struct {
-		Title, Summary, Note string
-		Public               bool
+type Entry struct {
+	Title, Summary, Note string
+	Public               bool
+}
+
+// 私聊笔记保留可核对的来源，旧的无来源段落仍由本人维护。
+const marker = " <!--qq:"
+
+func unmark(line string) (string, []int64) {
+	i := strings.LastIndex(line, marker)
+	var ids []int64
+	if i < 0 || !strings.HasSuffix(line, "-->") || json.Unmarshal([]byte(line[i+len(marker):len(line)-3]), &ids) != nil {
+		return line, nil
 	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return err
+	return line[:i], ids
+}
+
+func (n Notes) removeSource(id int64) error {
+	for _, scope := range []string{"owner", "public"} {
+		paths, err := filepath.Glob(filepath.Join(n.Home, "memory", scope, "*.md"))
+		if err != nil {
+			return err
+		}
+		for _, path := range paths {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			lines := strings.Split(string(data), "\n")
+			left := slices.DeleteFunc(lines, func(line string) bool {
+				_, ids := unmark(line)
+				return slices.Contains(ids, id)
+			})
+			if len(left) != len(lines) {
+				if scope == "public" && n.Room.View().PublicRevision != id {
+					if err = n.Room.edit(func(b *Book) error { b.PublicRevision = id; return nil }); err != nil {
+						return err
+					}
+				}
+				if err = os.WriteFile(path, []byte(strings.Join(left, "\n")), 0600); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (n Notes) Remember(a Entry) error {
+	journal.Lock()
+	defer journal.Unlock()
+	suffix := ""
+	if len(n.Used) > 0 {
+		sources := slices.Sorted(maps.Keys(n.Used))
+		if n.Room.View().Hides(Line{Sources: sources}) {
+			return fmt.Errorf("消息已撤回")
+		}
+		data, _ := json.Marshal(sources)
+		suffix = marker + string(data) + "-->"
 	}
 	if !ValidName(a.Title) || strings.ContainsAny(a.Summary, "\r\n") || a.Summary == "" {
 		return fmt.Errorf("标题不能带路径，概括只写一行")
@@ -78,9 +132,9 @@ func (n Notes) Remember(args []byte) error {
 	}
 	_, body, _ := strings.Cut(string(data), "\n")
 	if a.Note != "" {
-		body = strings.TrimRight(body, "\n") + "\n" + time.Now().Format("2006-01-02") + " " + a.Note + "\n"
+		body = strings.TrimRight(body, "\n") + "\n" + time.Now().Format("2006-01-02") + " " + strings.ReplaceAll(a.Note, "\n", suffix+"\n") + suffix + "\n"
 	}
-	return os.WriteFile(path, []byte(a.Summary+"\n"+body), 0600)
+	return os.WriteFile(path, []byte(a.Summary+suffix+"\n"+body), 0600)
 }
 
 type note struct {
@@ -89,6 +143,8 @@ type note struct {
 }
 
 func (n Notes) entries(all bool) ([]note, error) {
+	journal.RLock()
+	defer journal.RUnlock()
 	scopes := []string{"public", n.scope()}
 	if all && n.Group == 0 {
 		scopes = []string{"*"}
@@ -104,12 +160,22 @@ func (n Notes) entries(all bool) ([]note, error) {
 			if err != nil {
 				return nil, err
 			}
-			notes = append(notes, note{filepath.Base(filepath.Dir(path)), strings.TrimSuffix(filepath.Base(path), ".md"), string(data), nil})
+			lines := strings.Split(string(data), "\n")
+			for i, line := range lines {
+				plain, ids := unmark(line)
+				if n.Group == 0 && n.Room.View().Recalled(Line{Sources: ids}) {
+					plain = ""
+				}
+				lines[i] = plain
+			}
+			if text := strings.TrimSpace(strings.Join(lines, "\n")); text != "" {
+				notes = append(notes, note{filepath.Base(filepath.Dir(path)), strings.TrimSuffix(filepath.Base(path), ".md"), text, nil})
+			}
 		}
 	}
 	add := func(group int64, b Book) {
 		for _, c := range b.Cards {
-			if c.Kind == "lore" || all && c.Kind != "diary" && c.Kind != "habit" {
+			if c.Kind == "lore" || all && c.public() {
 				text := c.Text
 				if all {
 					text = fmt.Sprintf("%s（本群 %s，出处 #%d）", text, Line{Group: group, User: c.User}.Speaker(), c.Sources[len(c.Sources)-1])
@@ -148,20 +214,19 @@ func (n Notes) Index() (string, error) {
 	var b strings.Builder
 	b.WriteString("这些是你记得的，细节用 recall 查：\n")
 	for _, e := range notes {
+		if e.Scope == n.scope() {
+			n.Cite(e.Sources...)
+		}
 		summary, _, _ := strings.Cut(e.Text, "\n")
 		fmt.Fprintf(&b, "%s：%s\n", e.Title, summary)
 	}
 	return b.String(), nil
 }
 
-func (n Notes) Recall(ctx context.Context, args []byte) (string, error) {
-	var a struct{ Query string }
-	if err := json.Unmarshal(args, &a); err != nil {
-		return "", err
-	}
-	words := strings.Fields(a.Query)
+func (n Notes) Recall(ctx context.Context, query string) (string, error) {
+	words := strings.Fields(query)
 	var source int64
-	if number, ok := strings.CutPrefix(a.Query, "#"); ok {
+	if number, ok := strings.CutPrefix(query, "#"); ok {
 		if id, err := strconv.ParseInt(number, 10, 64); err == nil && id != 0 {
 			source = id
 			words = []string{number}
@@ -201,11 +266,16 @@ func (n Notes) Recall(ctx context.Context, args []byte) (string, error) {
 			continue
 		}
 		if l.Title != "" {
-			n.Cite(l.Sources...)
+			if l.Scope == n.scope() {
+				n.Cite(l.Sources...)
+			}
 			fmt.Fprintf(&b, "[%s] %s：%s\n", l.Scope, l.Title, l.Text)
 			continue
 		}
 		if n.Group != 0 && l.Group != n.Group {
+			continue
+		}
+		if l.Group == 0 && n.Room.View().Hides(l.Line) {
 			continue
 		}
 		if l.Group != 0 {
@@ -227,9 +297,11 @@ func (n Notes) Recall(ctx context.Context, args []byte) (string, error) {
 	}
 	for _, l := range lines[max(0, len(lines)-15):] {
 		group := ""
-		if l.Group != 0 {
+		if l.Group == n.Group {
 			n.Cite(l.ID, l.Reply)
 			n.Cite(l.Sources...)
+		}
+		if l.Group != 0 {
 			if l.User > 0 {
 				if n.Seen != nil && n.Group == l.Group && l.ID != 0 {
 					n.Seen[l.ID] = l.User
@@ -246,6 +318,8 @@ func (n Notes) Recall(ctx context.Context, args []byte) (string, error) {
 }
 
 func (n Notes) search(ctx context.Context, words []string, input *bytes.Buffer) ([]byte, error) {
+	journal.RLock()
+	defer journal.RUnlock()
 	flags := []string{"--sort", "path", "--no-filename", "-iF"}
 	for _, word := range words {
 		flags = append(flags, "-e", word)

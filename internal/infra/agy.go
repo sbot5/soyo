@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +18,7 @@ import (
 func (g *Agents) backupHome() string { return filepath.Join(g.Home, "agy-backup") }
 
 // Route 每轮重新看主号是否恢复。刚报过额度的进程即使没有恢复时间，本轮也不再用。
-func (g *Agents) Route(ctx context.Context, model, role, codex string, spent *ACP) (*ACP, string, error) {
+func (g *Agents) Route(ctx context.Context, model string, access Profile, codex string, spent *ACP) (*ACP, string, error) {
 	backup := false
 	now := time.Now().UnixNano()
 	if vendor(model) == "agy" && (spent != nil || now < g.primary.Load()) {
@@ -34,7 +36,7 @@ func (g *Agents) Route(ctx context.Context, model, role, codex string, spent *AC
 			model = codex
 		}
 	}
-	a, err := g.get(model, role, backup)
+	a, err := g.get(model, access, backup)
 	return a, model, err
 }
 
@@ -82,4 +84,54 @@ func (g *Agents) available(ctx context.Context) (bool, error) {
 		return false, errors.New("查不到 AGY 备用号的周额度")
 	}
 	return true, nil
+}
+
+var (
+	quota   = regexp.MustCompile(`(?i)quota|hit your .*limit`)
+	resetIn = regexp.MustCompile(`Resets in (\w+)`)
+	resetAt = regexp.MustCompile(`(?:resets|try again at) ([^.({]+)`)
+)
+
+// SwitchAGY 只在额度耗尽且没动过工具时允许换号重开。
+type SwitchAGY struct{ error }
+
+func (s SwitchAGY) Unwrap() error { return s.error }
+
+// spent 把额度用完的英文提示换成一句中文，原话只进日志。别的错照旧。
+func (a *ACP) spent(err error, acted bool) error {
+	raw := err.Error()
+	if !quota.MatchString(raw) {
+		return err
+	}
+	log.Print(raw)
+	until := time.Unix(0, 0)
+	text := "额度用完了"
+	if m := resetIn.FindStringSubmatch(raw); m != nil {
+		if d, err := time.ParseDuration(m[1]); err == nil {
+			until = time.Now().Add(d)
+			text += until.Format("，1月2日 15:04 恢复")
+		}
+	} else if m := resetAt.FindStringSubmatch(raw); m != nil {
+		text += "，" + strings.TrimSpace(m[1]) + " 恢复"
+	}
+	if a.vendor != "agy" {
+		return errors.New(text)
+	}
+	g := a.agents
+	if _, err := os.Stat(g.backupHome()); os.IsNotExist(err) {
+		return errors.New(text)
+	} else if err != nil {
+		return err
+	}
+	if a.Backup {
+		g.backup.Store(until.UnixNano())
+		text = "AGY 备用号" + text
+	} else {
+		g.primary.Store(until.UnixNano())
+		text = "AGY 主号" + text
+	}
+	if !acted {
+		return SwitchAGY{errors.New(text)}
+	}
+	return errors.New(text)
 }

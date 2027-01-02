@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,15 +13,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
+
+var ErrUnsent = errors.New("QQ 消息尚未发出")
 
 type QQ struct {
 	requests[event]
+	self atomic.Int64
 	conn *websocket.Conn
 }
 
@@ -34,25 +37,16 @@ func (m Member) Name() string {
 	return cmp.Or(m.Card, m.Nickname, strconv.FormatInt(m.ID, 10))
 }
 
-// JobReport 只在进程里从群送到本人私聊。群里只回 Status。
-type JobReport struct {
-	Status, Detail string
-	From           *Inbox
-}
-
 type Message struct {
-	owner    bool
-	Report   *JobReport `json:"-"`
-	Notice   string     `json:"-"`
-	News     string     `json:"-"`
-	Outgoing string     `json:"-"` // 她主动说的话，只能从进程内排进来
-	Request  *Request   `json:"-"`
-	ID       int64      `json:"message_id"`
-	Group    int64      `json:"group_id"`
-	User     int64      `json:"user_id"`
-	Self     int64      `json:"self_id"`
+	Request  *Request      `json:"-"`
+	Notice   string        `json:"-"`
+	Mute     time.Duration `json:"-"`
+	ID       int64         `json:"message_id"`
+	Group    int64         `json:"group_id"`
+	User     int64         `json:"user_id"`
+	Self     int64         `json:"self_id"`
 	Sender   Member
-	Message  []Segment
+	Segments []Segment `json:"message"`
 }
 
 type Segment struct {
@@ -60,161 +54,10 @@ type Segment struct {
 	Data struct{ Text, QQ, ID, URL, Summary, Data string }
 }
 
-type exchange struct {
-	at      time.Time
-	count   int
-	counted bool
-}
-
-type Inbox struct {
-	Extra    *Inbox
-	Handling map[int64]bool // 仅分流记录已出队、尚未答完的群友
-	talking  int64
-	peers    map[int64]exchange
-	muted    time.Time
-	stop     context.CancelFunc
-	Gone     sync.Map // 对方撤回的消息号
-	Ready    chan struct{}
-	mu       sync.Mutex
-	queue    []Message
-	closed   bool
-}
-
-// 主会话正在回答时，另外一个人的明确 @ 可以走第二路。
-func (in *Inbox) Talking(user int64) {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	in.talking = user
-}
-
-func (in *Inbox) Answered(user int64) {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	if in.peers == nil {
-		in.peers = map[int64]exchange{}
-	}
-	peer := in.peers[user]
-	if !peer.counted || peer.count >= 3 || time.Since(peer.at) >= time.Minute {
-		peer.count = 0
-	}
-	peer.at, peer.counted = time.Now(), false
-	in.peers[user] = peer
-}
-
-// 对方发一串话只算一次。仅在她已经回复过、对方又快速接话时累计。
-func (in *Inbox) Repeating(user int64) bool {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	p, ok := in.peers[user]
-	if !ok {
-		return false
-	}
-	if p.count >= 3 {
-		return time.Since(p.at) < time.Minute
-	}
-	if p.counted || time.Since(p.at) >= 12*time.Second {
-		return false
-	}
-	p.count++
-	p.counted = true
-	in.peers[user] = p
-	return p.count >= 3
-}
-
-func (in *Inbox) Close(disconnected bool) {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	in.closed = true
-	// 断桥时取消当前回合，让主管进程及时重连。终端 EOF 仍等她说完。
-	if disconnected && in.stop != nil {
-		in.stop()
-	}
-	close(in.Ready)
-}
-
-func (in *Inbox) Text(user int64, name, text string) {
-	m := Message{User: user, Message: []Segment{{Type: "text"}}}
-	m.Sender.Nickname = name
-	m.Message[0].Data.Text = text
-	in.Push(m)
-}
-
-func (in *Inbox) Push(m Message) bool {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	if in.closed || m.Notice == "" && time.Now().Before(in.muted) {
-		return false
-	}
-	if !m.owner && in.talking != 0 && in.talking != m.User && slices.ContainsFunc(m.Message, func(s Segment) bool {
+func (m Message) MentionsSelf() bool {
+	return slices.ContainsFunc(m.Segments, func(s Segment) bool {
 		return s.Type == "at" && s.Data.QQ == strconv.FormatInt(m.Self, 10)
-	}) {
-		return in.Extra.Push(m)
-	}
-	in.queue = append(in.queue, m)
-	if len(in.queue) == 1 {
-		in.Ready <- struct{}{}
-	}
-	return true
-}
-
-// 读桥时就叫停正忙的那一轮，不能等模型或工具回来才处理禁言。
-func (in *Inbox) mute(d time.Duration) {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	in.muted = time.Now().Add(d)
-	if d > 0 && in.stop != nil {
-		in.stop()
-	}
-}
-
-func (in *Inbox) Start(stop context.CancelFunc) bool {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	in.stop = stop
-	return time.Now().After(in.muted)
-}
-
-func (in *Inbox) Finished() {
-	in.mu.Lock()
-	clear(in.Handling)
-	in.mu.Unlock()
-}
-
-func (in *Inbox) Has(user int64) bool {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	return in.Handling[user] || slices.ContainsFunc(in.queue, func(m Message) bool { return m.User == user }) || in.Extra != nil && in.Extra.Has(user)
-}
-
-// 群里本人和其他人分轮处理。私聊回报单独送，不能插到本人补话后面。
-func (in *Inbox) Take(prev []Message) (batch []Message) {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	if in.Handling != nil {
-		defer func() {
-			for _, m := range batch {
-				in.Handling[m.User] = true
-			}
-		}()
-	}
-	first := in.queue[0]
-	if len(prev) != 0 {
-		first = prev[0]
-	}
-	for i, m := range in.queue {
-		separate := (m.Notice != "" || first.Notice != "" || m.News != "" || first.News != "") && (len(prev) > 0 || i > 0)
-		if separate || m.owner != first.owner || (m.Report != nil) != (first.Report != nil) {
-			batch = in.queue[:i:i]
-			in.queue = in.queue[i:]
-			if !in.closed {
-				in.Ready <- struct{}{}
-			}
-			return batch
-		}
-	}
-	batch = in.queue
-	in.queue = nil
-	return batch
+	})
 }
 
 type event struct {
@@ -230,14 +73,15 @@ type event struct {
 	Meta          string `json:"meta_event_type"`
 	Interval      int64
 	Status        json.RawMessage // 心跳是对象，动作回执是字符串
-	Wording       string
 	Data          json.RawMessage
 }
 
 func Connect(url, token string) (*QQ, error) {
-	conn, _, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法连接 QQ 桥")
 	}
 	conn.SetReadLimit(8 << 20)
 	q := &QQ{conn: conn}
@@ -245,19 +89,22 @@ func Connect(url, token string) (*QQ, error) {
 	return q, nil
 }
 
-func (q *QQ) Listen(owner int64, bots []int64, in map[int64]*Inbox) error {
-	defer close(q.closed)
+func (q *QQ) Listen(route func(Message)) error {
 	defer q.conn.CloseNow()
+	defer close(q.closed)
 	var watchdog *time.Timer
 	for {
 		_, data, err := q.conn.Read(context.Background())
 		if err != nil {
-			return err
+			return errors.New("QQ 桥连接断开")
 		}
 		var e event
 		if err = json.Unmarshal(data, &e); err != nil {
-			log.Print(err)
+			log.Print("QQ 桥事件格式不对")
 			continue
+		}
+		if e.Self > 0 {
+			q.self.Store(e.Self)
 		}
 		if e.Post == "meta_event" {
 			if e.Meta == "heartbeat" && e.Interval > 0 {
@@ -276,47 +123,27 @@ func (q *QQ) Listen(owner int64, bots []int64, in map[int64]*Inbox) error {
 			q.answer(e.Echo, e)
 			continue
 		}
-		ch := in[e.Group]
-		if e.Post == "request" && e.RequestType == "group" && e.Flag != "" && e.Group > 0 && e.User > 0 &&
-			(e.Sub == "invite" || e.Sub == "add" && ch != nil) {
-			in[0].Push(Message{Request: &Request{e.Group, e.User, e.Sub, e.Flag, e.Comment}})
-			continue
-		}
-		if e.Post == "notice" && e.Notice == "group_ban" && e.Group > 0 && ch != nil &&
-			(e.User == e.Self || e.User == 0) {
-			ch.mute(time.Duration(e.Duration) * time.Second)
-			ch.Extra.mute(time.Duration(e.Duration) * time.Second)
-			if e.Duration > 0 {
-				ch.Push(Message{Notice: "stop"})
+		switch e.Post {
+		case "message":
+			if e.User != e.Self && e.User > 0 && e.Self > 0 && (e.Group == 0 && e.Kind == "private" || e.Group > 0 && e.Kind == "group") {
+				route(e.Message)
 			}
-			continue
-		}
-		if ch != nil && e.Group > 0 && e.Post == "notice" && e.Notice == "group_decrease" && e.User > 0 {
-			ch.Push(Message{Notice: "stop", User: e.User})
-			continue
-		}
-		if ch != nil && e.ID != 0 && (e.Notice == "group_recall" || e.Notice == "friend_recall") {
-			ch.Gone.Store(e.ID, true)
-			if ch.Extra != nil {
-				ch.Extra.Gone.Store(e.ID, true)
-				ch.Push(Message{Notice: "recall", ID: e.ID})
+		case "request":
+			if e.RequestType == "group" && e.Flag != "" && e.Group > 0 && e.User > 0 && (e.Sub == "invite" || e.Sub == "add") {
+				route(Message{Request: &Request{e.Group, e.User, e.Sub, e.Flag, e.Comment}})
 			}
-		}
-		if e.Post != "message" || e.User == e.Self || e.User == 0 || e.Self == 0 {
-			continue
-		}
-		if e.Group == 0 && (e.Kind != "private" || e.User != owner) {
-			continue
-		}
-		if e.Group != 0 && e.Kind != "group" {
-			continue
-		}
-		if ch == nil {
-			continue
-		}
-		if e.User == owner || !slices.Contains(bots, e.User) {
-			e.Message.owner = e.Group != 0 && e.User == owner
-			ch.Push(e.Message)
+		case "notice":
+			switch {
+			case e.Notice == "group_ban" && e.Group > 0 && (e.User == e.Self || e.User == 0):
+				route(Message{Group: e.Group, Notice: "mute", Mute: time.Duration(e.Duration) * time.Second})
+			case e.Notice == "group_decrease" && e.Group > 0 && e.User > 0:
+				if e.User == q.self.Load() {
+					e.User = 0 // 自己离群，结束全群约定
+				}
+				route(Message{Group: e.Group, User: e.User, Notice: "stop"})
+			case e.ID != 0 && (e.Group > 0 && e.Notice == "group_recall" || e.Group == 0 && e.Notice == "friend_recall"):
+				route(Message{Group: e.Group, User: e.User, Notice: "recall", ID: e.ID})
+			}
 		}
 	}
 }
@@ -325,15 +152,18 @@ func (q *QQ) action(ctx context.Context, name string, params object, out any) er
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	e, err := q.call(ctx, func(id int64) error {
-		return wsjson.Write(ctx, q.conn, object{"action": name, "params": params, "echo": id})
+		return q.write(ctx, name, params, id)
 	})
 	if err != nil {
 		return err
 	}
 	if string(e.Status) != `"ok"` {
-		return fmt.Errorf("%s: %s %s", name, e.Status, e.Wording)
+		return fmt.Errorf("QQ 桥未完成 %s", name)
 	}
-	return json.Unmarshal(e.Data, out)
+	if err := json.Unmarshal(e.Data, out); err != nil {
+		return fmt.Errorf("QQ 桥返回的 %s 数据格式不对", name)
+	}
+	return nil
 }
 
 // GroupNames 只给她看已开启聊天的群名，编号和配置顺序一致。
@@ -375,7 +205,23 @@ func (q *QQ) Review(ctx context.Context, r Request, approve bool) error {
 }
 
 func (q *QQ) Typing(ctx context.Context, owner int64) error {
-	return wsjson.Write(ctx, q.conn, object{"action": "set_input_status", "params": object{"user_id": owner, "event_type": 1}})
+	return q.write(ctx, "set_input_status", object{"user_id": owner, "event_type": 1}, 0)
+}
+
+func (q *QQ) write(ctx context.Context, name string, params object, id int64) error {
+	frame := object{"action": name, "params": params}
+	if id != 0 {
+		frame["echo"] = id
+	}
+	data, err := json.Marshal(frame)
+	if err = cmp.Or(ctx.Err(), err); err != nil {
+		// 写入前的失败才能证明没有发出。
+		return errors.Join(ErrUnsent, err)
+	}
+	if err := q.conn.Write(ctx, websocket.MessageText, data); err != nil {
+		return cmp.Or(ctx.Err(), fmt.Errorf("QQ 桥写入 %s 失败", name))
+	}
+	return nil
 }
 
 // Part 是要发出去的一段。
@@ -406,6 +252,9 @@ func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ..
 		_, err := fmt.Println(text)
 		return 0, err
 	}
+	if len(parts) == 0 {
+		parts = []Part{Text(text)}
+	}
 	if group == 0 {
 		return q.deliver(ctx, "send_private_msg", object{"user_id": owner, "message": parts})
 	}
@@ -413,7 +262,23 @@ func (q *QQ) Send(ctx context.Context, group, owner int64, text string, parts ..
 }
 
 // Fold 把几段话合成一张聊天记录。私聊只发给本人。
-func (q *QQ) Fold(ctx context.Context, group, owner, self int64, name string, texts []string) (int64, error) {
+func (q *QQ) Fold(ctx context.Context, group, owner int64, name string, texts []string) (int64, error) {
+	if q == nil {
+		_, err := fmt.Println(strings.Join(texts, "\n\n"))
+		return 0, err
+	}
+	self := q.self.Load()
+	if self <= 0 {
+		var bot Member
+		if err := q.action(ctx, "get_login_info", object{}, &bot); err != nil {
+			return 0, errors.Join(ErrUnsent, err)
+		}
+		if bot.ID <= 0 {
+			return 0, fmt.Errorf("%w：缺少机器人账号", ErrUnsent)
+		}
+		self = bot.ID
+		q.self.Store(self)
+	}
 	var nodes []Part
 	for _, text := range texts {
 		nodes = append(nodes, Part{"node", object{"user_id": self, "nickname": name, "content": []Part{Text(text)}}})
@@ -468,7 +333,7 @@ func (q *QQ) content(ctx context.Context, m Message, people map[int64]Member, le
 	c.ID, c.User, c.Self = m.ID, m.User, m.Self
 	m.Sender.ID = m.User
 	c.Name = m.Sender.Name()
-	for _, s := range m.Message {
+	for _, s := range m.Segments {
 		switch s.Type {
 		case "text":
 			c.Written += s.Data.Text + "\n"
@@ -599,7 +464,7 @@ func (q *QQ) Picture(ctx context.Context, group, user, id int64) ([]byte, error)
 		return nil, err
 	}
 	if m.User == user {
-		for _, s := range slices.Backward(m.Message) {
+		for _, s := range slices.Backward(m.Segments) {
 			if s.Type == "image" {
 				b, err := Image(ctx, s.Data.URL)
 				return b.Data, err
@@ -624,6 +489,10 @@ func Image(ctx context.Context, url string) (Block, error) {
 	if resp.StatusCode != 200 {
 		return Block{}, fmt.Errorf("图片: %s", resp.Status)
 	}
-	data, err := io.ReadAll(resp.Body)
+	const maxImage = 8 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImage+1))
+	if len(data) > maxImage {
+		return Block{}, errors.New("图片超过 8 MiB")
+	}
 	return Block{Type: "image", MIME: http.DetectContentType(data), Data: data}, err
 }

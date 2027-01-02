@@ -20,5 +20,6 @@
     },
     "additionalProperties": false
   },
+  "requires": ["network", "storage"],
   "audience": "everyone"
 }

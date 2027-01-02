@@ -2,9 +2,11 @@ package mind
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/sbot5/soyo/internal/capabilities"
@@ -22,14 +24,18 @@ var NextDream = func() time.Duration {
 }
 
 // 用副本，临时会话和这一天的原文不挤掉正在聊的那一轮。
-func (c Chat) dream() error {
+func (main *Chat) dream() error {
+	c := *main
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	history, err := memory.Recent(filepath.Join(c.Home, "journal"), 2000, time.Now().Add(-24*time.Hour))
-	c.history = history[c.Group]
-	if c.Group != 0 {
-		c.history.Lines = slices.DeleteFunc(c.history.Lines, c.Room.View().Hides)
+	if !c.in.Start(cancel) {
+		return nil
 	}
+	ctx, stop := c.watch(ctx, true)
+	defer stop()
+	history, err := memory.Recent(filepath.Join(c.Home, "journal"), 2000, time.Now().Add(-24*time.Hour))
+	c.history, c.state, c.Used, c.Seen = history[c.Group], Session{}, nil, nil
+	c.forget()
 	if err != nil || len(c.history.Lines) == 0 {
 		return err
 	}
@@ -37,27 +43,68 @@ func (c Chat) dream() error {
 	if err != nil {
 		return err
 	}
-	tools := capabilities.Memory(c.Group == 0)
+	tools := c.memoryTools(true)
 	if c.Group != 0 {
-		c.groupMemory(tools, true)
 		persona = append(persona, company+"\n先整理本群事实，habit 只写适合在聊天中使用的相处方式。只取当事人的直接发言，不替人订约，不重记已结束的事。最后有想反思的，用 remember 的 action=reflect 加 source 读这个人的旧日记。读后只可写 diary，保留或修正看法都行。\n"...)
 	}
-	c.MCP.Publish(ctx, tools)
-	persona = withTools(persona, tools)
 	index, err := c.Index()
 	if err != nil {
 		return err
 	}
-	acp, model, err := c.Agents.Route(ctx, c.Heavy, c.role(), c.Models["codex"], nil)
-	if err != nil {
-		return err
-	}
-	c.acp = acp
-	c.state = Session{}
-	if c.state.ID, err = c.acp.Open(ctx, "", c.Dir, model, c.endpoint(), persona); err != nil {
-		return err
-	}
+	c.private = nil
 	text, _ := c.unread()
-	_, _, err = c.prompt(ctx, []infra.Block{{Type: "text", Text: index + c.company(true) + text}}, false, func(context.Context, string) error { return nil })
+	_, err = c.consult(ctx, c.Heavy, withTools(persona, tools), index+c.company(true)+text, tools)
 	return err
+}
+
+// 只在临时 Chat 上运行，回访不公布工具。执行过任何调用后不换号重放。
+func (c *Chat) consult(ctx context.Context, model string, persona []byte, text string, tools []capabilities.Tool, images ...[]byte) (string, error) {
+	mcp, closeEndpoint := c.bot.server.Open()
+	defer closeEndpoint()
+	c.MCP, c.private = mcp, nil
+	if len(tools) == 0 {
+		empty, stop := context.WithCancel(ctx)
+		stop()
+		mcp.Publish(empty, nil)
+	} else {
+		mcp.Publish(ctx, tools)
+	}
+	var spent *infra.ACP
+	for {
+		acp, chosen, err := c.Agents.Route(ctx, model, c.role, c.Models["codex"], spent)
+		if err != nil {
+			return "", err
+		}
+		c.acp = acp
+		c.state.ID, err = acp.Open(ctx, "", c.Dir, chosen, mcp.URL, persona)
+		if err != nil {
+			return "", err
+		}
+		var answer strings.Builder
+		acted := false
+		if len(tools) == 0 {
+			blocks := []infra.Block{{Type: "text", Text: text}}
+			for _, img := range images {
+				blocks = append(blocks, infra.Block{Type: "image", MIME: http.DetectContentType(img), Data: img})
+			}
+			_, err = acp.Prompt(ctx, c.state.ID, blocks, func(string, bool) { acted = true }, func(s string) { answer.WriteString(s) })
+		} else {
+			done := quiet(ctx, acp, c.state.ID, text)
+		wait:
+			for {
+				select {
+				case err = <-done:
+					break wait
+				case call := <-mcp.Calls:
+					acted = true
+					call.Reply <- c.serve(ctx, call, false)
+				}
+			}
+		}
+		if _, ok := errors.AsType[infra.SwitchAGY](err); ok && !acted && answer.Len() == 0 {
+			spent = acp
+			continue
+		}
+		return answer.String(), err
+	}
 }

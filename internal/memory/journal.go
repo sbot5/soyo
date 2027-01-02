@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -18,7 +21,8 @@ type Line struct {
 	Called      bool     `json:",omitempty"` // 是对她说的
 	Status      string   `json:",omitempty"`
 	ID          int64    `json:",omitempty"` // QQ 的消息号，对方撤回时靠它找
-	ImageFor    int64    `json:",omitempty"` // 直接附图的人，或这张绘图的请求人。原图不落盘
+	ImageFor    int64    `json:",omitempty"` // 直接附图的人，或这张返回图片的请求人。原图不落盘
+	QuoteLen    int      `json:",omitempty"`
 	Reply       int64    `json:",omitempty"`
 	Sources     []int64  `json:",omitempty"`
 	Indirect    bool     `json:",omitempty"`
@@ -29,8 +33,16 @@ func (l Line) file(dir string) string {
 	return filepath.Join(dir, l.Time.Format("2006-01-02")+".jsonl")
 }
 
-func (l Line) Append(dir string) error {
-	f, err := os.OpenFile(l.file(dir), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+// 日志按天混写各聊天。覆盖时和追加、检索互斥，保留其他记录的偏移与文件身份。
+var journal sync.RWMutex
+
+func (n Notes) Append(l Line) error {
+	journal.Lock()
+	defer journal.Unlock()
+	if n.Room.View().Recalled(l) {
+		return nil
+	}
+	f, err := os.OpenFile(l.file(filepath.Join(n.Home, "journal")), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -38,27 +50,75 @@ func (l Line) Append(dir string) error {
 	return json.NewEncoder(f).Encode(l)
 }
 
-// Erase 抹掉这一行。别的聊天正在往后追加，所以只在原处盖成空的，不重写文件。
-func (l Line) Erase(dir string) error {
-	line, err := json.Marshal(l)
+// Erase 不依赖近期窗口、日期或重新编码后的字节顺序。引用正文与回复分开处理。
+func (n Notes) Erase(id int64) error {
+	journal.Lock()
+	defer journal.Unlock()
+	files, err := filepath.Glob(filepath.Join(n.Home, "journal", "*.jsonl"))
 	if err != nil {
 		return err
 	}
-	all, err := os.ReadFile(l.file(dir))
-	if err != nil {
-		return err
+	for _, path := range files {
+		if e := erase(path, n.Group, id); e != nil {
+			err = errors.Join(err, e)
+		}
 	}
-	at := bytes.Index(all, line)
-	if at < 0 {
-		return fmt.Errorf("记录里找不到消息 %d", l.ID)
+	if n.Group == 0 {
+		err = errors.Join(err, n.removeSource(id))
 	}
-	f, err := os.OpenFile(l.file(dir), os.O_WRONLY, 0)
+	return err
+}
+
+func erase(path string, group, id int64) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = f.WriteAt(append([]byte("{}"), bytes.Repeat([]byte(" "), len(line)-2)...), int64(at))
-	return err
+	reader := bufio.NewReader(f)
+	var at int64
+	needle := strconv.AppendInt(nil, id, 10)
+	for {
+		row, e := reader.ReadBytes('\n')
+		if e != nil && e != io.EOF {
+			return e
+		}
+		if len(row) == 0 {
+			return err
+		}
+		if !bytes.Contains(row, needle) {
+			at += int64(len(row))
+			continue
+		}
+		raw := bytes.TrimSuffix(row, []byte("\n"))
+		var l Line
+		if u := json.Unmarshal(raw, &l); u != nil {
+			err = errors.Join(err, u)
+		} else if l.Group == group && (l.ID == id || l.Reply == id || (l.User <= 0 || l.QuoteLen > 0) && slices.Contains(l.Sources, id)) {
+			clean := []byte("{}")
+			if l.ID != id && l.User > 0 && l.QuoteLen > 0 {
+				text := []rune(l.Text)
+				l.Text = string(text[min(l.QuoteLen, len(text)):])
+				l.Reply, l.QuoteLen, l.Indirect = 0, 0, true
+				l.Sources = nil
+				clean, e = json.Marshal(l)
+				if e != nil {
+					return e
+				}
+			}
+			if len(clean) > len(raw) {
+				return io.ErrShortBuffer
+			}
+			copy(raw, clean)
+			for i := len(clean); i < len(raw); i++ {
+				raw[i] = ' '
+			}
+			if _, e = f.WriteAt(raw, at); e != nil {
+				return e
+			}
+		}
+		at += int64(len(row))
+	}
 }
 
 const referenceAge = 3 * time.Hour
@@ -87,8 +147,8 @@ func (h *History) Add(l Line, limit int) {
 	h.Older = append(h.Older, old)
 }
 
-// 聊天里只认请求人自己的直接附图和给他画的图。
-func (h History) Drawings(user int64) (original, result Line) {
+// 聊天里只认请求人自己的直接附图和给他返回的图。
+func (h History) References(user int64) (original, result Line) {
 	for _, rows := range [][]Line{h.Older, h.Lines} {
 		for _, l := range rows {
 			if l.ImageFor != user || !l.Available() {
@@ -106,6 +166,8 @@ func (h History) Drawings(user int64) (original, result Line) {
 
 // Recent 取每个聊天最近 limit 条，只翻最近七个有记录的日子。
 func Recent(dir string, limit int, since time.Time) (map[int64]History, error) {
+	journal.RLock()
+	defer journal.RUnlock()
 	files, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 	if err != nil {
 		return nil, err

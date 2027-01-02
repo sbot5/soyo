@@ -1,0 +1,4 @@
+[
+  {"input": {"text": "你好。"}, "want": ["你好。"], "files": ["record"]},
+  {"input": {"text": "还有 12 分钟。"}, "want": ["还有 12 分钟。"], "files": ["record"]}
+]

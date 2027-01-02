@@ -15,5 +15,6 @@
     ],
     "additionalProperties": false
   },
+  "requires": ["local-model:SOYO_TTS", "read:SOYO_TTS/model", "read:SOYO_TTS/data/chat.wav", "read:SOYO_TTS/data/chat.txt"],
   "audience": "everyone"
 }

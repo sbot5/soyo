@@ -1,6 +1,8 @@
 #!/bin/zsh -f
 # A version is a directory containing soyo and release.json. The initial build lives in bin itself.
-cd ${SOYO_HOME:-$HOME/soyo}/bin || exit 1
+SOYO_HOME=${SOYO_HOME:-$HOME/soyo}
+export SOYO_HOME=${SOYO_HOME:a}
+cd "$SOYO_HOME/bin" || exit 1
 export SOYO_RUN=1 PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin"
 [[ -L current ]] || ln -s . current || exit 1
 exec 3<&0

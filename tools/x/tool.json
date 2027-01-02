@@ -10,5 +10,6 @@
     "required": ["action"],
     "additionalProperties": false
   },
+  "requires": ["network"],
   "audience": "everyone"
 }

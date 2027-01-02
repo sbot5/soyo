@@ -1,11 +1,12 @@
 package mind
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"mime"
 	"os"
@@ -20,33 +21,68 @@ import (
 )
 
 type Session struct {
-	ID, Hash string
-	Read     time.Time // 这之前的原文她都看过
-	Input    int       // 上一轮喂进去多少 token
+	Rewound           bool `json:",omitempty"`
+	ID, Hash          string
+	Read              time.Time // 这之前的原文她都看过
+	Input             int       // 上一轮喂进去多少 token
+	Hidden            int
+	Prior             []int64 `json:",omitempty"`
+	Batch             []int64
+	MessageID, Cursor string
+	Before            time.Time
+	PreviousInput     int
 }
 
 type Sessions struct {
 	mu     sync.Mutex
 	file   string
-	jobs   []*job
-	nextID int
-	active sync.Map // 同名工具只允许一单在复现或开发
-	owners int
-	free   chan struct{} // 本人插单结束时唤醒自主开发
 	Chats  map[int64]Session
 	Models map[int64]string // 本人给哪个聊天换过模型，没换过的照 config.json
 }
 
-func Load(home string) (*Sessions, error) {
+func Load(home string, owner int64) (*Sessions, error) {
 	s := &Sessions{file: filepath.Join(home, "sessions.json"), Chats: map[int64]Session{}, Models: map[int64]string{}}
-	data, err := os.ReadFile(s.file)
-	if os.IsNotExist(err) {
-		return s, nil
+	if err := loadJSON(s.file, s); err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
+	// 会话可丢弃，数据目录的归属须在清空会话、回退旧程序后仍然有效。
+	path := filepath.Join(home, "owner.id")
+	id := fmt.Sprintln(owner)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err == nil {
+		_, err = f.WriteString(id)
+		return s, errors.Join(err, f.Close())
+	}
+	if !os.IsExist(err) {
+		return nil, err
+	}
+	data, err := capabilities.ReadTrusted(path)
 	if err != nil {
 		return nil, err
 	}
-	return s, json.Unmarshal(data, s)
+	if string(data) != id {
+		return nil, errOwner
+	}
+	return s, nil
+}
+
+func loadJSON(path string, value any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, value)
+}
+
+func saveJSON(path string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(path+".tmp", data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
 }
 
 // Edit 改完就落盘。
@@ -54,14 +90,7 @@ func (s *Sessions) Edit(change func()) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	change()
-	data, err := json.Marshal(s)
-	if err != nil {
-		return err
-	}
-	if err = os.WriteFile(s.file+".tmp", data, 0600); err != nil {
-		return err
-	}
-	return os.Rename(s.file+".tmp", s.file)
+	return saveJSON(s.file, s)
 }
 
 // save 换上新的会话状态，并记到盘上。
@@ -77,40 +106,39 @@ func (c *Chat) save(state Session) error {
 func (c *Chat) using() string {
 	c.Sessions.mu.Lock()
 	defer c.Sessions.mu.Unlock()
-	return cmp.Or(c.Sessions.Models[c.Group], c.Model)
+	if chosen := c.Sessions.Models[c.Group]; c.Models[chosen] != "" {
+		return chosen
+	}
+	return c.Model
 }
 
-func (c *Chat) role() string {
-	if c.Group == 0 {
-		return infra.Owner
-	}
-	return infra.Guest
-}
+// 进程按档案隔离。群聊只有搜索和本轮的工具，工作会话不接聊天工具。
+var (
+	guestProfile = infra.Profile{Name: "guest", Search: true, MCP: true, Instructions: "你在 QQ 群里聊天，照给你的人格来。\n"}
+	ownerProfile = infra.Profile{Name: "owner", Files: infra.FullAccess, Shell: true, Search: true, MCP: true}
+	lifeProfile  = infra.Profile{Name: "life", Files: infra.IsolatedHome, Shell: true, Search: true, MCP: true, CodexOnly: true}
+)
 
 // 生活笔记可以由她自己改，只读生活目录下的文件。
 func lifeNote(home, name string) ([]byte, error) {
-	root, err := os.OpenRoot(filepath.Join(home, "life"))
+	f, err := os.OpenInRoot(filepath.Join(home, "life"), name)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	data, err := root.ReadFile(name)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	return data, err
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
-func (c *Chat) character() ([]byte, error) {
-	soul, err := os.ReadFile(filepath.Join(c.Home, "mind/soul.md"))
+func character(home string, life bool) ([]byte, error) {
+	soul, err := os.ReadFile(filepath.Join(home, "mind/soul.md"))
 	if err != nil {
 		return nil, err
 	}
-	if c.Life != "" {
-		self, err := lifeNote(c.Home, "self.md")
+	if life {
+		self, err := lifeNote(home, "self.md")
 		if err != nil {
 			return nil, err
 		}
@@ -126,7 +154,7 @@ func (c *Chat) persona() ([]byte, error) {
 	if c.Group == 0 {
 		place = "owner.md"
 	}
-	soul, err := c.character()
+	soul, err := character(c.Home, c.Life != "")
 	if err != nil {
 		return nil, err
 	}
@@ -141,36 +169,44 @@ func (c *Chat) persona() ([]byte, error) {
 func (c *Chat) warm() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	if !c.in.Start(cancel) {
+		return nil
+	}
 	c.Sessions.mu.Lock()
 	c.state = c.Sessions.Chats[c.Group]
 	c.Sessions.mu.Unlock()
-	if c.idle() || c.state.Read.IsZero() { // 没用过的会话，那边不会留着
+	if c.idle() || c.state.Read.IsZero() && !c.state.Rewound {
 		c.state = Session{}
 	}
 	return c.prepare(ctx, nil)
 }
 
+func (c *Chat) discover(cfg *Config) []capabilities.Tool {
+	tools, err := cfg.Discover(c.Group == 0)
+	if err != nil {
+		issue := err.Error()
+		if prev := c.bot.toolIssue.Swap(&issue); prev == nil || *prev != issue {
+			c.bot.privateInbox().Push(message{Outgoing: "已隔离异常工具，其他功能照常使用。" + capabilities.Clip(issue)})
+		}
+	} else {
+		c.bot.toolIssue.Store(nil)
+	}
+	return tools
+}
+
 // 平时一直续同一个会话。没有会话、人格、工具或模型变了、聊得太长、接不上，就新开一个，带上最近的原文。
 func (c *Chat) prepare(ctx context.Context, spent *infra.ACP) error {
-	installation.RLock()
-	tools, err := capabilities.Discover(c.Tools, c.Group == 0)
-	installation.RUnlock()
-	if err != nil {
-		return err
-	}
-	c.groupMemory(tools, false)
+	cfg := c.config()
+	tools := c.discover(cfg)
+	tools = append(c.memoryTools(false), tools...)
 	if c.Primary == nil {
-		tools = append(tools, c.hands()...)
-		tools = append(tools, c.fault())
+		tools = append(tools, c.ownerTools()...)
+		tools = append(tools, c.bot.fault(c.Group))
 	} else {
 		// 分流只接当事人的取消请求，不能写新记忆或派活。
 		tools = slices.DeleteFunc(tools, func(t capabilities.Tool) bool { return t.Audience == "owner" })
 	}
-	alive := ctx
-	if c.Group == 0 {
-		alive = context.Background() // 转到后台的活，过了这一轮还要用工具
-	}
-	c.MCP.Publish(alive, tools)
+	c.MCP.Publish(ctx, tools)
 	persona, err := c.persona()
 	if err != nil {
 		return err
@@ -199,32 +235,37 @@ func (c *Chat) prepare(ctx context.Context, spent *infra.ACP) error {
 		}
 	}
 	persona = withTools(persona, tools)
-	acp, model, err := c.Agents.Route(ctx, c.Models[c.using()], c.role(), c.Models["codex"], spent)
+	acp, model, err := c.Agents.Route(ctx, c.Models[c.using()], c.role, c.Models["codex"], spent)
 	if err != nil {
 		return err
 	}
 	fresh := acp != c.acp // 进程是新起的，原来的会话要先接回来
 	c.acp, c.active = acp, model
-	hash := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(persona, "%s/%d", model, len(c.Room.View().Hidden))))
+	hidden := len(c.Room.View().Hidden)
+	var revision int64
+	if c.Group != 0 {
+		revision = c.bot.privateInbox().room.View().PublicRevision
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(persona, "%s/%d", model, revision)))
 	if acp.Backup {
 		hash = "backup/" + hash
 		c.active += "（备用号）"
 	}
-	if c.state.ID != "" && c.state.Hash == hash && c.state.Input <= 60000 {
-		if !fresh {
+	if c.state.ID != "" && c.state.Hash == hash && c.state.Hidden == hidden && c.state.Input <= 60000 {
+		if !fresh && !acp.NeedsResume(c.state.ID) {
 			return nil
 		}
-		if _, err := acp.Open(ctx, c.state.ID, c.Dir, model, c.endpoint(), persona); err == nil {
+		if _, err := acp.Open(ctx, c.state.ID, c.Dir, model, c.MCP.URL, persona); err == nil {
 			return nil
 		} else {
 			log.Printf("聊天 %d 接不上原来的会话: %v", c.Group, err)
 		}
 	}
-	id, err := acp.Open(ctx, "", c.Dir, model, c.endpoint(), persona)
+	id, err := acp.Open(ctx, "", c.Dir, model, c.MCP.URL, persona)
 	if err != nil {
 		return err
 	}
-	return c.save(Session{ID: id, Hash: hash})
+	return c.save(Session{ID: id, Hash: hash, Hidden: hidden})
 }
 
 const manners = `查资料通常两三次就够，内置搜索和联网查询合计最多四次。线索重复、查不到或收到停止查询的提示，就用已有信息直接回答，没查实的直说，别换工具接着搜。
@@ -251,4 +292,34 @@ func withTools(persona []byte, tools []capabilities.Tool) []byte {
 		persona = fmt.Appendf(persona, "- %s：%s%s%s\n", t.Name, who, t.Description, t.Input)
 	}
 	return persona
+}
+
+// 回退只改模型上下文和本地游标。先使旧存档失效，异常中断也不能续回原文。
+func (c *Chat) withdraw(ctx context.Context, id int64) error {
+	c.forget()
+	s := c.state
+	if s.ID == "" || s.Hidden == len(c.Room.View().Hidden) {
+		return nil
+	}
+	older := slices.Contains(s.Prior, id)
+	if c.Group != 0 && !older && !slices.Contains(s.Batch, id) && s.Hidden+1 == len(c.Room.View().Hidden) && len(s.Batch)+len(s.Prior) > 0 {
+		s.Hidden++
+		return c.save(s)
+	}
+	if err := c.save(Session{}); err != nil {
+		return err
+	}
+	if older || c.acp == nil || s.Cursor == "" || s.Hidden+1 != len(c.Room.View().Hidden) || !slices.Contains(s.Batch, id) {
+		return nil
+	}
+	if msg, cur := c.acp.Turn(s.ID); msg != s.MessageID || cur != s.Cursor {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := c.acp.Rewind(ctx, s.ID, s.Cursor); err != nil {
+		log.Printf("聊天 %d 回退失败，下轮重建：%v", c.Group, err)
+		return nil
+	}
+	return c.save(Session{Rewound: true, Prior: s.Prior, ID: s.ID, Hash: s.Hash, Read: s.Before, Input: s.PreviousInput, Hidden: s.Hidden + 1})
 }

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,28 +58,50 @@ type packet struct {
 	ID     json.RawMessage
 	Method string
 	Error  *struct {
+		Code    int
 		Message string
 		Data    json.RawMessage
 	}
-	Result *struct{ SessionID, StopReason string }
+	Result *struct {
+		ProtocolVersion                  int
+		ConfigOptions                    []struct{ ConfigID, Category string }
+		SessionID, StopReason, MessageID string
+	}
 	Params struct {
 		SessionID string
-		Update    struct {
-			SessionUpdate, Title, Kind string
-			Content                    json.RawMessage
-			Used                       int
+		Update    update
+		Subject   struct {
+			Type     string
+			ToolCall struct{ Name string }
 		}
 		ToolCall struct{ Name string }
 		Options  []struct{ Kind, OptionID string }
 	}
 }
 
+type update struct {
+	SessionUpdate, Name, Title, Kind, MessageID, ToolCallID, SessionID, CursorID string
+	Content, State, Capabilities, Used                                           json.RawMessage
+	Anchor                                                                       struct{ Type, MessageID, Position string }
+	Background                                                                   []json.RawMessage
+	StopReason                                                                   string
+	Error                                                                        *struct{ Message string }
+}
+
+// Claude 的 WebSearch 报为 fetch，展示标题带查询词。MCP 查询由聊天入口单独计数。
+func (u update) search() bool {
+	return !strings.HasPrefix(u.Title, "MCP ") && (u.Name == "WebSearch" || u.Kind == "search" || u.Title == "WebSearch" || u.Title == "search_web")
+}
+
 type reply struct {
-	text  strings.Builder
-	acted bool
-	used  int // 会话现在有多长
-	doing func(string, bool)
-	said  func(string)
+	mu      sync.Mutex
+	ctx     context.Context
+	request int64
+	text    strings.Builder
+	acted   bool
+	used    int // 会话现在有多长
+	doing   func(string, bool)
+	said    func(string)
 }
 
 func (r *reply) flush() {
@@ -90,27 +111,19 @@ func (r *reply) flush() {
 	r.text.Reset()
 }
 
-// 一个会话能动什么。
-const (
-	Guest  = "guest"  // 上网查，用她自己的工具，碰不到这台机器
-	Owner  = "owner"  // 跑命令、改文件，都不再问，也用她自己的工具
-	Life   = "life"   // 她自己的生活和项目，独立于聊天与后台工单
-	Work   = "work"   // 跟 Owner 一样放开，但没有她的工具，后台干活用
-	Core   = "core"   // 只写这次核心改动的工作区
-	Review = "review" // 只读交付的差异和实跑记录
-	Plan   = "plan"   // 只读眼前这份代码，给 Neon 出方案
-)
-
 // ACP 是一家模型的一个进程，一家一种权限一个。
 type ACP struct {
 	requests[packet]
-	vendor, role string
-	agents       *Agents
-	Backup       bool
-	writer       *json.Encoder
-	writing      sync.Mutex
-	opening      sync.Mutex
-	replies      sync.Map
+	vendor   string
+	access   Profile
+	agents   *Agents
+	Backup   bool
+	writer   *json.Encoder
+	writing  sync.Mutex
+	opening  sync.Mutex
+	replies  sync.Map
+	v2       atomic.Bool
+	sessions sync.Map // 根及其子会话 ID → 同一 session
 }
 
 type object map[string]any
@@ -128,16 +141,19 @@ type seat struct {
 	acp *ACP
 }
 
-func (g *Agents) Get(model, role string) (*ACP, error) {
-	return g.get(model, role, false)
+func (g *Agents) Get(model string, access Profile) (*ACP, error) {
+	return g.get(model, access, false)
 }
 
-func (g *Agents) get(model, role string, backup bool) (*ACP, error) {
-	a := &ACP{vendor: vendor(model), role: role, agents: g, Backup: backup}
-	key := a.vendor + role
-	if backup {
-		key += "/backup"
+func (g *Agents) get(model string, access Profile, backup bool) (*ACP, error) {
+	if access.CodexOnly && vendor(model) != "codex" {
+		return nil, errors.New("该权限配置需要 Codex")
 	}
+	key := struct {
+		vendor  string
+		profile Profile
+		backup  bool
+	}{vendor(model), access, backup}
 	v, _ := g.seats.LoadOrStore(key, &seat{})
 	s := v.(*seat)
 	s.Lock()
@@ -149,12 +165,13 @@ func (g *Agents) get(model, role string, backup bool) (*ACP, error) {
 			return s.acp, nil
 		}
 	}
+	a := &ACP{vendor: key.vendor, access: access, agents: g, Backup: backup}
 	a.closed = make(chan struct{})
-	err := a.start(g.Home)
-	if err == nil {
-		s.acp = a
+	if err := a.start(g.Home); err != nil {
+		return nil, err
 	}
-	return a, err
+	s.acp = a
+	return a, nil
 }
 
 func vendor(model string) string {
@@ -175,8 +192,8 @@ func (a *ACP) start(home string) error {
 		cmd = exec.Command(filepath.Join(bin, "claude-agent-acp"))
 	case "codex":
 		dir := filepath.Join(home, "codex")
-		if a.role == Life || a.role == Core || a.role == Review {
-			dir = filepath.Join(home, "codex-"+a.role)
+		if a.access.Files != FullAccess {
+			dir = filepath.Join(home, "codex-"+a.access.Name)
 		}
 		config, err := a.codex(dir)
 		if err != nil {
@@ -189,10 +206,10 @@ func (a *ACP) start(home string) error {
 			return err
 		}
 		args := []string{"acp", "--disable-telemetry", "--include-default-customizations=false"}
-		if a.role == Guest || a.role == Plan {
+		if !a.access.Shell {
 			args = append(args, "--sandbox")
 		}
-		cmd = exec.Command("agy", append(args, "--agent", "soyo-"+a.role)...)
+		cmd = exec.Command("agy", append(args, "--agent", "soyo-"+a.access.Name)...)
 		if a.Backup {
 			cmd.Env = append(os.Environ(), "HOME="+a.agents.backupHome())
 		}
@@ -217,144 +234,83 @@ func (a *ACP) start(home string) error {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if _, err = a.request(ctx, "initialize", object{
-		"protocolVersion": 1, "clientCapabilities": object{"session": object{"notices": object{}}}, // 声明了这个，Claude 那边的旁白才不混进她的话里
-	}); err != nil {
+	if err = a.initialize(ctx); err != nil {
 		cmd.Process.Kill()
 	}
 	return err
 }
 
-func coreProfile(dir string) error {
-	// 候选代码由受限试跑进程执行，开发模型只交付工作树的文件。
-	profile := fmt.Sprintf(`default_permissions = "soyo-core"
-approval_policy = "never"
-[permissions.soyo-core.filesystem]
-":minimal" = "read"
-"/opt/homebrew" = "read"
-%q = "deny"
-[permissions.soyo-core.filesystem.":workspace_roots"]
-"." = "write"
-".git" = "deny"
-`, filepath.Dir(dir))
-	return os.WriteFile(filepath.Join(dir, "config.toml"), []byte(profile), 0600)
-}
-
-// 生活保留终端和网络，启动文件和宿主 Git 配置不可改。
-func lifeProfile(dir string) error {
-	home := filepath.Dir(dir)
-	profile := fmt.Sprintf(`default_permissions = "soyo-life"
-approval_policy = "never"
-[permissions.soyo-life.filesystem]
-":root" = "read"
-":tmpdir" = "write"
-":slash_tmp" = "write"
-"~/.codex" = "deny"
-"~/.ssh" = "deny"
-"~/.gemini" = "deny"
-"~/.claude" = "deny"
-"~/.config/gh" = "read"
-"~/Library/Keychains" = "deny"
-%q = "deny"
-%q = "write"
-%q = "read"
-[permissions.soyo-life.network]
-enabled = true
-`, home, filepath.Join(home, "life"), filepath.Join(home, "repo"))
-	return os.WriteFile(filepath.Join(dir, "config.toml"), []byte(profile), 0600)
-}
-
-// codex 给 Codex 单独一个家，只借本人的登录，不带进本人的钩子、MCP 和全局说明。
-func (a *ACP) codex(dir string) ([]byte, error) {
-	user, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
-	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	for _, name := range []string{"auth.json", "auth.lock"} {
-		if err = os.Symlink(filepath.Join(user, ".codex", name), filepath.Join(dir, name)); err != nil && !os.IsExist(err) {
-			return nil, err
-		}
-	}
-	if a.role == Core {
-		if err := coreProfile(dir); err != nil {
-			return nil, err
-		}
-	} else if a.role == Life {
-		if err := lifeProfile(dir); err != nil {
-			return nil, err
-		}
-	}
-	config := object{"web_search": "live", "project_doc_fallback_filenames": []string{"CLAUDE.md"}}
-	if a.role == Core || a.role == Review {
-		config["web_search"] = "disabled"
-	}
-	if a.role == Guest {
-		// 底子换成一句话，不然它总当自己在写代码。能碰到本机的开关全关，越界一律不问直接拒。
-		base := filepath.Join(dir, "guest.md")
-		if err = os.WriteFile(base, []byte("你在 QQ 群里聊天，照给你的人格来。\n"), 0600); err != nil {
-			return nil, err
-		}
-		config["model_instructions_file"] = base
-	}
-	if a.role == Guest || a.role == Review {
-		off := object{}
-		for name := range strings.FieldsSeq("shell_tool unified_exec apps plugins browser_use computer_use multi_agent hooks image_generation view_image goals sleep_tool model_catalog_lookup") {
-			off[name] = false
-		}
-		config["features"] = off
-		config["sandbox_mode"], config["approval_policy"] = "read-only", "never"
-	}
-	if a.role != Work && a.role != Core && a.role != Review {
-		// 不然每次用她自己的工具都要先审一遍，群里干脆用不了。没有工具服务的会话带上这条会起不来。
-		config["mcp_servers"] = object{"soyo": object{"default_tools_approval_mode": "approve"}}
-	}
-	return json.Marshal(config)
-}
-
-// claude 是给 Claude 的工具名单。不加载本人的设置，也不带 claude.ai 账号上连着的服务。
-func (a *ACP) claude() object {
-	tools := map[string][]string{
-		Guest: {"WebSearch"},
-		Owner: {"WebSearch", "WebFetch", "Bash", "Read", "Write", "Edit"},
-		Work:  {"WebSearch", "WebFetch", "Bash", "Read", "Write", "Edit"},
-	}[a.role]
-	allowed := append(tools, "mcp__soyo")
-	return object{"claudeCode": object{"options": object{
-		"settingSources": []string{}, "strictMcpConfig": true, "tools": tools, "allowedTools": allowed,
-	}}}
-}
-
-// profile 写 AGY 的档案。工具权限和人格都在这个文件里，正文就是系统提示。
-func (a *ACP) profile(persona []byte) error {
-	home, err := os.UserHomeDir()
+func (a *ACP) initialize(ctx context.Context) error {
+	p, err := a.request(ctx, "initialize", object{
+		"protocolVersion": 2, "info": object{"name": "soyo", "version": "1"},
+		"capabilities":       object{"session": object{"rewind": object{}}},
+		"clientCapabilities": object{"session": object{"notices": object{}}},
+	})
 	if err != nil {
 		return err
 	}
-	if a.Backup {
-		home = a.agents.backupHome()
+	v := p.Result.ProtocolVersion
+	if v != 1 && v != 2 {
+		return fmt.Errorf("不支持 ACP 版本 %d", v)
 	}
-	dir := filepath.Join(home, ".gemini/config/agents/soyo-"+a.role)
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	tools := "[read_file, write_file, edit_file, run_command, search_web]"
-	if a.role == Guest {
-		tools = "[search_web]\ncommandExecutionPolicy: \"off\""
-	} else if a.role == Plan {
-		tools = "[read_file, list_dir, grep_search]\ncommandExecutionPolicy: \"off\""
-	}
-	head := fmt.Sprintf("---\nname: soyo-%s\ndescription: soyo\nmainAgent: true\nsubagent: false\ntools: %s\n---\n", a.role, tools)
-	return os.WriteFile(filepath.Join(dir, "agent.md"), append([]byte(head), persona...), 0600)
+	a.v2.Store(v == 2)
+	return nil
 }
 
 func (a *ACP) write(msg object) error {
 	a.writing.Lock()
 	defer a.writing.Unlock()
+	select {
+	case <-a.closed:
+		return errors.New("连接断了")
+	default:
+	}
 	msg["jsonrpc"] = "2.0"
 	return a.writer.Encode(msg)
+}
+
+// 读循环先摘掉已答复的请求，再唤醒 Prompt。迟到的 update 和授权不能只认会话号。
+func (a *ACP) pending(r *reply) bool {
+	if r == nil || r.ctx.Err() != nil {
+		return false
+	}
+	_, ok := a.waiting.Load(r.request)
+	return ok
+}
+
+func (a *ACP) update(r *reply, p packet) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !a.pending(r) {
+		return nil
+	}
+	u := p.Params.Update
+	switch u.SessionUpdate {
+	case "agent_message_chunk":
+		var chunk Block
+		if err := json.Unmarshal(u.Content, &chunk); err != nil {
+			return err
+		}
+		r.text.WriteString(chunk.Text)
+	// 动手的时候，前面那句话刚好说完整。
+	case "tool_call":
+		r.acted = true
+		r.flush()
+		// AGY 有些版本只给双引号包着的查询标题，MCP 调用则另有工具名。
+		search := u.search() || a.vendor == "agy" && strings.HasPrefix(u.Title, "\"")
+		r.doing(u.Title, search)
+	case "usage_update":
+		if len(u.Used) == 0 {
+			return nil
+		}
+		if err := json.Unmarshal(u.Used, &r.used); err != nil {
+			return err
+		}
+		if a.vendor == "agy" {
+			r.flush() // 命令转到后台等着的时候没有下一次动手，靠这个切
+		}
+	}
+	return nil
 }
 
 func (a *ACP) read(d *json.Decoder) error {
@@ -363,7 +319,8 @@ func (a *ACP) read(d *json.Decoder) error {
 		if err := d.Decode(&p); err != nil {
 			return err
 		}
-		b, active := a.replies.Load(p.Params.SessionID)
+		b, _ := a.replies.Load(p.Params.SessionID)
+		r, _ := b.(*reply)
 		switch p.Method {
 		case "":
 			id, err := strconv.ParseInt(string(p.ID), 10, 64)
@@ -372,61 +329,64 @@ func (a *ACP) read(d *json.Decoder) error {
 			}
 			a.answer(id, p)
 		case "session/update":
-			if !active {
-				break
-			}
-			r, u := b.(*reply), p.Params.Update
-			switch u.SessionUpdate {
-			case "agent_message_chunk":
-				var chunk Block
-				if err := json.Unmarshal(u.Content, &chunk); err != nil {
+			if a.v2.Load() {
+				a.receive(p.Params.SessionID, p.Params.Update)
+			} else if r != nil {
+				if err := a.update(r, p); err != nil {
 					return err
-				}
-				r.text.WriteString(chunk.Text)
-			// 动手的时候，前面那句话刚好说完整。
-			case "tool_call":
-				r.acted = true
-				r.flush()
-				// AGY 有些版本只给双引号包着的查询标题，MCP 调用则另有工具名。
-				search := !strings.HasPrefix(u.Title, "MCP ") && (u.Kind == "search" || u.Title == "WebSearch" || u.Title == "search_web" ||
-					a.vendor == "agy" && strings.HasPrefix(u.Title, "\""))
-				r.doing(u.Title, search)
-			case "usage_update":
-				r.used = u.Used
-				if a.vendor == "agy" {
-					r.flush() // 命令转到后台等着的时候没有下一次动手，靠这个切
 				}
 			}
 		case "session/request_permission":
 			kind := "reject_once"
-			if active && (a.role == Owner || a.role == Work || a.role == Guest && p.Params.ToolCall.Name == "call_mcp_tool") {
+			active, name := a.pending(r), p.Params.ToolCall.Name
+			if a.v2.Load() {
+				active, name = a.active(p.Params.SessionID), ""
+				if p.Params.Subject.Type == "tool_call" {
+					name = p.Params.Subject.ToolCall.Name
+				}
+			}
+			if active && (a.access.Files == FullAccess || a.access.MCP && name == "call_mcp_tool") {
 				kind = "allow_once"
 			}
 			outcome := object{"outcome": "cancelled"}
 			for _, opt := range p.Params.Options {
 				if opt.Kind == kind {
 					outcome = object{"outcome": "selected", "optionId": opt.OptionID}
+					break
 				}
 			}
 			if err := a.write(object{"id": p.ID, "result": object{"outcome": outcome}}); err != nil {
 				return err
+			}
+		default:
+			if p.ID != nil {
+				if err := a.write(object{"id": p.ID, "error": object{"code": -32601, "message": "Method not found"}}); err != nil {
+					return err
+				}
 			}
 		}
 	}
 }
 
 func (a *ACP) request(ctx context.Context, method string, params object) (packet, error) {
+	if err := ctx.Err(); err != nil {
+		return packet{}, err
+	}
 	p, err := a.call(ctx, func(id int64) error { return a.write(object{"id": id, "method": method, "params": params}) })
 	if err != nil {
 		return p, err
 	}
+	return p, p.check(method)
+}
+
+func (p packet) check(method string) error {
 	if p.Error != nil {
-		return p, fmt.Errorf("%s: %s %s", method, p.Error.Message, p.Error.Data)
+		return fmt.Errorf("%s: %s %s", method, p.Error.Message, p.Error.Data)
 	}
 	if p.Result == nil {
-		return p, fmt.Errorf("%s: 缺少结果", method)
+		return fmt.Errorf("%s: 缺少结果", method)
 	}
-	return p, nil
+	return nil
 }
 
 func servers(url string) []object {
@@ -455,8 +415,21 @@ func (a *ACP) Open(ctx context.Context, id, dir, model, url string, persona []by
 		}
 	}
 	method := "session/new"
+	var s *session
 	if id != "" {
 		method, params["sessionId"] = "session/resume", id
+		if a.v2.Load() {
+			s = a.session(id)
+			if s.id != id || !s.op.TryLock() {
+				return "", errors.New("不能接管子会话或忙碌的会话")
+			}
+			defer s.op.Unlock()
+			s.Lock()
+			a.reset(s)
+			s.Unlock()
+		} else if a.NeedsResume(id) {
+			return "", errors.New("上一轮停止未确认")
+		}
 	}
 	p, err := a.request(ctx, method, params)
 	if err != nil {
@@ -465,22 +438,64 @@ func (a *ACP) Open(ctx context.Context, id, dir, model, url string, persona []by
 	if id == "" {
 		id = p.Result.SessionID
 	}
-	return id, a.model(ctx, id, model)
+	if id == "" {
+		return "", errors.New("ACP 缺少会话号")
+	}
+	if a.v2.Load() {
+		if s == nil {
+			s = a.session(id)
+			if s.id != id || !s.op.TryLock() {
+				return "", errors.New("ACP 返回了已占用的会话号")
+			}
+			defer s.op.Unlock()
+		}
+		s.Lock()
+		if method == "session/new" && s.State == "" {
+			s.State = "idle"
+		}
+		s.closed = s.busy()
+		s.Unlock()
+		if s.closed {
+			return "", errors.New("会话仍有工作或状态未知，未投递消息")
+		}
+	}
+	return id, a.model(ctx, id, model, p)
 }
 
-// model 选模型。强度写在方括号里，例如 claude-opus-5-6[high]，只有 Claude 要拆开选。
-func (a *ACP) model(ctx context.Context, id, model string) error {
-	if a.vendor != "claude" {
+// model 选模型。强度写在方括号里，例如 claude-opus-5-6[high]，v2 和 Claude 拆开选。
+func (a *ACP) model(ctx context.Context, id, model string, p packet) error {
+	if !a.v2.Load() && a.vendor != "claude" {
 		_, err := a.request(ctx, "session/set_model", object{"sessionId": id, "modelId": model})
 		return err
 	}
 	name, effort, _ := strings.Cut(strings.TrimSuffix(model, "]"), "[")
-	for _, option := range [][2]string{{"model", name}, {"effort", effort}} {
-		if option[1] == "" {
+	for _, opt := range [][3]string{{"model", "model", name}, {"effort", "thought_level", effort}} {
+		key, category, value := opt[0], opt[1], opt[2]
+		if value == "" {
 			continue
 		}
-		if _, err := a.request(ctx, "session/set_config_option", object{"sessionId": id, "configId": option[0], "value": option[1]}); err != nil {
+		if a.v2.Load() {
+			key = ""
+			for _, opt := range p.Result.ConfigOptions {
+				if opt.Category == category {
+					key = opt.ConfigID
+					break
+				}
+			}
+			if key == "" {
+				return fmt.Errorf("模型未提供 %s 选项", category)
+			}
+		}
+		params := object{"sessionId": id, "configId": key, "value": value}
+		if a.v2.Load() {
+			params["type"] = "id"
+		}
+		result, err := a.request(ctx, "session/set_config_option", params)
+		if err != nil {
 			return err
+		}
+		if result.Result.ConfigOptions != nil {
+			p = result
 		}
 	}
 	return nil
@@ -488,24 +503,59 @@ func (a *ACP) model(ctx context.Context, id, model string) error {
 
 // Prompt 返回会话现在有多长。每动一次手叫一声 doing，每说完一句叫一声 said。
 func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing func(string, bool), said func(string)) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	a.agents.Busy.Add(1)
 	defer a.agents.Busy.Add(-1)
-	r := &reply{doing: doing, said: said}
-	a.replies.Store(id, r)
-	defer a.replies.Delete(id)
-	// 同一会话再开工前，给模型五秒确认取消。
+	r := &reply{ctx: ctx, doing: doing, said: said}
+	if a.v2.Load() {
+		return a.prompt2(id, r, blocks)
+	}
+	defer a.replies.CompareAndDelete(id, r)
 	wait, finish := context.WithCancel(context.WithoutCancel(ctx))
 	defer finish()
-	stop := context.AfterFunc(ctx, func() {
-		time.AfterFunc(5*time.Second, finish)
-		if err := a.write(object{"method": "session/cancel", "params": object{"sessionId": id}}); err != nil {
-			log.Print(err)
+	var stop func() bool
+	sent := make(chan struct{})
+	p, err := a.call(wait, func(seq int64) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		r.request = seq
+		if _, busy := a.replies.LoadOrStore(id, r); busy {
+			return errors.New("该会话上一轮还没结束")
+		}
+		params := object{"sessionId": id, "prompt": blocks}
+		if err := a.write(object{"id": seq, "method": "session/prompt", "params": params}); err != nil {
+			return err
+		}
+		// 取消只能跟在本轮请求之后，并在下一轮开始前发完。
+		stop = context.AfterFunc(ctx, func() {
+			defer close(sent)
+			time.AfterFunc(5*time.Second, finish)
+			if _, ok := a.waiting.Load(seq); ok {
+				if err := a.write(object{"method": "session/cancel", "params": object{"sessionId": id}}); err != nil {
+					log.Print(err)
+				}
+			}
+		})
+		return nil
 	})
-	defer stop()
-	p, err := a.request(wait, "session/prompt", object{"sessionId": id, "prompt": blocks})
+	if stop != nil && !stop() {
+		<-sent
+	}
+	// 超时退出也要等读循环里已经开始的回调收尾。
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if ctx.Err() != nil {
+		if stop != nil && (err != nil || p.Result == nil || p.Result.StopReason == "") {
+			a.replies.CompareAndSwap(id, r, (*reply)(nil))
+			return 0, errors.New("无法确认模型已停止")
+		}
 		return 0, ctx.Err()
+	}
+	if err == nil {
+		err = p.check("session/prompt")
 	}
 	// 额度用完、出错、拒答，三家都把英文提示当成她的话吐出来，所以没正常收尾的，剩下那句不要。
 	// AGY 出了事也说正常收尾，但它自己的话后面都跟着一次用量，提示后面没有。
@@ -520,54 +570,4 @@ func (a *ACP) Prompt(ctx context.Context, id string, blocks []Block, doing func(
 	}
 	r.flush()
 	return r.used, nil
-}
-
-var (
-	quota   = regexp.MustCompile(`(?i)quota|hit your .*limit`)
-	resetIn = regexp.MustCompile(`Resets in (\w+)`)
-	resetAt = regexp.MustCompile(`(?:resets|try again at) ([^.({]+)`)
-)
-
-// SwitchAGY 只在额度耗尽且没动过工具时允许换号重开。
-type SwitchAGY struct{ error }
-
-func (s SwitchAGY) Unwrap() error { return s.error }
-
-// spent 把额度用完的英文提示换成一句中文，原话只进日志。别的错照旧。
-func (a *ACP) spent(err error, acted bool) error {
-	raw := err.Error()
-	if !quota.MatchString(raw) {
-		return err
-	}
-	log.Print(raw)
-	until := time.Unix(0, 0)
-	text := "额度用完了"
-	if m := resetIn.FindStringSubmatch(raw); m != nil {
-		if d, err := time.ParseDuration(m[1]); err == nil {
-			until = time.Now().Add(d)
-			text += until.Format("，1月2日 15:04 恢复")
-		}
-	} else if m := resetAt.FindStringSubmatch(raw); m != nil {
-		text += "，" + strings.TrimSpace(m[1]) + " 恢复"
-	}
-	if a.vendor != "agy" {
-		return errors.New(text)
-	}
-	g := a.agents
-	if _, err := os.Stat(g.backupHome()); os.IsNotExist(err) {
-		return errors.New(text)
-	} else if err != nil {
-		return err
-	}
-	if a.Backup {
-		g.backup.Store(until.UnixNano())
-		text = "AGY 备用号" + text
-	} else {
-		g.primary.Store(until.UnixNano())
-		text = "AGY 主号" + text
-	}
-	if !acted {
-		return SwitchAGY{errors.New(text)}
-	}
-	return errors.New(text)
 }

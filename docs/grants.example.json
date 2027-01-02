@@ -1,0 +1,18 @@
+{
+  "grants": {
+    "bili": ["network", "media"],
+    "cs": ["read:SOYO_CS/raw"],
+    "douyin": ["network", "media"],
+    "draw": ["network-job", "codex-login", "agy-login", "image", "reference", "ffmpeg"],
+    "github": ["network"],
+    "haidou": ["network", "storage"],
+    "haidou_player": ["identity", "storage"],
+    "meme": ["network"],
+    "reverse": ["network", "image", "uv"],
+    "voice": ["local-model:SOYO_TTS", "read:SOYO_TTS/model", "read:SOYO_TTS/data/chat.wav", "read:SOYO_TTS/data/chat.txt"],
+    "wanmei": ["network", "env:SOYO_WANMEI_TOKEN", "env:SOYO_WANMEI_STEAMID"],
+    "web": ["network", "uv", "browser"],
+    "x": ["network"],
+    "xiaoheihe": ["network", "uv", "browser"]
+  }
+}

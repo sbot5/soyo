@@ -4,22 +4,30 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
-
-	"github.com/sbot5/soyo/internal/infra"
 )
 
 type object map[string]any
 
 type Call struct {
+	Context   context.Context `json:"-"`
 	Name      string
 	Arguments json.RawMessage
-	Route     string             `json:"-"`
-	Reply     chan []infra.Block `json:"-"`
+	Reply     chan Result `json:"-"`
+}
+
+func (c Call) Tool(tools []Tool) Tool {
+	for _, t := range tools {
+		if t.Name == c.Name {
+			return t
+		}
+	}
+	return Tool{}
 }
 
 // HTTP 只读这一轮公布的清单，调用交回聊天处理。
@@ -34,20 +42,42 @@ type MCP struct {
 	atomic.Pointer[Menu]
 }
 
-func Listen(groups []int64) (map[int64]*MCP, error) {
+// 每个会话独占随机地址，结束时撤下对应菜单。
+type Server struct {
+	listener net.Listener
+	chats    sync.Map
+}
+
+func Listen() (*Server, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	mux := http.NewServeMux()
-	chats := map[int64]*MCP{}
-	for _, id := range groups {
-		path := fmt.Sprintf("/%s/%d", rand.Text(), id)
-		chats[id] = &MCP{URL: "http://" + l.Addr().String() + path, Calls: make(chan Call)}
-		mux.Handle("POST "+path, chats[id])
+	s := &Server{listener: l}
+	go func() {
+		if err := http.Serve(l, s); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Fatal(err)
+		}
+	}()
+	return s, nil
+}
+
+func (s *Server) Close() error { return s.listener.Close() }
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m, ok := s.chats.Load(r.URL.Path)
+	if !ok || r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
 	}
-	go func() { log.Fatal(http.Serve(l, mux)) }()
-	return chats, nil
+	m.(*MCP).ServeHTTP(w, r)
+}
+
+func (s *Server) Open() (*MCP, func()) {
+	path := "/" + rand.Text()
+	m := &MCP{URL: "http://" + s.listener.Addr().String() + path, Calls: make(chan Call)}
+	s.chats.Store(path, m)
+	return m, func() { s.chats.Delete(path) }
 }
 
 func (m *MCP) Publish(ctx context.Context, tools []Tool) {
@@ -73,6 +103,10 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	result := object{}
 	menu := m.Load()
+	if menu == nil {
+		http.NotFound(w, r)
+		return
+	}
 	switch req.Method {
 	case "initialize":
 		result = object{"protocolVersion": req.Params.ProtocolVersion, "capabilities": object{"tools": object{}}, "serverInfo": object{"name": "soyo", "version": "1"}}
@@ -83,9 +117,18 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		result["tools"] = list
 	case "tools/call":
+		if r.URL.RawQuery != "" {
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case <-menu.Done:
+			return
+		default:
+		}
 		call := req.Params.Call
-		call.Route = r.URL.RawQuery
-		call.Reply = make(chan []infra.Block, 1)
+		call.Context = r.Context()
+		call.Reply = make(chan Result, 1)
 		select {
 		case m.Calls <- call:
 		case <-menu.Done:
@@ -94,7 +137,12 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		select {
-		case result["content"] = <-call.Reply:
+		case reply := <-call.Reply:
+			content := []object{{"type": "text", "text": reply.Text}}
+			for _, frame := range reply.Frames {
+				content = append(content, object{"type": "image", "mimeType": http.DetectContentType(frame), "data": frame})
+			}
+			result["content"] = content
 		case <-menu.Done:
 			return
 		case <-r.Context().Done():

@@ -3,29 +3,47 @@
 set -eu
 cd "${0:A:h}/.."
 fail() { print -u2 "check: $1"; exit 1 }
-lines() { git ls-files -co --exclude-standard -- "$@" | xargs cat 2>/dev/null | wc -l | tr -d ' ' }
+# 按工作树计数，包含新文件，跳过已迁走但索引中仍有的旧路径。
+files=()
+for file in ${(f)"$(git ls-files -co --exclude-standard)"}; do
+  [[ -f $file ]] && files+=("$file")
+done
+lines() { cat /dev/null ${(M)files:#$~1} | wc -l | tr -d ' ' }
 
 for d in internal/*(/N); do
   [[ ${d:t} == (infra|mind|memory|capabilities) ]] || fail "$d 不在四个模块里"
 done
-typeset -U tested=(**/*_test.go(N:h))
-for d in $tested; do
-  t=($d/*_test.go); (( $#t == 1 )) || fail "$d 有不止一个测试文件"
+typeset -A tested
+for file in ${(M)files:#*_test.go}; do
+  d=${file:h}
+  [[ -z ${tested[$d]-} ]] || fail "$d 有不止一个测试文件"
+  tested[$d]=1
 done
 test=$(lines '*_test.go'); code=$(( $(lines '*.go') - test ))
 (( code <= 10000 )) || fail "Go 代码 $code 行，超过 10000，先删再加"
 (( code < 600 || test * 3 <= code )) || fail "测试 $test 行，超过代码 $code 行的三分之一"
 
 # 公开仓库：密钥样式，加上本机私有词表（账号、群号、真名，一行一个，不进仓库）
-files=(${(f)"$(git ls-files -co --exclude-standard)"})
 grep -nIE 'gh[opsu]_[A-Za-z0-9]{30}|sk-[A-Za-z0-9_-]{30}|AIza[A-Za-z0-9_-]{30}|ya29\.|-----BEGIN [A-Z ]*PRIVATE KEY|/Users/[a-z]' -- $files && fail "像是密钥或本机路径"
 LC_ALL=C grep -nI $'[^\t -~]' -- ${(M)files:#*.md} && fail "文档要用英文"
 words=${SOYO_PRIVATE_WORDS:-$HOME/.config/soyo/private-words}
 [[ ! -s $words ]] || ! grep -nIFf $words -- $files || fail "命中私有词表"
 
-if (( code + test )); then
-  [[ -z "$(gofmt -l .)" ]] || fail "gofmt"
-  go vet ./...
-  go test -race ./...
+# 工具验收仅检出 tools 和本脚本。工具目录里的代码只能在沙箱中执行。
+goFiles=(${(M)files:#*.go})
+if (( $#goFiles )); then
+  formatted=$(gofmt -l $goFiles) || fail "gofmt"
+  [[ -z $formatted ]] || fail "gofmt: $formatted"
+fi
+if [[ -d cmd || -d internal ]]; then
+  imports=$(go list -f '{{range .Imports}}{{$.Name}} {{.}}{{"\n"}}{{end}}' ./internal/{infra,memory,capabilities})
+  for dep in ${(f)imports}; do
+    [[ $dep != *" github.com/sbot5/soyo/internal/"* || $dep == "capabilities github.com/sbot5/soyo/internal/infra" ]] || fail "跨模块依赖：$dep"
+  done
+  grep -hoE 'infra\.[[:alnum:]_]+' internal/capabilities/*.go |
+    grep -vE '^infra\.(Agents|ACP|Block|Profile|FullAccess|ReadOnly|WorkspaceWrite|SwitchAGY)$' && fail "行动执行只能使用模型能力"
+  go vet ./cmd/... ./internal/...
+  # 场景通过外部进程读取工具和启动脚本，Go 测试缓存看不到这些文件的变动。
+  go test -count=1 -race ./cmd/... ./internal/...
 fi
 print "check: 代码 $code 行，测试 $test 行"
