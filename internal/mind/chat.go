@@ -272,7 +272,12 @@ func (c *Chat) accept(ctx context.Context, m message) error {
 		if !direct || strings.ContainsAny(text, "\r\n") {
 			return nil
 		}
-		answer = c.bot.configure(cmd)
+		var nodes []string
+		answer, nodes = c.bot.configure(cmd)
+		if len(nodes) > 0 {
+			_, err := c.QQ.Fold(ctx, 0, c.Owner, c.Names[0], nodes)
+			return err
+		}
 	case direct && len(cmd) == 2 && (cmd[0] == "/deploy" || cmd[0] == "/discard"):
 		text, err := c.bot.jobs.Decide(ctx, cmd[1], cmd[0] == "/deploy")
 		if err != nil {

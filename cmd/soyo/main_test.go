@@ -692,8 +692,14 @@ func writeTool(dir, body string, opts fields) error {
 	return errors.Join(os.WriteFile(dir+"/tool.json", must(json.Marshal(manifest)), 0600), os.WriteFile(dir+"/run", []byte(body), 0700))
 }
 
+func (s *stage) config(want string) []string {
+	s.t.Helper()
+	s.send(0, 1, "/config")
+	return s.forward(0, want)
+}
+
 func (s *stage) reloadNotice(want string) {
-	s.ask("/config", "chime=10 ")
+	s.config("chime：10 分钟")
 	s.receive(0, want)
 }
 
@@ -701,12 +707,25 @@ func TestReplyConfig(t *testing.T) {
 	s := newStage(t)
 	s.start()
 	s.send(2, 1, "/config chime 0")
-	s.ask("/config", "chime=10 ")
+	nodes := s.config("chime：10 分钟")
+	if len(nodes) != 4 {
+		t.Fatal(nodes)
+	}
+	contains(t, nodes[0], "配置说明", "chime：", "chimeMessages：", "quietSeconds：", "followupSeconds：", "toolTimeoutSeconds：",
+		"/config <群序号> <参数> default", "/reload", "生效说明", "立即生效", "重启后生效")
+	const initial = "\nchime：10 分钟\nchimeMessages：15 条\nquietSeconds：1 秒\nfollowupSeconds：60 秒\ntoolTimeoutSeconds：300 秒"
+	equal(t, nodes[1], "全局配置"+initial)
+	equal(t, nodes[2], "第 1 群（2）（沿用全局）"+initial)
+	equal(t, nodes[3], "第 2 群（3）（沿用全局）"+initial)
 	s.ask("/config 1 followupSeconds 0", "followupSeconds=0 ")
 	s.ask("/config 1 toolTimeoutSeconds 240", "toolTimeoutSeconds=240 ")
+	nodes = s.config("第 1 群（2）")
+	contains(t, nodes[2], "含 2 项覆盖", "followupSeconds：0 秒（关闭） [覆盖]", "toolTimeoutSeconds：240 秒 [覆盖]")
+	excludes(t, nodes[3], "[覆盖]")
 	s.ask("/config toolTimeoutSeconds 0", "未生效")
 	s.edit(fields{"model": "codex", "names": []string{"小青"}, "groups": []int{2, 4}, "chime": 45})
 	s.ask("/reload", "chime=45 ")
+	contains(t, s.config("chime：45 分钟")[3], "第 2 群（3）（沿用全局）")
 	s.chat(3, 1, "小禾是谁", "soyo-guest-")
 	s.stop()
 	s.start()
@@ -715,7 +734,9 @@ func TestReplyConfig(t *testing.T) {
 	s.ask("/config 2", "toolTimeoutSeconds=300 ")
 	s.ask("/config 1 followupSeconds default", "followupSeconds=60 ")
 	s.edit(fields{"grant": fields{}, "chime": 35})
-	s.ask("/config", "chime=45 ")
+	nodes = s.config("chime：45 分钟")
+	contains(t, nodes[2], "含 1 项覆盖", "followupSeconds：60 秒\n", "toolTimeoutSeconds：240 秒 [覆盖]")
+	contains(t, nodes[3], "第 2 群（4）（沿用全局）")
 	s.receive(0, "配置未生效")
 	s.ask("/reload", "未知设置")
 	s.ask("/config chime 9", "未生效")
@@ -723,9 +744,12 @@ func TestReplyConfig(t *testing.T) {
 	s.ask("/reload", "chimeMessages=1 ")
 	s.receive(0, "配置已恢复")
 	s.chat(2, 6, "蓝莓糖", "我也想吃")
+	s.ask("/config 2 chime 35", "已保存")
 	s.edit(fields{"owner": 7})
 	s.send(0, 7, "新号不应读到")
-	s.ask("/config", "chime=35 ")
+	nodes = s.config("chime：35 分钟")
+	contains(t, nodes[1], "全局配置\nchime：35 分钟\n")
+	contains(t, nodes[3], "含 1 项覆盖", "chime：35 分钟 [覆盖]")
 	s.receive(0, "已绑定原主人")
 	s.stop()
 	s.check(os.Rename("sessions.json", "old-sessions.json"))
@@ -801,7 +825,7 @@ func TestOwnerGrants(t *testing.T) {
 	s.ask("/grants other", "storage")
 	excludes(t, s.ask("看清单", "paint"), "reader")
 	s.write("grants.json", "{")
-	s.ask("/config", "chime=8 ")
+	s.config("chime：8 分钟")
 	s.receive(0, "资源权限已暂停")
 	s.ask("/grant reader network", "未生效")
 	equal(t, string(must(os.ReadFile("grants.json"))), "{")

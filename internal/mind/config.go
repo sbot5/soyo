@@ -39,10 +39,11 @@ type Config struct {
 	startup
 	capabilities.Policy `json:",embed"`
 
-	replies map[int64]pace
-	source  configFiles
-	changed chan struct{}
-	fault   error
+	replies   map[int64]pace
+	overrides map[int64]pace
+	source    configFiles
+	changed   chan struct{}
+	fault     error
 }
 
 type settings = map[string]jsontext.Value
@@ -146,20 +147,26 @@ func (cfg *Config) validate(talk bool, replies replyFields) error {
 		return errors.New("groupOverrides 须为按群号设置的对象")
 	}
 	cfg.replies = map[int64]pace{0: {}}
-	for k, setting := range replySettings {
-		cfg.replies[0][k] = setting.initial
+	for _, setting := range replySpecs {
+		cfg.replies[0][setting.key] = setting.initial
 	}
 	if err := cfg.replies[0].read(replies.Global); err != nil {
 		return err
 	}
+	cfg.overrides = map[int64]pace{}
 	for key, values := range replies.Overrides {
 		id, err := strconv.ParseInt(key, 10, 64)
 		if err != nil || strconv.FormatInt(id, 10) != key || !slices.Contains(cfg.Groups, id) || values == nil {
 			return errors.New("请核对 groupOverrides 的群号和内容")
 		}
-		cfg.replies[id] = maps.Clone(cfg.replies[0])
-		if err = cfg.replies[id].read(values); err != nil {
+		over := pace{}
+		if err := over.read(values); err != nil {
 			return err
+		}
+		if len(over) > 0 {
+			cfg.overrides[id] = over
+			cfg.replies[id] = maps.Clone(cfg.replies[0])
+			maps.Copy(cfg.replies[id], over)
 		}
 	}
 	return nil
