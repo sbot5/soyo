@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -91,6 +92,7 @@ func ReadConfig(home string, talk bool) (*Config, error) {
 func (f configFiles) parse(talk bool) (*Config, error) {
 	cfg := &Config{source: f}
 	cfg.Builtins = builtinNames
+	cfg.Grants = map[string][]string{}
 	// 余下的顶层键只能是回复设置，和群覆盖共用同一份白名单。
 	file := struct {
 		*Config
@@ -216,4 +218,103 @@ func (r *Runtime) publish(next *Config) {
 	next.changed = make(chan struct{})
 	r.current.Store(next)
 	close(old.changed)
+}
+
+// 与重读共用 r.mu。只替换本次指定的文件，两份配置均未变化才能写入。
+func (r *Runtime) saveConfig(name string, value any) (*Config, error) {
+	data, err := json.Marshal(value, json.Deterministic(true), jsontext.WithIndent("  "))
+	if err != nil {
+		return nil, err
+	}
+	data = append(data, '\n')
+	old := r.current.Load().source
+	files := old
+	if name == "config.json" {
+		files.main = data
+	} else {
+		files.grants = data
+	}
+	next, err := files.parse(r.talk)
+	if err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(r.home, ".config-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return nil, err
+	}
+	if latest, err := readConfigFiles(r.home); err != nil || !latest.same(old) {
+		return nil, errors.New("配置文件刚有改动，未覆盖，请重新确认设置")
+	}
+	if err = os.Rename(tmp.Name(), filepath.Join(r.home, name)); err != nil {
+		return nil, err
+	}
+	r.publish(next)
+	return next, nil
+}
+
+// 只匹配一整句明确授权，提问和转述按普通聊天处理。
+var networkOrder = regexp.MustCompile(`^(允许|撤销)[ \t]*([a-z][a-z0-9_]{0,47})[ \t]*联网(?:权限)?[。!！]?$`)
+
+func commandFields(text string) []string {
+	if match := networkOrder.FindStringSubmatch(text); match != nil {
+		action := "/grant"
+		if match[1] == "撤销" {
+			action = "/revoke"
+		}
+		return []string{action, match[2], "network"}
+	}
+	return strings.Fields(text)
+}
+
+func grantCommand(cmd []string) bool {
+	return len(cmd) > 0 && (cmd[0] == "/grant" || cmd[0] == "/revoke" || cmd[0] == "/grants")
+}
+
+func (r *Runtime) toolGrants(cfg *Config, cmd []string) string {
+	const usage = "本人私聊发「允许 reader 联网」或「撤销 reader 联网」。其他权限用 /grant reader storage、/revoke reader storage，查看用 /grants reader。"
+	if cfg.fault != nil {
+		return cfg.fault.Error()
+	}
+	if len(cmd) < 2 || !cfg.ValidName(cmd[1]) {
+		return usage
+	}
+	name := cmd[1]
+	current := cfg.Grants[name]
+	show := func(values []string) string {
+		return name + " 当前授权：" + cmp.Or(strings.Join(values, "、"), "无")
+	}
+	if cmd[0] == "/grants" && len(cmd) == 2 {
+		return show(current)
+	}
+	if len(cmd) < 3 || cmd[0] == "/grants" {
+		return usage
+	}
+	// 旧快照可能仍被后台任务读取。
+	next := slices.Clone(current)
+	for _, perm := range cmd[2:] {
+		i := slices.Index(next, perm)
+		if cmd[0] == "/grant" && i < 0 {
+			next = append(next, perm)
+		} else if cmd[0] == "/revoke" && i >= 0 {
+			next = slices.Delete(next, i, i+1)
+		}
+	}
+	if slices.Equal(current, next) {
+		return "无需修改，" + show(current)
+	}
+	grants := maps.Clone(cfg.Grants)
+	if len(next) == 0 {
+		delete(grants, name)
+	} else {
+		grants[name] = next
+	}
+	if _, err := r.saveConfig("grants.json", grantFile{Grants: grants}); err != nil {
+		return "未生效，" + err.Error()
+	}
+	return "已保存，" + show(next)
 }

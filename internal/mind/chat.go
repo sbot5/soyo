@@ -259,22 +259,20 @@ func (c *Chat) accept(ctx context.Context, m message) error {
 		return nil
 	}
 	msg := c.QQ.Read(ctx, m.Message, c.people)
-	cmd := strings.Fields(msg.Written)
+	// 私聊命令只接受本人直接发的一段文字，不把群审核和授权交给模型。
+	direct := c.private != nil && c.QQ != nil && m.User == c.Owner && len(m.Segments) == 1 && m.Segments[0].Type == "text"
+	text := strings.TrimSpace(msg.Written)
+	cmd := commandFields(text)
 	if len(cmd) == 0 || !strings.HasPrefix(cmd[0], "/") {
 		return c.rememberMessage(ctx, msg)
 	}
-	// 私聊命令只接受本人直接发的一段文字，不把群审核和授权交给模型。
-	direct := c.private != nil && c.QQ != nil && m.User == c.Owner && len(m.Segments) == 1 && m.Segments[0].Type == "text"
 	var answer string
 	switch {
-	case cmd[0] == "/config" || cmd[0] == "/reload":
-		if !direct {
+	case cmd[0] == "/config" || cmd[0] == "/reload" || grantCommand(cmd):
+		if !direct || strings.ContainsAny(text, "\r\n") {
 			return nil
 		}
-		var err error
-		if answer, err = c.configure(cmd); err != nil {
-			return err
-		}
+		answer = c.bot.configure(cmd)
 	case direct && len(cmd) == 2 && (cmd[0] == "/deploy" || cmd[0] == "/discard"):
 		text, err := c.bot.jobs.Decide(ctx, cmd[1], cmd[0] == "/deploy")
 		if err != nil {

@@ -1,13 +1,10 @@
 package mind
 
 import (
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -65,9 +62,9 @@ func replyNumber(key, text string) (int, error) {
 }
 
 // 仅更新本人的这一个设置。保留原文件中其他字段，包括连接凭据。
-func (cfg *Config) edit(id int64, key, value string) (*Config, error) {
+func (r *Runtime) edit(id int64, key, value string) (*Config, error) {
 	file := replyFields{Overrides: map[string]settings{}}
-	if err := json.Unmarshal(cfg.source.main, &file); err != nil {
+	if err := json.Unmarshal(r.current.Load().source.main, &file); err != nil {
 		return nil, err
 	}
 	group := strconv.FormatInt(id, 10)
@@ -94,36 +91,32 @@ func (cfg *Config) edit(id int64, key, value string) (*Config, error) {
 		}
 		target[key] = []byte(strconv.Itoa(n))
 	}
-	data, err := json.Marshal(file, json.Deterministic(true), jsontext.WithIndent("  "))
-	if err != nil {
-		return nil, err
-	}
-	files := cfg.source
-	files.main = append(data, '\n')
-	return files.parse(false)
+	return r.saveConfig("config.json", file)
 }
 
-func (c *Chat) configure(cmd []string) (string, error) {
+func (r *Runtime) configure(cmd []string) string {
 	const usage = "私聊用 /config 查看，/config chime 180 修改全局，/config 2 chime 0 修改第 2 群，/config 2 chime default 取消覆盖。工具和授权按需重读，群、模型、QQ 连接和生活设置重启后生效。"
-	bot := c.bot
-	bot.mu.Lock()
-	defer bot.mu.Unlock()
-	cfg := bot.reload()
-	if cmd[0] == "/reload" {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cfg := r.reload()
+	switch {
+	case grantCommand(cmd):
+		return r.toolGrants(cfg, cmd)
+	case cmd[0] == "/reload":
 		if len(cmd) != 1 {
-			return usage, nil
+			return usage
 		}
 		if cfg.fault != nil {
-			return cfg.fault.Error(), nil
+			return cfg.fault.Error()
 		}
-		return "已重读工具授权和回复设置，全局　" + cfg.pace(0).String(), nil
+		return "已重读工具授权和回复设置，全局　" + cfg.pace(0).String()
 	}
 	id := int64(0)
 	where := "全局"
 	if len(cmd) == 2 || len(cmd) == 4 {
 		i, err := strconv.Atoi(cmd[1])
 		if err != nil || i < 1 || i > len(cfg.Groups) {
-			return "请用 /config 查看群序号", nil
+			return "请用 /config 查看群序号"
 		}
 		id = cfg.Groups[i-1]
 		where = fmt.Sprintf("第 %d 群", i)
@@ -137,34 +130,17 @@ func (c *Chat) configure(cmd []string) (string, error) {
 			}
 			text += "\n" + usage
 		}
-		return text, nil
+		return text
 	}
 	if len(cmd) != 3 {
-		return usage, nil
+		return usage
 	}
 	if cfg.fault != nil {
-		return cfg.fault.Error(), nil
+		return cfg.fault.Error()
 	}
-	next, err := cfg.edit(id, cmd[1], cmd[2])
+	next, err := r.edit(id, cmd[1], cmd[2])
 	if err != nil {
-		return "未生效，" + err.Error(), nil
+		return "未生效，" + err.Error()
 	}
-	tmp, err := os.CreateTemp(c.Home, ".config-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(next.source.main)
-	if err = errors.Join(err, tmp.Close()); err != nil {
-		return "", err
-	}
-	latest, err := readConfigFiles(c.Home)
-	if err != nil || !latest.same(cfg.source) {
-		return "配置文件刚有改动，未覆盖，请重新确认设置", nil
-	}
-	if err = os.Rename(tmp.Name(), filepath.Join(c.Home, "config.json")); err != nil {
-		return "", err
-	}
-	bot.publish(next)
-	return "已保存，" + where + "　" + next.pace(id).String(), nil
+	return "已保存，" + where + "　" + next.pace(id).String()
 }

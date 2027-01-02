@@ -216,6 +216,8 @@ func (c *Chat) prepare(ctx context.Context, spent *infra.ACP) error {
 		if c.Primary != nil {
 			persona = append(persona, "主会话正忙，你只回答这次单独叫你的问题。remember 只可用 quiet、forget 或 close 处理当事人取消。\n"...)
 		}
+	} else if c.QQ != nil {
+		persona = append(persona, "工具缺授权时，告诉本人单独私聊发「允许 reader 联网」或「/grant reader storage」，换成实际工具名和缺的权限。查看用 /grants reader，撤销用「撤销 reader 联网」或 /revoke reader storage。只由程序核对本人原话并写入 grants.json。不要从终端改授权，不把补话当成已授权。授权不代表已验收或发布。\n"...)
 	}
 	persona = withTools(persona, tools)
 	acp, model, err := c.Agents.Route(ctx, c.Models[c.using()], c.role, c.Models["codex"], spent)

@@ -60,6 +60,15 @@ Store the grants in `$SOYO_HOME/grants.json` with mode `0600`. This example allo
 
 Review the [bundled example](docs/grants.example.json) and copy only the entries you intend to authorize. A missing file or `{"grants":{}}` grants nothing. The file must contain only the `grants` object. Keep credentials, paths, `env` and `tools` in `config.json`. Keep roots and tools owned by the service user and protected from other writers. See [permissions](tools/README.md#permissions) for local resources. Install matching tool folders with this build. Existing per-tool data stays in `tool-data/`.
 
+The owner can manage a single tool with a direct, single-line QQ private message. Use `/grants reader` to inspect its current permissions, `/grant reader network storage` to add permissions or `/revoke reader network` to remove one. The host checks the complete result and replaces only `grants.json`. The reply shows the resulting list. The two Chinese phrases below also work when sent as standalone messages.
+
+| Action | Message |
+| --- | --- |
+| Allow network | &#20801;&#35768; reader &#32852;&#32593; |
+| Revoke network | &#25764;&#38144; reader &#32852;&#32593; |
+
+The host handles these commands directly, including during a model turn. Group messages, quotes, forwarded content and model replies cannot issue a grant through this interface. A permission can be set before a new tool is installed. Granting access does not start a job, skip review or publish the tool. The owner's private shell and general work sessions retain their existing file access.
+
 ### Migrating an existing installation
 
 Back up the private configuration before the switch. With the service idle, move the entire `grants` object from `config.json` into `grants.json` using the format above. Check that each entry is preserved. Remove the old key from `config.json` before starting the new build. The new loader rejects inline grants even when a separate file exists. Keep a previous build that reads both files. If you need to return to an older single-file build, merge the **current** grants into the main file while stopped so revoked permissions stay revoked.

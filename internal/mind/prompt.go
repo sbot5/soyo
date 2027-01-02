@@ -28,7 +28,7 @@ func (c *Chat) controls(ctx context.Context) {
 	}
 }
 
-// 工具和结果解读耗时较长时，聊天主循环仍能响应 /model 和 /back。
+// 工具和结果解读耗时较长时，聊天主循环仍能响应 /model、/back 和本人私聊的工具授权命令。
 func (c *Chat) withControls(ctx context.Context, run func()) {
 	done := make(chan struct{})
 	go func() { defer close(done); run() }()

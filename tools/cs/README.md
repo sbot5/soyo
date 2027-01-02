@@ -33,7 +33,7 @@ visible in the clip despite the guide's static throw tag.
 
 ## Pro samples
 
-Grant `read:SOYO_CS/raw` to `cs` under [`grants` in `config.json`](../../README.md#tool-grants).
+Grant `read:SOYO_CS/raw` to `cs` under [`grants` in `grants.json`](../../README.md#tool-grants).
 
 Set `SOYO_CS` under `env` in the local `config.json` to the absolute path of
 the `csout` directory containing `raw/de_<map>/*.json`. The tool reads one

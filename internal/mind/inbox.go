@@ -75,7 +75,7 @@ func (r *Runtime) Route(m infra.Message) {
 	control := false
 	if owner && len(m.Segments) == 1 && m.Segments[0].Type == "text" {
 		text := strings.TrimSpace(m.Segments[0].Data.Text)
-		control = text == "/back" || text == "/model"
+		control = text == "/back" || text == "/model" || m.Group == 0 && grantCommand(commandFields(text))
 	}
 	in.Push(message{Message: m, owner: m.Group != 0 && owner, control: control})
 }
