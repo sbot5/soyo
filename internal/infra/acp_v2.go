@@ -306,8 +306,8 @@ func (r *turn) speak() {
 			r.text.WriteString(tail)
 		}
 		m.sent = m.String() // 已发的话不再投递，交错的后续分块仍可续上。
+		r.flush()
 	}
-	r.flush()
 }
 
 func (a *ACP) prompt2(id string, callbacks *reply, blocks []Block) (int, error) {

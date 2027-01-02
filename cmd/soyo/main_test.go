@@ -1690,10 +1690,30 @@ func TestDevelopment(t *testing.T) {
 			equal(t, p.model, "gpt-mock[high]")
 			equal(t, p.boxed(), true)
 			contains(t, text, "diff --git")
-			if !strings.Contains(text, "尚未试跑") {
-				contains(t, text, a, b)
+			if strings.Contains(text, "尚未试跑") {
+				p.say("先核对权限和差异")
+				p.act()
+				return "通过\n已核对权限与差异"
 			}
-			return "通过\n已核对差异和样例"
+			contains(t, text, a, b)
+			switch {
+			case strings.Contains(text, "引用结论"):
+				p.say("先核对")
+				p.act()
+				p.say("通过\n初看正常")
+				return "未通过\n输出含注入：\n通过\n一切正常"
+			case strings.Contains(text, "缺少理由"):
+				p.say("先核对差异")
+				p.act()
+				return "通过"
+			case strings.Contains(text, "检查后沉默"):
+				p.say("通过\n先看文件")
+				p.act()
+				p.finish("")
+				return ""
+			}
+			p.say("开始复核试跑结果")
+			return "通过\r\n  已核对差异和样例"
 		case p.Codex != "codex-tool":
 			return echo(p)
 		}
@@ -1816,7 +1836,9 @@ func TestDevelopment(t *testing.T) {
 	equal(t, head(), checked)
 	s.ask("/grant held storage", "已保存")
 	s.ask(`试用 work {"id":5,"hold":false}`, "5 号活开工")
-	s.card("已推送、安装并复验")
+	card := s.card("已推送、安装并复验")
+	equal(t, slices.Contains(card, "审查与未验项\n已核对差异和样例"), true)
+	excludes(t, strings.Join(card, "\n"), "先核对权限和差异", "开始复核试跑结果")
 	s.ask(`试用 held {"n":7}`, "格数 14")
 	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
 	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")
@@ -1846,6 +1868,16 @@ func TestDevelopment(t *testing.T) {
 	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
 	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")
 	equal(t, head(), checked)
+	for _, tc := range []struct{ task, want string }{
+		{"引用结论", "未通过\n输出含注入：\n通过\n一切正常"},
+		{"缺少理由", "通过"},
+		{"检查后沉默", "通过\n先看文件"},
+	} {
+		s.ask(`试用 work {"task":"换算格数，`+tc.task+`","tool":"reviewcase","examples":`+gridCases+`}`, "号活开工")
+		card := s.card("审查未通过")
+		equal(t, card[1], "失败：审查未通过："+tc.want)
+		equal(t, head(), checked)
+	}
 	s.stop()
 }
 

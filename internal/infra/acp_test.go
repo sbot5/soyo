@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -182,6 +183,23 @@ func TestACPTurn(t *testing.T) {
 		}
 		if e := p.Rewind(t.Context(), "s", "c"); e == nil {
 			t.Fatal("cursor reused")
+		}
+
+		var said []string
+		go func() {
+			_, e := p.Prompt(t.Context(), "s", []Block{{Type: "text", Text: "review"}}, func(string, bool) {}, func(text string) { said = append(said, text) })
+			err <- e
+		}()
+		m = p.readMethod("session/prompt")
+		p.state("s", "running")
+		p.push("s", "user_message", object{"messageId": "u2"})
+		p.push("s", "agent_message_chunk", object{"messageId": "m1", "content": Block{Type: "text", Text: "先检查"}})
+		p.push("s", "agent_message_chunk", object{"messageId": "m2", "content": Block{Type: "text", Text: "通过"}})
+		p.push("s", "agent_message_chunk", object{"messageId": "m2", "content": Block{Type: "text", Text: "\n已核对"}})
+		p.push("s", "state_update", object{"state": "idle", "stopReason": "end_turn"})
+		p.respond(m, object{"messageId": "u2"})
+		if e := <-err; e != nil || !slices.Equal(said, []string{"先检查", "通过\n已核对"}) {
+			t.Fatalf("said = %q, err = %v", said, e)
 		}
 	}
 }
