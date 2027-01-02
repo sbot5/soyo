@@ -7,16 +7,25 @@ from http.client import HTTPSConnection, HTTPException
 from urllib.parse import quote, urlencode
 
 
-def get(path):
-    conn = HTTPSConnection("api.github.com", timeout=15)
+def get(path, *, optional=False, raw=False):
+    conn = HTTPSConnection("api.github.com", timeout=5 if optional else 15)
     try:
-        conn.request("GET", path, headers={"User-Agent": "soyo"})
+        headers = {"User-Agent": "soyo"}
+        if raw:
+            headers["Accept"] = "application/vnd.github.raw+json"
+        conn.request("GET", path, headers=headers)
         res = conn.getresponse()
+        if optional and res.status != 200:
+            return None
         if res.status == 404:
             sys.exit("找不到公开仓库、目录或文件")
         if res.status != 200:
             sys.exit(f"GitHub 查询失败，HTTP {res.status}")
-        return json.load(res)
+        return res.read(6144) if raw else json.load(res)
+    except (OSError, HTTPException, ValueError):
+        if optional:
+            return None
+        raise
     finally:
         conn.close()
 
@@ -24,6 +33,18 @@ def get(path):
 def summary(r):
     print(f'{r["full_name"]} · {r["language"] or "语言未知"} · {r["stargazers_count"]} 星 · {r["html_url"]}')
     print((r["description"] or "无简介")[:240])
+
+
+def repository(value):
+    match = re.fullmatch(
+        r"(?:https://github\.com/)?([a-z0-9-]+/[\w.-]+)"
+        r"(?:/|/(?:tree|blob)/[^\s?#]+)?(?:[?#]\S*)?",
+        value.strip(), re.ASCII | re.IGNORECASE)
+    if match:
+        name = match[1].removesuffix(".git")
+        if name.split("/")[1] not in ("", ".", ".."):
+            return name
+    sys.exit("请提供 GitHub 的 owner/repo 或公开仓库主页链接")
 
 
 def main(args):
@@ -37,10 +58,12 @@ def main(args):
         for item in result["items"]:
             summary(item)
         return
-    match = re.fullmatch(r"(?:https://github\.com/)?([a-zA-Z0-9-]+/[\w.-]+)/?", args["repo"].strip(), re.ASCII)
-    if not match or match[1].split("/")[1] in (".", ".."):
-        sys.exit("请提供 GitHub 的 owner/repo 或公开仓库主页链接")
-    repo = "/repos/" + match[1]
+    name = repository(args["repo"])
+    repo = "/repos/" + name
+    if action == "preview":
+        from preview import preview
+        preview(repo, get)
+        return
     if action == "overview":
         r = get(repo)
         summary(r)
@@ -54,7 +77,7 @@ def main(args):
         sys.exit("请提供仓库内相对路径")
     if action == "tree":
         data = get(repo + "/git/trees/HEAD?recursive=1")
-        print(f'{match[1]} 默认分支 {data["sha"][:12]}，目录以 / 结尾')
+        print(f'{name} 默认分支 {data["sha"][:12]}，目录以 / 结尾')
         if data["truncated"]:
             print("GitHub 返回的目录树不完整")
         paths = [x["path"] + ("/" if x["type"] == "tree" else "") for x in data["tree"]
