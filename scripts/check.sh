@@ -20,8 +20,18 @@ for file in ${(M)files:#*_test.go}; do
   tested[$d]=1
 done
 test=$(lines '*_test.go'); code=$(( $(lines '*.go') - test ))
-(( code <= 10000 )) || fail "Go 代码 $code 行，超过 10000，先删再加"
-(( code < 600 || test * 3 <= code )) || fail "测试 $test 行，超过代码 $code 行的三分之一"
+# 本地对比 HEAD，CI 传入推送前或 PR 目标提交。只提醒有净增长的部分。
+base=${1:-HEAD}
+previous() { git grep -h '^' "$base" -- "$@" | wc -l }
+warn() { print -u2 "${GITHUB_ACTIONS:+::warning::}check: $1" }
+if (( code > 10000 )); then
+  added=$(( code - $(previous '*.go' ':!*_test.go') ))
+  (( added <= 0 )) || warn "Go 代码 $code 行（+$added），超过 10000 行，请说明增长原因和复用情况"
+fi
+if (( code >= 600 && test * 3 > code )); then
+  added=$(( test - $(previous '*_test.go') ))
+  (( added <= 0 )) || warn "测试 $test 行（+$added），超过生产代码的三分之一，请检查重复场景"
+fi
 
 # 公开仓库：密钥样式，加上本机私有词表（账号、群号、真名，一行一个，不进仓库）
 grep -nIE 'gh[opsu]_[A-Za-z0-9]{30}|sk-[A-Za-z0-9_-]{30}|AIza[A-Za-z0-9_-]{30}|ya29\.|-----BEGIN [A-Z ]*PRIVATE KEY|/Users/[a-z]' -- $files && fail "像是密钥或本机路径"

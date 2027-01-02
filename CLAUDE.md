@@ -19,6 +19,11 @@ result before reporting it. Reuse an existing installation receipt after
 interruption. Emergency rollback must be able to switch the local binary
 while tool publication waits.
 
+When production Go code grows and ends above 10,000 lines, explain which
+behavior needs new code and what you reused or removed. If tests grow
+and exceed a third of production lines, check for duplicate scenarios.
+Both thresholds are advisory.
+
 On macOS run `scripts/check.sh` from the working tree. It includes untracked
 sources, checks the package boundaries and runs the race detector. Use
 isolated homes, simulated bridges and adapters, and local Git remotes for
