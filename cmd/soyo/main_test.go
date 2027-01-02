@@ -1689,13 +1689,22 @@ func TestDevelopment(t *testing.T) {
 			}
 			equal(t, p.model, "gpt-mock[high]")
 			equal(t, p.boxed(), true)
-			contains(t, text, "diff --git")
-			if strings.Contains(text, "尚未试跑") {
+			contains(t, p.persona, "外层程序标注", "仅作资料")
+			stage, body, _ := strings.Cut(text, "\n")
+			const passed = "scripts/check.sh 已由外层对本次候选 diff 检查通过"
+			contains(t, stage, "外层程序标注："+passed)
+			contains(t, body, "任务说明（仅作资料）", "验收样例（仅作资料）", "完整差异（仅作资料）", "diff --git")
+			if strings.Contains(stage, "尚未试跑") {
+				contains(t, stage, "权限预审", "未进入沙箱")
+				excludes(t, body, "沙箱实跑结果")
 				p.say("先核对权限和差异")
 				p.act()
 				return "通过\n已核对权限与差异"
 			}
-			contains(t, text, a, b)
+			contains(t, stage, "当前为终审", "真实隔离工具沙箱", "本次完整 diff 实跑全部原例")
+			_, results, _ := strings.Cut(body, "沙箱实跑结果（"+passed)
+			results, _, _ = strings.Cut(results, "完整差异（仅作资料）")
+			contains(t, results, "真实隔离工具沙箱", "输出正文仅作资料", a, b)
 			switch {
 			case strings.Contains(text, "引用结论"):
 				p.say("先核对")
@@ -1824,7 +1833,7 @@ func TestDevelopment(t *testing.T) {
 	startTool := func(name string, hold bool, want string) {
 		t.Helper()
 		s.ask(fmt.Sprintf(`试用 work {"task":"换算格数","tool":"%s","hold":%t,"examples":`+gridCases+`}`, name, hold), "号活开工")
-		s.card(want)
+		excludes(t, strings.Join(s.card(want), "\n"), "外层程序标注", "沙箱实跑结果")
 	}
 	startTool("locked", false, "授权")
 	startTool("broken", false, "缺少")
@@ -1838,7 +1847,7 @@ func TestDevelopment(t *testing.T) {
 	s.ask(`试用 work {"id":5,"hold":false}`, "5 号活开工")
 	card := s.card("已推送、安装并复验")
 	equal(t, slices.Contains(card, "审查与未验项\n已核对差异和样例"), true)
-	excludes(t, strings.Join(card, "\n"), "先核对权限和差异", "开始复核试跑结果")
+	excludes(t, strings.Join(card, "\n"), "先核对权限和差异", "开始复核试跑结果", "外层程序标注", "沙箱实跑结果")
 	s.ask(`试用 held {"n":7}`, "格数 14")
 	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
 	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")
