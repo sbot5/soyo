@@ -35,7 +35,7 @@ Read one JSON object from stdin. Write text to stdout. On error, exit nonzero wi
 
 - `SOYO_OUT` delivers files in name order. Use `.wav` or `.mp3` for voice and images otherwise. `SOYO_SEE` is for model-only images up to 10,000 bytes each.
 - Use regular files without links. Each directory accepts 16 files. Each file is limited to 8 MiB and delivery to 32 MiB per call. The host handles delivery and receipts.
-- Calls normally have 90 seconds. Set `timeout` in the manifest to request up to 3600 seconds. The [operator cap](../README.md#reply-and-tool-settings) and group lookup budget still apply. After two seconds the host tracks the same call as a numbered job. Its text and attachments can go straight to the chat. Keep output suitable for that audience.
+- Calls normally have 90 seconds. Set `timeout` in the manifest to request up to 3600 seconds. The [operator cap](../README.md#reply-and-tool-settings) and group lookup budget still apply. After 15 seconds for a network lookup or two seconds for other tools, the host tracks the same call in the background. The original chat receives the interpreted result or attachments. Keep output suitable for that audience.
 
 ## Permissions
 

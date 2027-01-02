@@ -1089,13 +1089,13 @@ func TestGroupJobs(t *testing.T) {
 	s.send(2, 10, `试用 work {"task":"统计"}`, at("9"))
 	s.receive(2, "请回应")
 	s.receive(2, "联系")
-	s.chat(2, 1, `试用 work {"task":"统计"}`, "1 号活", at("9"))
+	excludes(t, s.chat(2, 1, `试用 work {"task":"统计"}`, "开工", at("9")), "号活")
 	s.chat(2, 7, `小禾试用 work {"id":1,"task":"追加"}`, "联系")
-	s.chat(3, 1, `小禾试用 work {"id":1,"task":"追加"}`, "没有 1 号活")
-	s.chat(2, 1, `试用 work {"id":1,"task":"追加"}`, "1 号活", at("9"))
+	s.chat(3, 1, `小禾试用 work {"id":1,"task":"追加"}`, "没有这件事")
+	excludes(t, s.chat(2, 1, `试用 work {"id":1,"task":"追加"}`, "收到补充", at("9")), "号活")
 	detail := s.card("排序完成")
 	contains(t, detail[0], "群 2 · 1 号活")
-	excludes(t, s.receive(2, "详情已私发"), "排序完成")
+	excludes(t, s.receive(2, "详情已私发"), "排序完成", "号活")
 
 	// 报完了他接话，不用再叫名字
 	msg := s.chat(2, 1, "查以前", "同学6：回溯青石")
@@ -1108,7 +1108,7 @@ func TestGroupJobs(t *testing.T) {
 	s.ask(`试用 work {"id":1,"task":"长报"}`, "1 号活") // 私聊续办群里的任务，不打断私聊的 2 号活
 	nodes := s.card("回执样例")
 	contains(t, strings.Join(nodes, ""), "核对原件", longText)
-	s.receive(2, "回执未确认")
+	excludes(t, s.receive(2, "回执未确认"), "号活")
 	contains(t, nodes[0], "群 2 · 1 号活")
 	s.ask("喜欢什么颜色", "喜欢什么颜色")
 	s.ask(`试用 jobs {}`, "统计中")
@@ -1524,7 +1524,7 @@ func TestDevelopment(t *testing.T) {
 	}
 	s.grant(`{"cs":["read:SOYO_CS/raw"]}`)
 	s.start()
-	s.chat(2, 1, `小禾试用 work {"tool":"cs","task":"等补话"}`, "1 号活")
+	s.chat(2, 1, `小禾试用 work {"tool":"cs","task":"等补话"}`, "开工")
 	take(s, s.paused)
 	query(wrong)
 	s.chat(2, 6, "小禾图坏了，标起跳帧", "已经在处理")
@@ -1576,7 +1576,7 @@ func TestDevelopment(t *testing.T) {
 	s.ask(`试用 held {"n":7}`, "格数 14")
 	s.ask(`试用 work {"task":"换算格数","tool":"counter","plan":true}`, "号活开工")
 	contains(t, strings.Join(s.card("保留现有换算方法"), ""), "增加小数输入")
-	s.chat(2, 6, `小禾试用 fault {"tool":"counter","task":"标起跳帧"}`, "号活开工")
+	s.chat(2, 6, `小禾试用 fault {"tool":"counter","task":"标起跳帧"}`, "开工")
 	s.card("已推送、安装并复验")
 	s.receive(2, "详情已私发")
 	s.ask(`试用 counter {"n":11}`, "格数 22")
@@ -1778,6 +1778,95 @@ func (s *stage) recall(group, id int) {
 	s.event(fields{"post_type": "notice", "notice_type": kind, "self_id": 9, "user_id": 1, "group_id": group, "message_id": id})
 }
 
+func TestQQText(t *testing.T) {
+	s := playStage(t, func(p *turn) string {
+		return "## **短评**\n- 看[视频](https://example.org/a_b) **挺有趣**，2 * 3 = 6，-1[[split]]## **补充**"
+	})
+	s.start()
+	got := s.chat(2, 7, "小禾短评", "挺有趣")
+	contains(t, got, "短评", "视频 https://example.org/a_b", "2 * 3 = 6，-1")
+	excludes(t, got, "##", "**", "- ")
+	equal(t, s.receive(2, "补充"), "补充")
+	s.stop()
+}
+
+func TestLookupReply(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		if string(p.image) == "GIF89a-see" {
+			equal(t, p.menu, "")
+			contains(t, p.persona, "soul", "纯文本")
+			contains(t, p.text, "慢视频", "视频画面")
+			return "**评价**\n\n- **写实**" + strings.Repeat("画面", 155) + "\n\n[[split]]## 有夸张"
+		}
+		if p.ends("慢视频") {
+			result := p.call("reader", fields{"slow": true})
+			excludes(t, result, "号活", "正在用", "reader")
+			return "正占着打不开"
+		}
+		if p.ends("看视频") {
+			contains(t, p.call("reader", fields{}), "视频画面")
+			return "看过了，**有夸张**"
+		}
+		return echo(p)
+	})
+	s.tool("reader", `#!/bin/sh
+echo start >> "$SOYO_DATA/starts"
+if grep -q slow; then sleep 16; else sleep 9; fi
+printf 'GIF89a-see' >"$SOYO_SEE/frame.gif"
+echo 视频画面
+`, fields{"requires": []string{"network", "storage"}})
+	s.grant(`{"reader":["network","storage"]}`)
+	s.start()
+	s.send(2, 7, "小禾看视频")
+	s.shell(`for i in $(seq 1 100); do test -s tool-data/reader/starts && exit 0; sleep 0.05; done; exit 1`)
+	s.chat(2, 1, "/model", "现在是")
+	excludes(t, s.receive(2, "看过了，有夸张"), "号活", "**")
+	if files := must(filepath.Glob("jobs/*.json")); len(files) != 0 {
+		t.Fatal("同步查询不应转后台", files)
+	}
+	s.message(2, 7, 75, "同学7", "小禾慢视频")
+	ack := s.receive(2, "我看看")
+	contains(t, ack, "reply", "75")
+	excludes(t, ack, "号活", "reader")
+	got := s.receive(2, "有夸张")
+	contains(t, got, "评价", "写实", "node")
+	excludes(t, got, "号活", "**", "##", "- ", "[[", "正占着", "视频画面")
+	s.chat(2, 1, "/model", "现在是")
+	equal(t, strings.Count(s.shell("cat tool-data/reader/starts"), "start"), 2)
+	s.stop()
+}
+
+func TestGroupImageHandoff(t *testing.T) {
+	sandbox(t)
+	s := playStage(t, func(p *turn) string {
+		if p.ends("画张图") {
+			contains(t, p.call("picture", fields{}), "接下")
+			// 移交后，即使模型尝试重跑并自行答复也不能再启动工具或发话。
+			contains(t, p.call("picture", fields{}), "接下")
+			return "没画成"
+		}
+		return echo(p)
+	})
+	s.edit(fields{"model": "codex"})
+	s.tool("picture", `#!/bin/sh
+echo start >>"$SOYO_DATA/starts"
+sleep 3
+printf 'GIF89a-result' >"$SOYO_OUT/result.gif"
+echo 图
+`, fields{"requires": []string{"storage", "network-job"}})
+	s.grant(`{"picture":["storage","network-job"]}`)
+	s.start()
+	s.message(2, 7, 78, "同学7", "小禾画张图")
+	ack := s.receive(2, "收到")
+	contains(t, ack, "reply", "78")
+	excludes(t, ack, "号活", "picture")
+	contains(t, s.receive(2, "base64://R0lGODlhLXJlc3VsdA=="), "reply", "78")
+	s.chat(2, 1, "/model", "现在是")
+	equal(t, s.shell("cat tool-data/picture/starts"), "start")
+	s.stop()
+}
+
 func TestDetachedTool(t *testing.T) {
 	sandbox(t)
 	s := playStage(t, func(p *turn) string {
@@ -1801,12 +1890,13 @@ func TestDetachedTool(t *testing.T) {
 	s.tool("stills", `#!/bin/sh
 sleep 2.4
 case "$(cat)" in
+  *fail*) echo private-error >&2; exit 1 ;;
   *lookup*) echo 网页原始数据; exit ;;
   *voice*) printf 'voice' >"$SOYO_OUT/test.wav"; echo 不要再发文字; exit ;;
 esac
 printf 'GIF89a-see' >"$SOYO_SEE/still.gif"
 echo 视频画面
-`, fields{"requires": []string{"network"}})
+`, nil)
 	s.tool("pending", `#!/bin/sh
 set -e
 echo started >>"$SOYO_DATA/starts"
@@ -1820,12 +1910,12 @@ fi
 echo done
 printf 'GIF89a-result' >"$SOYO_OUT/result.gif"
 `, fields{"requires": []string{"storage"}, "timeout": 60})
-	s.grant(`{"pending":["storage"],"stills":["network"]}`)
+	s.grant(`{"pending":["storage"]}`)
 	s.check(os.Mkdir("jobs", 0700))
 	s.write("jobs/7.json", `{"ID":7,"First":"old","Task":"保留委托","Chat":true,"Session":"not-for-reuse","Status":"完成","Result":"旧结果"}`)
 	s.start()
 	session := s.ask("是谁", "soyo-owner-")
-	s.ask(`试用 pending {}`, "8 号活")
+	excludes(t, s.ask(`试用 pending {}`, "收到"), "号活", "pending")
 	checkChild := func() {
 		t.Helper()
 		s.shell(`pid=$(cat tool-data/pending/pid)
@@ -1833,36 +1923,38 @@ printf 'GIF89a-result' >"$SOYO_OUT/result.gif"
 	}
 	s.ask("/model", "现在是")
 	equal(t, s.ask("是谁", "soyo-owner-"), session)
-	s.chat(2, 1, `小禾试用 jobs {"stop":8}`, "没有 8 号活")
+	s.chat(2, 1, `小禾试用 jobs {"stop":8}`, "没有这件事")
 	s.ask(`试用 jobs {"stop":8}`, "停了")
 	checkChild()
 	s.message(0, 1, 77, "本人", "试用 pending {}")
-	s.receive(0, "9 号活")
+	s.receive(0, "收到")
 	s.recall(0, 77)
 	s.ask("/model", "现在是")
 	checkChild()
 	s.ask(`试用 jobs {"id":9}`, "已停")
-	s.ask(`试用 pending {"finish":true}`, "10 号活")
+	s.ask(`试用 pending {"finish":true}`, "收到")
 	s.receive(0, "base64://R0lGODlhLXJlc3VsdA==")
-	s.receive(0, "10 号活完成")
+	s.ask("/model", "现在是")
 	equal(t, strings.Count(s.shell("cat tool-data/pending/starts"), "started"), 3)
 	s.stop()
 	s.start()
 	s.ask(`试用 jobs {"id":7}`, "旧结果")
 	s.ask(`试用 jobs {"id":10}`, "done")
-	s.chat(2, 7, `小禾看到了什么，试用 stills {}`, "11 号活")
-	s.receive(2, "有一架飞机")
+	excludes(t, s.chat(2, 7, `小禾看到了什么，试用 stills {}`, "收到"), "号活", "stills")
+	excludes(t, s.receive(2, "有一架飞机"), "号活", "stills")
 	s.message(2, 7, 71, "同学7", `小禾看到了什么，等撤回，试用 stills {}`)
-	s.receive(2, "12 号活")
+	s.receive(2, "收到")
 	late := take(s, s.paused)
 	s.chat(2, 1, "/model", "现在是")
 	s.recall(2, 71)
 	s.chat(2, 1, "/model", "现在是")
 	late.finish("这句已经撤回")
 	s.chat(2, 1, "/model", "现在是")
-	s.chat(2, 8, `小禾需要结论，试用 stills {"lookup":true}`, "13 号活")
+	s.chat(2, 8, `小禾需要结论，试用 stills {"lookup":true}`, "收到")
 	excludes(t, s.receive(2, "归纳结果"), "网页原始数据")
-	s.ask(`试用 stills {"voice":true}`, "14 号活")
+	s.chat(2, 6, `小禾试用 stills {"fail":true}`, "收到")
+	excludes(t, s.receive(2, "没弄成"), "private-error", "号活", "stills")
+	s.ask(`试用 stills {"voice":true}`, "收到")
 	s.receive(0, "base64://dm9pY2U=")
 	s.ask("/model", "现在是")
 	s.stop()

@@ -290,6 +290,10 @@ func (s *Jobs) Invoke(ctx context.Context, call Call, tool Tool, in Invocation, 
 			j.report()
 		}
 	}
+	wait := toolWait
+	if tool.IsLookup() {
+		wait = 15 * time.Second
+	}
 	limit := tool.Limit(in.Timeout)
 	if deadline, ok := ctx.Deadline(); ok && tool.IsLookup() && in.Chat.Group != 0 {
 		limit = min(limit, time.Until(deadline))
@@ -309,7 +313,7 @@ func (s *Jobs) Invoke(ctx context.Context, call Call, tool Tool, in Invocation, 
 		return dest.Result, r.err
 	case <-ctx.Done():
 	case <-call.Context.Done():
-	case <-time.After(toolWait):
+	case <-time.After(wait):
 		j.mu.Lock()
 		defer j.mu.Unlock()
 		if err := j.register(); err != nil {
@@ -322,7 +326,7 @@ func (s *Jobs) Invoke(ctx context.Context, call Call, tool Tool, in Invocation, 
 		}
 		s.agents.Busy.Add(1)
 		background <- true
-		return Result{Text: fmt.Sprintf("%d 号活正在用 %s，结果由程序直接发送，别重复执行。", j.ID, tool.Name)}, nil
+		return Result{Detached: true, Text: "本次请求已经接下，稍后会直接回复。停止查询和调用，只回 [[noreply]]。"}, nil
 	}
 	background <- false
 	<-r.Cancel()

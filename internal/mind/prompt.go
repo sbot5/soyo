@@ -28,6 +28,20 @@ func (c *Chat) controls(ctx context.Context) {
 	}
 }
 
+// 工具和结果解读耗时较长时，聊天主循环仍能响应 /model 和 /back。
+func (c *Chat) withControls(ctx context.Context, run func()) {
+	done := make(chan struct{})
+	go func() { defer close(done); run() }()
+	for {
+		select {
+		case <-done:
+			return
+		case <-c.in.control:
+			c.controls(ctx)
+		}
+	}
+}
+
 // 原生搜索与 MCP 查询共用四次、九十秒的预算。收尾只允许一次。
 func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (heard bool, tokens int, err error) {
 	const maxQueries = 4
@@ -43,7 +57,23 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 	}
 	r := start(blocks)
 	var stop <-chan time.Time
-	used, closing, acted := 0, false, false
+	used, closing, acted, detached := 0, false, false, false
+	reply := func(call capabilities.Call, result capabilities.Result) {
+		call.Reply <- result
+		if !result.Detached {
+			return
+		}
+		// 由原进程回报结果。给模型正常收尾的机会，丢弃它随后生成的答复。
+		c.acted = true
+		detached, heard, stop = true, true, time.After(AnswerTime)
+		if !c.spoke {
+			ack := "收到啦，做好就发你。"
+			if call.Tool(c.MCP.Load().Tools).IsLookup() {
+				ack = "我看看，等我一下。"
+			}
+			err = errors.Join(err, c.send(ctx, memory.Line{Text: ack, Reply: c.target}))
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -62,10 +92,15 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 				}
 				return heard, tokens, errors.Join(runErr, err)
 			}
-			heard = true
-			err = errors.Join(err, c.say(ctx, text))
+			if !detached {
+				heard = true
+				err = errors.Join(err, c.say(ctx, text))
+			}
 			continue
 		case <-searches:
+			if detached {
+				break
+			}
 			acted = true
 			used++
 			if !closing && used <= maxQueries && time.Now().Before(until) {
@@ -77,12 +112,16 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 				continue
 			}
 		case call := <-c.MCP.Calls:
+			if detached {
+				call.Reply <- capabilities.Result{Text: "已经接下，只回 [[noreply]]。"}
+				break
+			}
 			acted = true
 			if !closing && (!group || !call.Tool(c.MCP.Load().Tools).IsLookup()) {
 				if used < maxQueries {
 					stop = nil
 				}
-				call.Reply <- c.serve(ctx, call, owner)
+				reply(call, c.serve(ctx, call, owner))
 				continue
 			}
 			// 同时到达的原生搜索也要计入。
@@ -95,6 +134,11 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 			if !closing && used <= maxQueries && time.Now().Before(until) {
 				lookup, cancel := context.WithDeadline(ctx, until)
 				result = c.serve(lookup, call, owner)
+				if result.Detached {
+					cancel()
+					reply(call, result)
+					continue
+				}
 				if lookup.Err() != nil {
 					result = capabilities.Result{}
 				}
@@ -121,7 +165,7 @@ func (c *Chat) prompt(ctx context.Context, blocks []infra.Block, owner bool) (he
 		case <-ctx.Done():
 			return heard, 0, ctx.Err()
 		}
-		if c.forget() || c.state.ID == "" || ctx.Err() != nil || err != nil {
+		if detached || c.forget() || c.state.ID == "" || ctx.Err() != nil || err != nil {
 			return heard, 0, errors.Join(err, ctx.Err())
 		}
 		for text := range r.Speech() {
@@ -216,11 +260,17 @@ func (c *Chat) serve(ctx context.Context, call capabilities.Call, owner bool) ca
 				dest.Sources = append(dest.Sources, l.ID)
 			}
 		}
-		result, err = c.bot.jobs.Invoke(ctx, call, tool, run, dest)
+		c.withControls(ctx, func() { result, err = c.bot.jobs.Invoke(ctx, call, tool, run, dest) })
 	}
 	log.Printf("聊天 %d 用了 %s，%.1f 秒，错误 %v", c.Group, call.Name, time.Since(start).Seconds(), err)
 	if err != nil {
-		return capabilities.Result{Text: err.Error()}
+		result = capabilities.Result{Text: err.Error()}
+	}
+	if c.Group != 0 && tool.Do != nil {
+		switch tool.Name {
+		case "work", "jobs", "upgrade", "fault":
+			result.Text = jobID.ReplaceAllString(result.Text, "这件事")
+		}
 	}
 	if len(result.Files) > 0 {
 		var recipient int64

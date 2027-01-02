@@ -80,9 +80,10 @@ type Invocation struct {
 
 // Frames 只给模型看，Files 交给调用方投递或验收。
 type Result struct {
-	Text   string
-	Frames [][]byte
-	Files  []File
+	Detached bool // 本次执行已移交，原聊天不再代答。
+	Text     string
+	Frames   [][]byte
+	Files    []File
 }
 
 type File struct {

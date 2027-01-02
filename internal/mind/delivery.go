@@ -21,8 +21,17 @@ import (
 var (
 	sticker = regexp.MustCompile(`\[\[表情[:：]([^\]]+)\]\]`)
 	react   = regexp.MustCompile(`\[\[贴[:：]([^\]]+)\]\]`)
+	heading = regexp.MustCompile(`(?m)^[ \t]*(?:#{1,6}|[-*+])[ \t]+`)
+	bold    = regexp.MustCompile(`\*\*([^*\n]+)\*\*`)
+	jobID   = regexp.MustCompile(`[ \t]*[0-9]+[ \t]*号活`)
 	link    = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^)\s]+)\)`)
 )
+
+// 普通回复和慢查询共用纯文本处理，折叠和记入聊天记录之前完成。
+func plain(text string) string {
+	text = link.ReplaceAllString(text, "$1 $2")
+	return strings.TrimSpace(heading.ReplaceAllString(bold.ReplaceAllString(text, "$1"), ""))
+}
 
 func (c *Chat) say(ctx context.Context, reply string) error {
 	for _, match := range react.FindAllStringSubmatch(reply, -1) {
@@ -38,13 +47,13 @@ func (c *Chat) say(ctx context.Context, reply string) error {
 			return err
 		}
 	}
-	reply = link.ReplaceAllString(react.ReplaceAllString(reply, ""), "$1 $2") // QQ 不认 Markdown
+	reply = react.ReplaceAllString(reply, "")
 	if strings.Contains(reply, "[[noreply]]") {
 		return nil
 	}
 	reply = sticker.ReplaceAllString(reply, "[[split]]$0[[split]]")
 	for i, part := range strings.Split(reply, "[[split]]") {
-		if part = strings.TrimSpace(part); part == "" {
+		if part = plain(part); part == "" {
 			continue
 		}
 		if match := sticker.FindStringSubmatch(part); match != nil {
